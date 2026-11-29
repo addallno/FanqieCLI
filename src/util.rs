@@ -63,6 +63,65 @@ pub fn rev(c: ratatui::style::Color) -> ratatui::style::Style {
     ratatui::style::Style::default().bg(c).fg(contrast(c))
 }
 
+/// 112① 复合样式规格（逗号分隔 token，m0595 拍板不用布尔键）：
+/// 颜色（`#RRGGBB`/命名色）+ `reverse`（反色高亮块：bg=色、fg=对比字）/ `bold` / `dim` / `normal`。
+/// 未知 token 忽略（扩展新样式只加解析分支）。默认高亮 = `#5f87ff,reverse`。
+pub fn parse_style_spec(s: &str) -> ratatui::style::Style {
+    use ratatui::style::{Color, Modifier, Style};
+    let mut color: Option<Color> = None;
+    let mut reverse = false;
+    let mut mods = Modifier::empty();
+    for tok in s.split(',').map(|t| t.trim()).filter(|t| !t.is_empty()) {
+        if tok.eq_ignore_ascii_case("reverse") {
+            reverse = true;
+        } else if tok.eq_ignore_ascii_case("normal") {
+            reverse = false;
+        } else if tok.eq_ignore_ascii_case("bold") {
+            mods |= Modifier::BOLD;
+        } else if tok.eq_ignore_ascii_case("dim") {
+            mods |= Modifier::DIM;
+        } else if let Some(c) = parse_color_token(tok) {
+            color = Some(c);
+        }
+        // 未知 token：忽略（向前兼容）
+    }
+    match (color, reverse) {
+        (Some(c), true) => rev(c).add_modifier(mods),
+        (Some(c), false) => Style::default().fg(c).add_modifier(mods),
+        (None, true) => Style::default()
+            .add_modifier(Modifier::REVERSED)
+            .add_modifier(mods),
+        (None, false) => Style::default().add_modifier(mods),
+    }
+}
+
+/// 颜色 token：`#RRGGBB`（theme::parse_hex）或命名色（大小写不敏感）。
+fn parse_color_token(tok: &str) -> Option<ratatui::style::Color> {
+    use ratatui::style::Color as C;
+    if let Some(h) = tok.strip_prefix('#') {
+        return crate::theme::parse_hex(h);
+    }
+    Some(match tok.to_ascii_lowercase().as_str() {
+        "black" => C::Black,
+        "red" => C::Red,
+        "green" => C::Green,
+        "yellow" => C::Yellow,
+        "blue" => C::Blue,
+        "magenta" | "purple" => C::Magenta,
+        "cyan" => C::Cyan,
+        "white" => C::White,
+        "gray" | "grey" => C::Gray,
+        "darkgray" | "darkgrey" => C::DarkGray,
+        "lightred" => C::LightRed,
+        "lightgreen" => C::LightGreen,
+        "lightyellow" => C::LightYellow,
+        "lightblue" => C::LightBlue,
+        "lightmagenta" => C::LightMagenta,
+        "lightcyan" => C::LightCyan,
+        _ => return None,
+    })
+}
+
 /// 槽色的可读前景：luma≥128 → 黑字，否则白字（RGB 与常见命名色都覆盖）。
 fn contrast(c: ratatui::style::Color) -> ratatui::style::Color {
     use ratatui::style::Color as C;
@@ -431,7 +490,27 @@ pub fn jq_display(v: &serde_json::Value) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{jq_extract, rev, shelf_group_prefix};
+    /// 112① 复合样式规格：颜色+reverse 高亮块 / 纯色 / bold+未知忽略 / normal 覆盖 / 空串。
+    #[test]
+    fn parse_style_spec_tokens() {
+        use ratatui::style::{Color, Modifier};
+        let s = parse_style_spec("#5f87ff,reverse");
+        assert_eq!(s.bg, Some(Color::Rgb(0x5f, 0x87, 0xff)), "reverse 应 bg=色");
+        assert_eq!(s.fg, Some(Color::Black), "luma≥128 应黑字");
+        let s = parse_style_spec("cyan");
+        assert_eq!(s.fg, Some(Color::Cyan));
+        assert!(s.bg.is_none(), "无 reverse 不应有 bg");
+        let s = parse_style_spec("red,bold,sparkle");
+        assert_eq!(s.fg, Some(Color::Red), "未知 token 忽略");
+        assert!(s.add_modifier.contains(Modifier::BOLD));
+        let s = parse_style_spec("#5f87ff,reverse,normal");
+        assert!(s.bg.is_none(), "normal 应去反色");
+        assert_eq!(s.fg, Some(Color::Rgb(0x5f, 0x87, 0xff)));
+        let s = parse_style_spec("");
+        assert!(s.fg.is_none() && s.bg.is_none(), "空串=默认样式");
+    }
+
+    use super::{jq_extract, parse_style_spec, rev, shelf_group_prefix};
     use serde_json::json;
 
     /// 100：组前缀两形态与边界（空组/无前缀/路径不误判）。

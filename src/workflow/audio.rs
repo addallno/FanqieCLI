@@ -19,6 +19,7 @@ pub async fn run_tts(
     cmd: &str,
     lrc_mode: &str,
     vb: bool,
+    jobs: Option<usize>,
 ) {
     let p = std::path::Path::new(path);
     let params = audio::TtsParams {
@@ -32,14 +33,11 @@ pub async fn run_tts(
         cmd: cmd.into(),
         lrc_mode: lrc_mode.into(),
         verbose: vb,
+        jobs,
     };
-    if p.is_dir() {
-        audio::convert_tts_dir(p, output.map(PathBuf::from), &params);
-    } else if p.is_file() {
-        audio::convert_tts_file(p, output.map(PathBuf::from), &params);
-    } else {
-        eprintln!("  err 文件不存在: {}", path);
-    }
+    // 114④ 统一入口：- 读 stdin、目录、文件、内联文字
+    audio::convert_tts_path(path, output.map(PathBuf::from), &params);
+    let _ = p; // Path 判定已移入 convert_tts_path
 }
 
 #[allow(clippy::too_many_arguments, dead_code)]
@@ -72,7 +70,6 @@ pub async fn run(
     let post_cmd = audio_cmd.as_deref().unwrap_or(&cfg.post_process);
 
     if let Some(path) = tts_path {
-        let p = std::path::Path::new(path);
         let tts_params = audio::TtsParams {
             voice: voice.into(),
             rate: tts_rate.into(),
@@ -84,14 +81,9 @@ pub async fn run(
             cmd: post_cmd.into(),
             lrc_mode: lrc_mode.into(),
             verbose: vb,
+            jobs: None,
         };
-        if p.is_dir() {
-            audio::convert_tts_dir(p, output.map(PathBuf::from), &tts_params);
-        } else if p.is_file() {
-            audio::convert_tts_file(p, output.map(PathBuf::from), &tts_params);
-        } else {
-            eprintln!("  err 文件不存在: {}", path);
-        }
+        audio::convert_tts_path(path, output.map(PathBuf::from), &tts_params);
         return;
     }
 

@@ -146,9 +146,12 @@ pub async fn pick(
         eprintln!("  err 无结果: {keyword}");
         return None;
     }
-    println!("  {CYAN}{} 本{RST}", books.len());
-    println!();
-    print_list(&books);
+    // 114①：给定 -n → 静默选取，不打印搜索结果列表
+    if nth.is_none() {
+        println!("  {CYAN}{} 本{RST}", books.len());
+        println!();
+        print_list(&books);
+    }
 
     let idx = match pick_choice(nth, &cfg.search_mode, books.len()) {
         Ok(PickChoice::At(i)) => {

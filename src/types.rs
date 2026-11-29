@@ -115,7 +115,6 @@ pub struct Config {
     /// UI：help 底部示例（false 关闭，gh 式示例可配）
     pub ui_help_examples: bool,
     /// UI：阅读翻页模式（90/91）：right-left=左右渲染（默认）/ up-down=上下渲染
-    pub ui_page_mode: String,
     /// key 搜索选书模式（99）：first=多结果默认取第 1 个（默认）/ pick=列出后输序号
     pub search_mode: String,
     /// UI：阅读视图默认模式（89）：normal=分栏（默认）/ zen=全屏四边框（TUI 内 z 临时切换）
@@ -130,6 +129,8 @@ pub struct Config {
     pub ui_tail_blank: usize,
     /// 过渡动画帧数（103，0=关闭）
     pub ui_anim_frames: usize,
+    /// 112① 底框书名样式（复合：`颜色,reverse[,bold|dim]`，逗号分隔）
+    pub ui_status_book_style: String,
     /// 外部编辑器命令（87）：空=VISUAL/EDITOR→探测 nvim/vim/micro/leaf/glow
     pub ui_editor: String,
     /// TUI 主题单项覆盖 #RRGGBB（84，空=用预设）：边框/标题/正文/目录/选中/状态
@@ -224,7 +225,6 @@ impl Default for Config {
             ui_clip_len: 40,
             ui_color: true,
             ui_help_examples: false,
-            ui_page_mode: "right-left".into(),
             search_mode: "first".into(),
             ui_view_mode: "normal".into(),
             ui_theme: "default".into(),
@@ -232,6 +232,7 @@ impl Default for Config {
             ui_scroll_edge: 25,
             ui_tail_blank: 1,
             ui_anim_frames: 3,
+            ui_status_book_style: "#5f87ff,reverse".into(),
             ui_editor: String::new(),
             theme_border: String::new(),
             theme_title: String::new(),

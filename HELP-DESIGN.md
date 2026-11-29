@@ -40,7 +40,7 @@ flag 详情层教"这个取值是什么"。每层不越界——顶层不列 fla
 **紧凑布局（v0.26.0 硬规则）**：
 - 短介绍**不另起一行**——直接空几格贴在 flag/子命令名后（一行式，两列对齐）；
 - flag 与 subcommand 之间**不加回车空行**；
-- 实现手段：变体的 doc 注释**只留一行**（多段注释会触发 clap long_about → `--help` 落入两行式长格式）；补充信息进 `help.txt` / `HELP_TAILS`；
+- 实现手段：变体的 doc 注释**只留一行**（多段注释会触发 clap long_about → `--help` 落入两行式长格式）；补充信息进 `help.txt` / `HELP_TAILS`；**例外（114 批）**：命令确需长说明时（如 `config` 的键名格式+输入类型）才用第二段起写 long_about，`render_sub_help` 已支持全量渲染（首段仍是 about 摘要，列表行不受影响）；
 - 标题样式：clap `Options/Usage/Arguments/Commands` 与手写 `Options`、`Examples` 一律**加粗+下划线**（`util::TITLE` / `with_help_styles()` 的 `Effects::BOLD | Effects::UNDERLINE`）；示例段标题用英文 `Examples:`。
 
 - 变体 doc 注释 = 摘要行，写**动词化一句话**（"下载正文"、"搜索并选择"），不写功能清单。
@@ -57,11 +57,11 @@ flag 详情层教"这个取值是什么"。每层不越界——顶层不列 fla
 
 ## 2. 文案规则（硬约束）
 
-1. **去括号**——help 里禁止括号及括号内注释（v0.23.0 起，用户明确要求）；改用换行缩进或独立行表达补充信息。代码注释、运行输出不受此限。
+1. **去圆括号**——help 里禁止圆括号（）及 ()括号内注释（v0.23.0 起；114 批明确：只禁圆括号——`<>` 占位与 `[…]` 方括号形式是合法排版，**clap 的 `[default: …]` 默认值标记属设计风格、保留**）；改用换行缩进或独立行表达补充信息。代码注释、运行输出不受此限。
 2. **不教 help**——删除 `flag 详情: ...`、`用 fq xxx --help 查看` 类尾行（v0.24.0）。
 3. **不列配置键**——help 不写 `配置: config.ini [x] y` 说明；配置说明唯一来源 = `config.ini` 分节模板注释（v0.24.0）+ `CONFIG_HELP`。
 4. **不打迁移提示**——命令移除后直接未知命令 err，不打"已移除/请改用 xxx"（v0.24.0）。
-5. **动词化、短**——摘要行 ≤20 字；flag help ≤1 行；占位符小写（m0108：不写 `<ID>`），**合法形式**（m0125，清单扩充 m0142）：单类型必填 `<id>`/`<key>`、联合必填 `<id|key>`/`<id|path>`、可选 `[path]`/`[id|path]`——位置参数支持多种类型时用 `|` 联合（如 download/update 的 `<id|path>` = id、书名或已下载目录；view/audio/info 支持书名关键词用 `<id|key>`，占位与描述类数必须一致 m0139/m0142）；对象多样用通名 `id` 不用 `book_id`。
+5. **动词化、短**——摘要行 ≤20 字；flag help ≤1 行；占位符小写（m0108：不写 `<ID>`），**合法形式**（m0125，清单扩充 m0142）：单类型必填 `<id>`/`<key>`、联合必填 `<id|key>`/`<id|path>`、可选 `[path]`/`[id|path]`——位置参数支持多种类型时用 `|` 联合（如 download/update 的 `<id|path>` = id、书名或已下载目录；view/audio/info 支持书名关键词用 `<id|key>`；fetch 组三类联合 `<id|key|path>` = 数字 id、搜索关键词、已下载目录/@shelf 组——**key 不能丢**（114 批用户指出曾丢失）；tts 的 `<text|path>` = 内联文字或文件/目录路径，`-` 读标准输入；占位与描述类数必须一致 m0139/m0142）；对象多样用通名 `id` 不用 `book_id`。
 6. **示例真实可跑**——每条示例用当前真实语法（改子命令/flag 当次同步示例，people copy examples verbatim）；示例 1–3 条覆盖不同场景，不用 `[options]` 占位。
 7. **简体中文**，错误前缀 `  err `、成功 `  ok `，不用 emoji（AGENTS 8.3）。
 8. **一行一记录**——help 与运行输出同守 TUI.md：进度走 stderr、结果单行、指引仅未登录/未 Cookie 保留单行。
@@ -82,6 +82,7 @@ flag 详情层教"这个取值是什么"。每层不越界——顶层不列 fla
 - 实现：`SUBITEMS: &[(&str, &[&str])]`（main.rs）声明归属；`fq <子命令> --help` / `fq help <子命令>` 由 `render_sub_help()` 自定义渲染（about/Usage/Arguments/Commands/Options/尾部），`option_rows()` 让子项行 = 父行 +2 缩进、help 列按最长左列对齐；`Cli` 的 `global=true` flag（--timeout/-v）自动追加。
 - `helpfile.rs`（help.txt）同步：`arg_left` 自含 2 空格前导，子项行缩进 +2，隐藏 flag 除非是子项否则跳过。
 - **审查原则**：新增"父 flag + 附属 flag"结构必须登记进 `SUBITEMS`，两侧（自定义 help、help.txt）同步；`fq <cmd> <flag> --help` 详情拦截（FLAG_HELP）优先级更高，不受影响。
+- **过滤条件（114 批教训）**：`option_rows` 跳过子项行时必须同时满足「long 在 SUBITEMS children」**且「parent 是本 cmd 的真实 flag」**——只按 children 匹配会把无父语境的 `--voice`/`--tone` 整个吞掉（v0.41.0 起即有此病，114 批修复）；冒烟时逐 flag 对账：`--help` 的 Options 段应包含每个未隐藏 clap arg。
 
 ## 3. 机制（代码里的四张表 + 拦截链）
 
@@ -129,7 +130,8 @@ args → try_flag_help（FLAG_HELP 逐 flag 详情，clap 解析前）
 - [ ] 新 flag/命令的格式与作用是否同步进 `helpfile.rs`（API 请求映射 `API_TAIL` 有变则更新）？
 - [ ] config 键变化 → `DEFAULT_INI` 节标题与每键注释同步？
 - [ ] 输出有变化 → 同步 `TUI.md` §2.1/§5
-- [ ] 冒烟：`fq --help`、`fq <cmd> --help`、`fq <cmd> <flag> --help`、`fq help <cmd>` 四路
+- [ ] help 改动一律走既有机制（`HELP_TAILS`/`FLAG_HELP`/`SUBITEMS`+`option_rows`/变体 doc long_about），不新造渲染路径（114 批用户强调）
+- [ ] 冒烟：`fq --help`、`fq <cmd> --help`、`fq <cmd> <flag> --help`、`fq help <cmd>` 四路；**Options 段逐 flag 对账**（每个未隐藏 arg 都出现，防 SUBITEMS 误吞）
 
 ---
 
@@ -234,11 +236,13 @@ Cmd 变体        → 该命令专属 flag（download 的 -t、audio 的 --lrc�
 - **Usage 行格式**：`Usage: fq <cmd> [选项] <参数>`——子命令路径全写（help.txt 的 `usage_of` 补全父路径）；选项段 `Options:`、参数段 `Arguments:`、子命令段 `Subcommands:`（**一个词**、带冒号，m0115 纠正 m0151 的 `Sub commands:`）；bool flag 不占 value 位；占位符按 §2.5 规则 5 的合法形式。
 - **顶层 help 不写"优先级"尾行**（m0117）：flag > config 优先级说明不进顶层输出，需要时只放子命令 help text / FLAG_HELP 详情 / config.ini 模注。
 - **子命令排序**：顶层顺序 = `display_order`（与 `TOP_GROUPS` 组内顺序一致，§3.3）；组内常用在前；**同一命令在任何视图只出现一次**（别名列在定义处、不进帮助列表）。子命令 help 的 Options 段同理：专属 flag 在前、global flag（-v/--timeout）自动追加在后。
+- **fetch 组拉取措辞（114 批）**：移入 `fq fetch` 后一律「拉取」开头——`拉取小说正文`、`拉取小说音频`、`拉取增量更新`、`文本转语音`；不写「下载…（原 download）」类历史包袱（§5.2 第 4 行）。
+- **flag help=动词短语（114 批）**：会取值的 flag 写读者能感知的动作，如 nth 的 `静默选取搜索第n个结果`（不写内部机制「key 多结果时取第 n 个（跳过手动输入）」）。
 - **错误文案与 help 一致性**：同名 flag 同语义（跨命令）；报错里提到的 flag/子命令必须与 help 中拼写完全一致（含大小写与占位符），用户照抄报错应能直接跑通——改名时 grep 报错文案与 help 同步（`grep -rn "旧名" src/*.rs` 含 err! 宏）。
 
 ### 5.7 新写 help 时的自检（并入 §3.3）
 
-- 括号清零：`grep -n '(' 对应 help 文案` 逐条过 5.2 表
+- 圆括号清零：`grep -n '('`/`grep -n '（'` 对应 help 文案逐条过 5.2 表；`[default: …]` 与 `<>` 占位不算违规
 - 占位符全小写、通名 `<id>`；段标题 `Subcommands:`（非 `Commands:`，m0151）
 - 同名 flag 同语义（跨命令一致性）；别名只在变体声明、不进列表文案
 - 改完四路冒烟 + `strip_ansi` 后 help.txt 版本变化才重写

@@ -32,6 +32,7 @@ pub struct AudioParams {
     pub cover_img: Option<std::sync::Arc<Vec<u8>>>,
 }
 
+#[derive(Clone)]
 pub struct TtsParams {
     pub voice: String,
     pub rate: String,
@@ -43,6 +44,8 @@ pub struct TtsParams {
     pub cmd: String,
     pub lrc_mode: String,
     pub verbose: bool,
+    /// 目录批量并发数（-j）：None=1 串行，上限 8
+    pub jobs: Option<usize>,
 }
 
 pub struct AudioDownloader {
@@ -957,6 +960,60 @@ fn handle_lrc(
 
 // ── TTS conversion ──────────────────────────────────────────
 
+/// 114④ 统一入口：`-` 读标准输入；目录批量；文件；否则当内联文字直接合成。
+/// 像路径却不存在（./、/、含 /、.txt/.md 结尾）仍报错，避免打错路径被当文字。
+pub fn convert_tts_path(path: &str, output_dir: Option<PathBuf>, p: &TtsParams) {
+    if path == "-" {
+        let mut text = String::new();
+        if let Err(e) = std::io::Read::read_to_string(&mut std::io::stdin(), &mut text) {
+            eprintln!("  err 读标准输入: {e}");
+            return;
+        }
+        if text.trim().is_empty() {
+            eprintln!("  err 标准输入为空");
+            return;
+        }
+        convert_tts_inline(&text, output_dir, p);
+        return;
+    }
+    let pt = Path::new(path);
+    if pt.is_dir() {
+        convert_tts_dir(pt, output_dir, p);
+    } else if pt.is_file() {
+        convert_tts_file(pt, output_dir, p);
+    } else if looks_like_path(path) {
+        eprintln!("  err 文件不存在: {path}");
+    } else {
+        convert_tts_inline(path, output_dir, p);
+    }
+}
+
+/// 路径特征判定（防止打错的路径被当内联文字）。
+fn looks_like_path(s: &str) -> bool {
+    s.starts_with('.')
+        || s.starts_with('/')
+        || s.contains('/')
+        || s.contains('\\')
+        || s.ends_with(".txt")
+        || s.ends_with(".md")
+}
+
+/// 内联文字/stdin 合成（114④）：写临时 txt → 复用 convert_tts_file → 输出 cwd/tts_{ts}.mp3。
+fn convert_tts_inline(text: &str, output_dir: Option<PathBuf>, p: &TtsParams) {
+    let ts = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let tmp = std::env::temp_dir().join(format!("tts_{ts}.txt"));
+    if let Err(e) = std::fs::write(&tmp, text) {
+        eprintln!("  err 写临时文件: {e}");
+        return;
+    }
+    let out = output_dir.or_else(|| std::env::current_dir().ok());
+    convert_tts_file(&tmp, out, p);
+    let _ = std::fs::remove_file(&tmp);
+}
+
 pub fn convert_tts_file(input: &Path, output_dir: Option<PathBuf>, p: &TtsParams) {
     let name = input
         .file_stem()
@@ -1030,67 +1087,80 @@ pub fn convert_tts_dir(input: &Path, output_dir: Option<PathBuf>, params: &TtsPa
     pb.set_style(util::bar_style("magenta/cyan", 1));
     pb.enable_steady_tick(std::time::Duration::from_millis(120));
 
-    let mut failed = 0usize;
-    for entry in &entries {
-        let inp = entry.path();
-        let name = inp
-            .file_stem()
-            .and_then(|s| s.to_str())
-            .unwrap_or("unknown")
-            .to_string();
-        let out_path = out.join(format!("{}.mp3", name));
-        if out_path.exists() {
-            pb.inc(1);
-            continue;
+    // 114④ -j 并发：分块多线程，默认 1 串行、上限 8；ProgressBar 与失败计数线程安全
+    let jobs = params.jobs.unwrap_or(1).clamp(1, 8);
+    let chunk = entries.len().div_ceil(jobs);
+    let failed = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    std::thread::scope(|s| {
+        for ch in entries.chunks(chunk.max(1)) {
+            let pb = pb.clone();
+            let failed = failed.clone();
+            let out = out.clone();
+            s.spawn(move || {
+                for entry in ch {
+                    let inp = entry.path();
+                    let name = inp
+                        .file_stem()
+                        .and_then(|x| x.to_str())
+                        .unwrap_or("unknown")
+                        .to_string();
+                    let out_path = out.join(format!("{}.mp3", name));
+                    if out_path.exists() {
+                        pb.inc(1);
+                        continue;
+                    }
+                    let text = match fs::read_to_string(&inp) {
+                        Ok(t) => t,
+                        Err(e) => {
+                            pb.set_message(format!("✗{}: {}", name, e));
+                            failed.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                            pb.inc(1);
+                            continue;
+                        }
+                    };
+                    pb.set_message(name.clone());
+                    if let Err(e) = run_edge_tts(
+                        &text,
+                        &params.voice,
+                        &params.rate,
+                        &params.volume,
+                        &params.pitch,
+                        &out_path,
+                        params.verbose,
+                    ) {
+                        pb.set_message(format!("✗{}: {}", name, e));
+                        failed.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    } else {
+                        post_process(
+                            &out_path,
+                            params.abr,
+                            params.speed,
+                            params.normalize,
+                            &params.cmd,
+                            params.verbose,
+                        );
+                        handle_lrc(
+                            &out_path,
+                            &Chapter {
+                                index: 0,
+                                title: name.clone(),
+                                item_id: String::new(),
+                            },
+                            &params.lrc_mode,
+                            params.verbose,
+                            Some(&text),
+                            None,
+                        );
+                    }
+                    pb.inc(1);
+                    thread::sleep(std::time::Duration::from_millis(100));
+                }
+            });
         }
-        let text = match fs::read_to_string(&inp) {
-            Ok(t) => t,
-            Err(e) => {
-                pb.set_message(format!("✗{}: {}", name, e));
-                failed += 1;
-                pb.inc(1);
-                continue;
-            }
-        };
-        pb.set_message(name.clone());
-        if let Err(e) = run_edge_tts(
-            &text,
-            &params.voice,
-            &params.rate,
-            &params.volume,
-            &params.pitch,
-            &out_path,
-            params.verbose,
-        ) {
-            pb.set_message(format!("✗{}: {}", name, e));
-            failed += 1;
-        } else {
-            post_process(
-                &out_path,
-                params.abr,
-                params.speed,
-                params.normalize,
-                &params.cmd,
-                params.verbose,
-            );
-            handle_lrc(
-                &out_path,
-                &Chapter {
-                    index: 0,
-                    title: name.clone(),
-                    item_id: String::new(),
-                },
-                &params.lrc_mode,
-                params.verbose,
-                Some(&text),
-                None,
-            );
-        }
-        pb.inc(1);
-        thread::sleep(std::time::Duration::from_millis(100));
-    }
+    });
     pb.finish_and_clear();
     let total = entries.len();
+    let failed = failed.load(std::sync::atomic::Ordering::SeqCst);
     println!("  完成 {}/{}", total - failed, total);
     if failed > 0 {
         println!("  失败 {} 文件", failed);

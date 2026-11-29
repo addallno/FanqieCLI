@@ -8,7 +8,7 @@
 //! 键位（91 大重设计，m0130）：正文焦点 `j/k/↑↓` 段落光标 · `,`.` 翻 2/3、1/2 页 ·
 //! `<>`/`n/p` 切章 · `space` 查看光标处图片 · `d/u/g/G` 行滚 · `Tab` 目录 ·
 //! `z` zen · `?` 帮助 · `q` 退出。目录焦点：`j/k` 选择 · `Enter` 跳转 ·
-//! `Tab/Esc` 回正文。翻页方式由 `ui.page_mode` 决定（左右/上下渲染，90）。
+//! `Tab/Esc` 回正文。
 
 use crate::api::{self, Client};
 use crate::store::{self, ReadPos};
@@ -33,13 +33,6 @@ const HELP: &str =
 const HELP_NAV: &str = "j/k 选择 · Enter 跳转 · Tab/Esc 回正文 · q 退出";
 /// 左目录面板宽度（bookokrat nav_width 同思路，定宽）
 const NAV_W: u16 = 28;
-
-/// 翻页渲染模式（90/91）：左右=平行翻页光标保持相对段；上下=1/4 屏平移。
-#[derive(PartialEq, Clone, Copy, Debug)]
-enum PageMode {
-    RightLeft,
-    UpDown,
-}
 
 /// 段落种类（91）：文本段可高亮，图片段不高亮（space 查看）。
 #[derive(PartialEq, Clone, Debug)]
@@ -104,12 +97,14 @@ struct Reader {
     pending_end: bool,
     /// 加载完成后强制全量重绘（107⑤：跨章帧状态行 cell 残留 → clear 重画）
     full_redraw: bool,
-    /// 翻页模式（90/91，ui.page_mode）
-    page_mode: PageMode,
     /// 外部编辑器命令（87：e 挂起 TUI 只读打开当前章，run 启动时解析）
     editor: Option<String>,
     /// 切章预取缓存：item_id → 原始 HTML（111③ 提速：命中零网络，仅留 cur±3）
     chapter_cache: std::sync::Arc<std::sync::Mutex<std::collections::HashMap<String, String>>>,
+    /// 112① 底框书名样式（ui.status_book_style 复合规格，启动解析一次）
+    status_book_style: ratatui::style::Style,
+    /// 112③ 水平翻页动画挂起：(旧 scroll, 方向±1)——PageFlip/跨章时记，loop 消费
+    flip_anim: Option<(u16, i8)>,
 }
 
 /// 按键动作（由 on_key 判定，循环里执行）。
@@ -166,11 +161,12 @@ impl Reader {
             imgs: Vec::new(),
             paras: Vec::new(),
             cursor: 0,
-            page_mode: PageMode::RightLeft,
             editor: None,
             chapter_cache: std::sync::Arc::new(std::sync::Mutex::new(
                 std::collections::HashMap::new(),
             )),
+            status_book_style: ratatui::style::Style::default(),
+            flip_anim: None,
             help_shown: false,
             theme: crate::theme::resolve("default", &crate::theme::ThemeOverride::default()),
             help_scroll: 0,
@@ -209,16 +205,11 @@ impl Reader {
 }
 
 /// `fq read` 入口：TTY 检查 → 目录/书名 → 恢复进度 → 进入 TUI 循环。
-/// 启动模式应用（89）：ui.page_mode 翻页 + ui.view_mode 默认视图（zen 启动）。
+/// 启动模式应用（89）：ui.view_mode 默认视图（zen 启动）。
+/// （112④ page_mode 已删：死配置，两模式行为 103步骤7 起完全一致）
 fn apply_startup_modes(rd: &mut Reader, cfg: &Config) {
-    rd.page_mode = if cfg.ui_page_mode.eq_ignore_ascii_case("up-down")
-        || cfg.ui_page_mode.eq_ignore_ascii_case("ud")
-    {
-        PageMode::UpDown
-    } else {
-        PageMode::RightLeft
-    };
     rd.zen = cfg.ui_view_mode.eq_ignore_ascii_case("zen");
+    rd.status_book_style = crate::util::parse_style_spec(&cfg.ui_status_book_style);
 }
 
 /// view 标题选择（103⑰）：详情首段可用且非纯数字 → 用详情；否则关键词 hint；再否则 book_id。
@@ -375,6 +366,107 @@ fn animate_scroll(
     Ok(())
 }
 
+/// 112③ 正文段（Paragraph）区域——与 draw_zen/draw_content 同几何：
+/// zen=全屏框内 body；normal=右栏 para_area（含呼吸行与 tail_blank 收缩）。
+fn content_rect(area: Rect, rd: &Reader) -> Rect {
+    if rd.zen {
+        let block = Block::default().borders(Borders::ALL);
+        let inner = block.inner(area);
+        Rect {
+            x: inner.x.saturating_add(rd.gutter),
+            y: inner.y.saturating_add(1),
+            width: inner.width.saturating_sub(rd.gutter * 2),
+            height: inner.height.saturating_sub(2).max(1),
+        }
+    } else {
+        let main = Layout::default()
+            .direction(Direction::Horizontal)
+            .constraints([Constraint::Length(NAV_W), Constraint::Min(0)])
+            .split(area);
+        let area = main[1];
+        let mut inner = area;
+        inner.x += 1 + rd.gutter;
+        inner.y += 1;
+        inner.width = inner.width.saturating_sub(2 + rd.gutter * 2);
+        inner.height = inner.height.saturating_sub(2);
+        let mut para = inner;
+        para.y = inner.y + 1;
+        para.height = inner.height.saturating_sub(1).max(1);
+        para.height = para.height.saturating_sub(rd.tail_blank).max(1);
+        para
+    }
+}
+
+/// 只渲染正文段（动画合成用；框/目录/状态行不重画）。
+fn render_para_only(f: &mut Frame, rd: &Reader, rect: Rect) {
+    let body_style = if rd.focus == Focus::Content {
+        util::fg_t(rd.theme.content)
+    } else {
+        util::fg(DIM)
+    };
+    f.render_widget(
+        Paragraph::new(highlight_lines(rd))
+            .style(body_style)
+            .scroll((rd.scroll, 0)),
+        rect,
+    );
+}
+
+/// 112③ 水平翻页过渡：内容段旧页移出+新页滑入，框/目录/状态行按新页静止。
+/// dir>0 右翻（下一页自右入）；dir<0 左翻（上一页自左入）。16ms/帧，末帧落 new。
+fn animate_page_flip(
+    term: &mut Terminal<CrosstermBackend<&mut Stdout>>,
+    rd: &mut Reader,
+    old: u16,
+    new: u16,
+    dir: i8,
+) -> Result<(), String> {
+    let (tw, th) = crossterm::terminal::size().map_err(|e| e.to_string())?;
+    let rect = content_rect(Rect::new(0, 0, tw, th), rd);
+    let w = rect.width;
+    let frames = rd.anim_frames.max(2);
+    if w == 0 {
+        rd.scroll = new;
+        term.draw(|f| draw(f, rd)).map_err(|e| e.to_string())?;
+        return Ok(());
+    }
+    for k in 1..frames {
+        let off = (w as u32 * k as u32 / frames as u32) as u16;
+        rd.scroll = new;
+        term.draw(|f| {
+            draw(f, rd); // 新页全屏（框/目录/状态=新章新位置）
+            let snap_new = f.buffer_mut().clone();
+            rd.scroll = old;
+            render_para_only(f, rd, rect); // 内容段替换为旧页
+            let snap_old = f.buffer_mut().clone();
+            let buf = f.buffer_mut();
+            for y in rect.y..rect.bottom() {
+                for x in rect.x..rect.right() {
+                    let rel = x - rect.x;
+                    // 列合成：dir>0 旧页左移出（左段旧[rel+off]）+新页右入；dir<0 镜像
+                    let src_cell = if dir >= 0 {
+                        if rel + off < w {
+                            &snap_old[(rel + off, y)]
+                        } else {
+                            &snap_new[(rel + off - w, y)]
+                        }
+                    } else if rel < off {
+                        &snap_new[(rel + w - off, y)]
+                    } else {
+                        &snap_old[(rel - off, y)]
+                    };
+                    buf[(x, y)] = src_cell.clone();
+                }
+            }
+        })
+        .map_err(|e| e.to_string())?;
+        std::thread::sleep(std::time::Duration::from_millis(16));
+    }
+    rd.scroll = new;
+    term.draw(|f| draw(f, rd)).map_err(|e| e.to_string())?;
+    Ok(())
+}
+
 /// 同步事件循环：draw → 取事件 → 处理；切章时 block_in_place 加载正文。
 async fn loop_with(rd: &mut Reader, api: &Client, out: &mut Stdout) -> Result<(), String> {
     let mut term = Terminal::new(CrosstermBackend::new(&mut *out)).map_err(|e| e.to_string())?;
@@ -382,32 +474,26 @@ async fn loop_with(rd: &mut Reader, api: &Client, out: &mut Stdout) -> Result<()
     let mut height: u16 = term.size().map(|s| s.height).unwrap_or(24);
     let mut shown: u16 = rd.scroll; // 上次绘制的窗口起点（103⑮ 过渡动画基准）
     loop {
-        let mut cross_old: Option<u16> = None;
         if rd.need_load {
-            let old = rd.scroll;
             reload(rd, api, width).await?;
             rd.need_load = false;
             settle_pending(rd, height);
             // 107⑤：内容整章替换 → 强制全量重绘，清掉跨章前状态行残影
             rd.full_redraw = true;
-            if rd.scroll != old {
-                cross_old = Some(old);
-            }
         }
         // 107⑤：全量重绘帧先 clear（ratatui prev buffer 复位 → 本帧全量 diff）
         if rd.full_redraw {
             term.clear().map_err(|e| e.to_string())?;
             rd.full_redraw = false;
         }
-        // 111③ 跨章过渡：内容已换新章，从旧 scroll 位置滑到新（绕过大跳瞬切，观感不硬切）
-        if let Some(old) = cross_old {
-            if rd.anim_frames > 1 {
-                animate_scroll(&mut term, rd, old, rd.scroll, height, true)?;
+        // 112③ 翻页/跨章 → 水平过渡（旧页移出+新页滑入）；滚动 → 103⑮ 垂直小步
+        if let Some((old, dir)) = rd.flip_anim.take() {
+            if rd.anim_frames > 1 && old != rd.scroll {
+                animate_page_flip(&mut term, rd, old, rd.scroll, dir)?;
             } else {
                 term.draw(|f| draw(f, rd)).map_err(|e| e.to_string())?;
             }
         } else if rd.scroll != shown && rd.anim_frames > 1 {
-            // 103⑮ 翻页/滚动过渡：scroll 变化 → 小步逐帧滑动（大跳瞬切）
             animate_scroll(&mut term, rd, shown, rd.scroll, height, false)?;
         } else {
             term.draw(|f| draw(f, rd)).map_err(|e| e.to_string())?;
@@ -446,6 +532,7 @@ fn apply_action(act: Action, rd: &mut Reader, height: u16) -> bool {
             rd.img_focus = None;
         }
         Action::PrevCh if rd.cur > 0 => {
+            rd.flip_anim = Some((rd.scroll, -1)); // 112③ 水平过渡
             rd.cur -= 1;
             rd.scroll = 0;
             rd.cursor = 0;
@@ -455,6 +542,7 @@ fn apply_action(act: Action, rd: &mut Reader, height: u16) -> bool {
             rd.pending_end = true;
         }
         Action::NextCh if rd.cur + 1 < rd.chs.len() => {
+            rd.flip_anim = Some((rd.scroll, 1)); // 112③ 水平过渡
             rd.cur += 1;
             rd.scroll = 0;
             rd.cursor = 0;
@@ -484,6 +572,7 @@ fn apply_action(act: Action, rd: &mut Reader, height: u16) -> bool {
                 let next = (rd.cursor as i64 + d as i64).clamp(0, n - 1);
                 // 107⑦：首页首段再↑ → 上一章（落章尾）；末页末段再↓ → 下一章（落章首）
                 if d < 0 && rd.cursor == 0 && next == 0 && rd.scroll == 0 && rd.cur > 0 {
+                    rd.flip_anim = Some((rd.scroll, -1));
                     rd.cur -= 1;
                     rd.cursor = 0;
                     rd.paras.clear();
@@ -499,6 +588,7 @@ fn apply_action(act: Action, rd: &mut Reader, height: u16) -> bool {
                     && at_end
                     && rd.cur + 1 < rd.chs.len()
                 {
+                    rd.flip_anim = Some((rd.scroll, 1));
                     rd.cur += 1;
                     rd.scroll = 0;
                     rd.cursor = 0;
@@ -511,6 +601,8 @@ fn apply_action(act: Action, rd: &mut Reader, height: u16) -> bool {
             }
         }
         Action::PageFlip(d) => {
+            // 112③：记旧 scroll+方向，loop 走水平翻页过渡
+            rd.flip_anim = Some((rd.scroll, d.signum() as i8));
             let view = rd.view_h(height) as usize;
             let max = rd.lines.len().saturating_sub(view) as i64;
             // 光标段相对视窗顶的行偏移（91：翻页后落大致相同段）
@@ -908,6 +1000,7 @@ fn scroll_by(rd: &mut Reader, delta: i32, height: u16) {
     // 仅逐行/半页级滚动到底（含已停在底部）自动进下一章；G 等大跳停在章尾
     // ⑥ 首行↑：上滚到顶且小幅 → 上一章（落章尾）
     if delta < 0 && (-delta) as u16 <= view && next == 0 && rd.cur > 0 {
+        rd.flip_anim = Some((rd.scroll, -1)); // 112③
         rd.cur -= 1;
         rd.scroll = 0;
         rd.pending_end = true;
@@ -916,6 +1009,7 @@ fn scroll_by(rd: &mut Reader, delta: i32, height: u16) {
     }
     let small = delta > 0 && delta as i64 <= view as i64;
     if small && next == max && rd.cur + 1 < rd.chs.len() {
+        rd.flip_anim = Some((rd.scroll, 1)); // 112③
         rd.cur += 1;
         rd.scroll = 0;
         rd.need_load = true;
@@ -1239,31 +1333,63 @@ fn frame_status_fit(rd: &Reader, width: u16) -> (String, String, String) {
         format!("{ch_n}/{ch_t}"),
     ];
     let w = |s: &str| Span::raw(s.to_string()).width() as u16;
+    // 115：宽度不够优先级 = 压 fill → 截书名 → dash 4→3→2→1→0 逐级收紧（m@48@+m@58@）
+    // → 最后才降级 prog（行字保住）。固定 3 空格 = 左1 + 书名右1 + 填充右1。
     for prog in &progs {
         let wp = w(prog);
-        if wp > width {
-            continue;
-        }
-        let room = width - wp; // 书名 + 填充（填充至少 1 格）
-        if room < 2 {
-            continue;
-        }
         let wb = w(&book);
-        if wb >= 1 && wb < room {
-            let fill = room - wb;
-            return (book, "─".repeat(fill as usize), prog.clone());
+        let book_min = wb.min(8); // 书名保底：短书名全保、长书名至少 8 格（保不住才收 dash）
+        let mut hit: Option<(u16, u16)> = None; // (dash, avail)
+        for dash in [4u16, 3u16, 2u16, 1u16, 0u16] {
+            let status_w = dash * 2 + 2 + wp; // `---- {prog} ----`，dash=0 → ` {prog} ` 仍留空格
+            let avail = i32::from(width) - 3 - i32::from(status_w); // 书名+填充空间
+            if avail > i32::from(book_min) {
+                hit = Some((dash, avail as u16));
+                break;
+            }
         }
-        // 书名超长 → 按显示宽截断（保 1 格填充）
-        let cut = truncate_width(&book, (room - 1) as usize);
-        let wc = w(&cut);
-        if wc >= 1 && room > wc {
-            let fill = room - wc;
-            return (cut, "─".repeat(fill as usize), prog.clone());
+        let (dash, avail) = match hit {
+            Some(h) => h,
+            None => {
+                // 所有 dash 都保不住书名底 → dash=0 硬装截书名；仍不行降 prog
+                let avail = i32::from(width) - 3 - i32::from(2 + wp);
+                if avail < 2 {
+                    continue;
+                }
+                let avail = avail as u16;
+                let b = truncate_width(&book, (avail - 1) as usize);
+                if w(&b) < 1 {
+                    continue;
+                }
+                let fill = avail - w(&b);
+                return (b, fill_dots(fill as usize), format!(" {prog} "));
+            }
+        };
+        let b = if wb >= 1 && wb < avail {
+            book.clone() // 书名全放，fill 吃剩余（≥1）
+        } else {
+            truncate_width(&book, (avail - 1) as usize) // 截书名（≥book_min），保 fill=1
+        };
+        if wb > 0 && w(&b) < 1 {
+            continue; // 首字符超宽放不下 → 降下一档 prog
         }
+        let fill = avail - w(&b);
+        let dashes = "-".repeat(dash as usize);
+        let p = format!("{dashes} {prog} {dashes}");
+        return (b, fill_dots(fill as usize), p);
     }
     // 极窄：只留最小进度级并截到 width
     let p = truncate_width(progs.last().unwrap(), width as usize);
     (String::new(), String::new(), p)
+}
+
+/// 112② 填充串：1 格紧挨时用 `·` 分隔（比单格 ─ 更像分隔符），≥2 格用 ─。
+fn fill_dots(fill: usize) -> String {
+    if fill <= 1 {
+        "·".to_string()
+    } else {
+        "─".repeat(fill)
+    }
 }
 
 /// 按显示宽截断（CJK=2 格），不切半字符；放不下返回空串。
@@ -1286,11 +1412,12 @@ fn truncate_width(s: &str, max_w: usize) -> String {
 fn frame_status_line(rd: &Reader, width: u16) -> Line<'static> {
     let (b, fill, p) = frame_status_fit(rd, width);
     Line::from(vec![
-        Span::raw(" "),
-        Span::styled(b, util::fg_t(ratatui::style::Color::Rgb(0x5f, 0x87, 0xff))),
+        Span::raw(" "),                        // 115② 左边距 1 空格
+        Span::styled(b, rd.status_book_style), // 115④ config 高亮（默认高亮块）
+        Span::raw(" "),                        // 115② 书名右 1 空格
         Span::styled(fill, util::fg_t(rd.theme.border)),
-        Span::styled(p, util::fg_t(rd.theme.status)),
-        Span::raw(" "),
+        Span::raw(" "),                               // 填充与进度间 1 空格
+        Span::styled(p, util::fg_t(rd.theme.status)), // 115③ `---- 进度 ----` v0.41.0 样式挪右
     ])
 }
 
@@ -1427,7 +1554,7 @@ fn draw_help_box(f: &mut Frame, rd: &Reader) {
     let t = |s: &str| Span::styled(s.to_string(), util::fg_t(theme.content));
     let head = |s: &str| Span::styled(s.to_string(), util::fg_t(theme.title));
     let lines = vec![
-        Line::from(vec![t("阅读视图（view）")]),
+        Line::from(vec![t("阅读视图 · view")]),
         Line::from(vec![t("  连贯阅读一章内容：左侧目录面板，右侧正文面板。")]),
         Line::from(vec![t(
             "  正文按段落排布——段首缩进两格，段与段之间恰好空一行。",
@@ -1437,12 +1564,8 @@ fn draw_help_box(f: &mut Frame, rd: &Reader) {
         )]),
         Line::default(),
         Line::from(vec![head("翻页")]),
-        Line::from(vec![t("  翻页方式由配置 ui.page_mode 决定：")]),
         Line::from(vec![t(
-            "  right-left（默认）为左右渲染——左右键平行翻页，上下滚到屏底自动翻页；",
-        )]),
-        Line::from(vec![t(
-            "  up-down 为上下渲染——选中段保持在屏幕范围内平移，左右键整屏切换。",
+            "  ←→ 平行翻页（光标落同相对段）；, . 半页滚动；滚到屏底自动翻页。",
         )]),
         Line::default(),
         Line::from(vec![head("zen 模式")]),
@@ -1823,12 +1946,9 @@ mod tests {
         let mut cfg = Config::default();
         apply_startup_modes(&mut rd, &cfg);
         assert!(!rd.zen, "默认 normal 不应 zen");
-        assert_eq!(rd.page_mode, PageMode::RightLeft);
         cfg.ui_view_mode = "zen".into();
-        cfg.ui_page_mode = "up-down".into();
         apply_startup_modes(&mut rd, &cfg);
         assert!(rd.zen, "zen 启动");
-        assert_eq!(rd.page_mode, PageMode::UpDown);
     }
 
     #[test]
@@ -1936,6 +2056,130 @@ mod tests {
     }
 
     /// 107⑨：底框状态宽度自适应——每级总宽 ≤ 给定宽，绝不卡半截。
+    /// 112③ 接线：PageFlip/PrevCh/NextCh 置 flip_anim（loop 消费走水平过渡）
+    #[test]
+    fn page_flip_sets_flip_anim() {
+        let chs = vec![
+            Chapter {
+                index: 1,
+                item_id: "a".into(),
+                title: "一".into(),
+            },
+            Chapter {
+                index: 2,
+                item_id: "b".into(),
+                title: "二".into(),
+            },
+        ];
+        let mut rd = Reader::new("t".into(), chs);
+        rd.lines = (0..40).map(|i| Line::from(format!("L{i}"))).collect();
+        rebuild_paras(&mut rd);
+        rd.scroll = 0;
+        rd.flip_anim = None;
+        apply_action(Action::PageFlip(1), &mut rd, 20);
+        assert_eq!(rd.flip_anim, Some((0, 1)), "右翻应记方向+1");
+        rd.flip_anim = None;
+        apply_action(Action::PageFlip(-1), &mut rd, 20);
+        assert_eq!(rd.flip_anim.map(|(_, d)| d), Some(-1), "左翻应记方向-1");
+        rd.flip_anim = None;
+        apply_action(Action::NextCh, &mut rd, 20);
+        assert_eq!(rd.flip_anim.map(|(_, d)| d), Some(1), "NextCh 方向+1");
+        assert!(rd.need_load);
+        rd.need_load = false;
+        rd.flip_anim = None;
+        apply_action(Action::PrevCh, &mut rd, 20);
+        assert_eq!(rd.flip_anim.map(|(_, d)| d), Some(-1), "PrevCh 方向-1");
+        rd.flip_anim = None;
+        rd.scroll = 0;
+        apply_action(Action::Scroll(5), &mut rd, 20);
+        assert!(rd.flip_anim.is_none(), "滚动不应触发翻页动画");
+    }
+
+    #[test]
+    fn frame_status_line_padding_and_style() {
+        let chs = vec![Chapter {
+            index: 1,
+            item_id: "a".into(),
+            title: "一".into(),
+        }];
+        let mut rd = Reader::new("测试书名".into(), chs);
+        rd.lines = (0..10).map(|i| Line::from(format!("L{i}"))).collect();
+        rebuild_paras(&mut rd);
+        rd.status_book_style = crate::util::parse_style_spec("#5f87ff,reverse");
+        let line = frame_status_line(&rd, 60);
+        let first = line.spans.first().expect("应有首 span");
+        assert_eq!(first.content.as_ref(), " ", "115② 左边距 1 空格");
+        // 书名 span 应带 reverse 高亮（bg=5f87ff）
+        let book = &line.spans[1];
+        assert_eq!(
+            book.style.bg,
+            Some(ratatui::style::Color::Rgb(0x5f, 0x87, 0xff)),
+            "书名应高亮块（bg）"
+        );
+        // 115② 书名右 1 空格、③ 进度带 ---- 装饰、结构=6 span
+        assert_eq!(line.spans[2].content.as_ref(), " ", "书名右 1 空格");
+        assert_eq!(line.spans.len(), 6, "115 结构应 6 span");
+        let p = line.spans[5].content.as_ref();
+        assert!(
+            p.starts_with("---- ") && p.ends_with(" ----"),
+            "进度应 ---- 装饰: {p}"
+        );
+        assert!(p.contains("1/1章") && p.contains("行"), "进度含章行: {p}");
+    }
+
+    /// 115①⑤：行字优先保住 + dash 4→0 逐级收紧且 dash=0 仍留空格。
+    #[test]
+    fn frame_status_row_and_dash_shrink() {
+        let chs = vec![Chapter {
+            index: 1,
+            item_id: "a".into(),
+            title: "一".into(),
+        }];
+        // 超长书名逼迫压缩
+        let mut rd = Reader::new("书".repeat(60), chs);
+        rd.lines = (0..100).map(|i| Line::from(format!("L{i}"))).collect();
+        rebuild_paras(&mut rd);
+        // ① 中等宽度：行字必须保住（不降级丢行）
+        let (_, fill, p) = frame_status_fit(&rd, 60);
+        assert!(p.contains("行"), "60 宽行字应保住: {p}");
+        assert!(
+            p.starts_with("---- ") && p.ends_with(" ----"),
+            "60 宽 dash=4: {p}"
+        );
+        assert!(!fill.is_empty(), "填充不应为空");
+        // ⑤ 收紧趋势：宽度递减时 dash 数单调不升（4→3→2→1→0）
+        let mut last_dash = usize::MAX;
+        let mut seen_zero = false;
+        for w in [60u16, 52, 46, 42, 40, 38, 36, 34, 32] {
+            let (_, _, p) = frame_status_fit(&rd, w);
+            let dashes = p.split(' ').next().unwrap_or("").len();
+            if seen_zero {
+                assert_eq!(dashes, 0, "已收紧到 0 不应回升: w={w} {p}");
+            } else if dashes == 0 {
+                seen_zero = true;
+            } else {
+                assert!(dashes <= last_dash, "dash 应单调不升: w={w} {p}");
+                last_dash = dashes;
+            }
+        }
+        // ⑤ dash=0 仍保留空格（prog 两侧各 1）
+        let (_, _, p0) = frame_status_fit(&rd, 32);
+        let trimmed = p0.trim();
+        assert!(
+            p0.starts_with(' ') && p0.ends_with(' '),
+            "dash=0 仍留空格: {p0:?}"
+        );
+        assert!(
+            !trimmed.starts_with('-') && !trimmed.ends_with('-'),
+            "无 dash 残留: {p0:?}"
+        );
+        // ① 极窄降级前先保行：dash=0 硬装截书名也保行字
+        let (b, fill, p) = frame_status_fit(&rd, 30);
+        assert!(p.contains("行"), "30 宽硬装仍保行: {p}");
+        assert!(!fill.is_empty(), "30 宽 fill 应在: {p}");
+        let _ = b;
+    }
+
     #[test]
     fn frame_status_fit_never_truncates() {
         let chs = vec![Chapter {

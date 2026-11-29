@@ -1,6 +1,6 @@
 # fq — A Rust FanqieNovel CLI
 
-番茄小说（FanqieNovel）命令行下载器：正文 / 有声书 / 书架 / 阅读数据，一条命令离线归档。
+番茄小说（FanqieNovel）命令行工具箱：下载归档 + TUI 阅读 + 书籍信息 + 语音合成，一条命令离线可用。
 
 - **正文**：txt / epub，批量并发、增量更新、章节范围
 - **有声书**：官方音源 CENC 解密，默认 remux Ogg Opus（零转码可播优先），`-c mp3` 转 MP3，`-c m4a` 保原容器，`--cover` 嵌封面
@@ -8,7 +8,8 @@
 - **书架**：本地 / 云端（需登录 Cookie），分组、过滤、一键更新
 - **阅读数据**：进度时间线、阅读历史、云端文件夹、划线笔记
 - **透传**：`fq api <path>` 直达任意端点，`serve` 起本地 HTTP 服务
-- **TTS**：edge-tts 把正文合成为语音
+- **TTS**：edge-tts 把正文合成为语音（文件 / 目录 / 内联文字 / `-` 读标准输入）
+- **阅读**：`view` TUI 阅读器——分栏目录+正文、段落光标、翻页/切章/看图、zen 全屏、进度记忆
 
 目标环境 Android Termux（aarch64），也提供 x86_64 Linux 静态二进制。
 
@@ -71,13 +72,12 @@ fq --help                       # 全部命令
 | `e` | 外部编辑器只读打开当前章（`-e` / `config ui.editor` / `EDITOR`；vim 系自动 `-R`） |
 | `q` | 退出（记忆进度） |
 
-翻页方向：`config ui.page_mode` = `right-left`（默认）左右渲染 / `up-down` 上下渲染。
 
 `info` 子命令：`overview`（默认）/ `chapters` / `intro` / `author` / `comments` / `cover` / `relative` / `audio`；发现类 `recommend` / `category`；个人数据 `folders` / `history` / `progress` / `user` / `highlights`（需登录，均可 `--json`）。
 
-TARGET 支持 `id`、`key`（关键词选书）、本地已下载目录（批量增量）与 `@shelf/组名`（书架分组逐本，`@shelf.` 点分隔同义）。组引用仅 `download` / `update` / `audio` 支持；`view` / `info` 等单本命令遇组提示「不支持组」，无法解析的路径报「无法识别的路径」。
+TARGET 支持 `id`、`key`（关键词选书）、本地已下载目录（批量增量）与 `@shelf/组名`（书架分组逐本，`@shelf.` 点分隔同义）。组引用仅 `fetch book` / `fetch update` / `fetch audio` 支持；`view` / `info` 等单本命令遇组提示「不支持组」，无法解析的路径报「无法识别的路径」。
 
-## download — 下载正文
+## fetch book — 下载正文
 
 ```sh
 fq d <id>
@@ -87,7 +87,7 @@ fq d <id> -f                       # 强制覆盖
 fq d <书名>                             # 关键词交互选书
 ```
 
-## audio — 下载有声书
+## fetch audio — 下载有声书
 
 ```sh
 fq a <id> -r 1-50 -j 6       # 范围 + 并发
@@ -103,7 +103,7 @@ fq a <id> --cover            # 新下载的 MP3 嵌入书籍封面
 > **输出格式**：第三方源直出真 MP3；番茄官方源是 Opus 编码的 MP4，装有 ffmpeg 时默认 `ffmpeg -c copy` remux 为 Ogg Opus（零转码、秒级、通用可播），`-c mp3` 改走 libmp3lame 64k 转码（iOS/Windows Media Player 兼容），无 ffmpeg 则降级保留 `.m4a`（仅 VLC/mpv/Android 10+ 等可播，下载时提示一次）。`-c m4a` 跳过转码；`--cover` 整本书取一次封面写入每章 APIC，仅对新下载的 MP3 生效；同义配置键 `audio.mp3` / `audio.keep_m4a` / `audio.cover`。
 >
 
-## update — 增量更新
+## fetch update — 增量更新
 
 ```sh
 fq u <id>               # 按 ID 更新（按文件名补缺，含中间缺章）

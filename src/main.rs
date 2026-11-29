@@ -17,7 +17,7 @@ use clap::{CommandFactory, FromArgMatches, Parser, Subcommand};
 use std::path::Path;
 use types::Config;
 
-/// `fq config` 子命令（省并式，m0162：list 并入 get --all）
+/// fq config 子命令，省并式：list 并入 get --all
 #[derive(Subcommand)]
 enum ConfigCmd {
     /// 查看配置：单键详情，或 -a 列全部
@@ -34,14 +34,14 @@ enum ConfigCmd {
         /// 新值
         value: String,
     },
-    /// 删除配置键（回退默认值）
+    /// 删除配置键，回退默认值
     Unset {
         /// 点号键
         key: String,
     },
-    /// 生成默认配置文件（含逐键说明）
+    /// 生成默认配置文件，含逐键说明
     Init {
-        #[arg(long, help = "覆盖已存在文件（升级键说明模板）")]
+        #[arg(long, help = "覆盖已存在文件，含升级键说明模板")]
         force: bool,
     },
 }
@@ -82,20 +82,20 @@ enum Cmd {
         auto: Option<usize>,
         #[arg(long, help = "仅展示搜索结果")]
         dry_run: bool,
-        #[arg(short = 'o', long, help = "输出目录（仅 -D）")]
+        #[arg(short = 'o', long, help = "输出目录，仅 -D")]
         output: Option<String>,
-        #[arg(short = 'j', long, help = "并发数（仅 -D）")]
+        #[arg(short = 'j', long, help = "并发数，仅 -D")]
         jobs: Option<usize>,
-        #[arg(short = 'r', long, help = "章节范围 1-50 / -5 / 10-（仅 -D）")]
+        #[arg(short = 'r', long, help = "章节范围 1-50 / -5 / 10-，仅 -D")]
         range: Option<String>,
         #[arg(
             short = 't',
             long,
             value_name = "type",
-            help = "输出格式: txt / epub（仅 -D）"
+            help = "输出格式: txt / epub，仅 -D"
         )]
         format: Option<String>,
-        #[arg(short = 'i', long, default_value = "0", help = "请求间隔毫秒（仅 -D）")]
+        #[arg(short = 'i', long, default_value = "0", help = "请求间隔毫秒，仅 -D")]
         interval: u64,
     },
     /// 查看书籍信息
@@ -135,17 +135,21 @@ enum Cmd {
         clear: bool,
     },
     /// 查看/修改配置
+    ///
+    /// 键名格式：组名.键名，如 ui.status_book_style、download.format、cache.enabled；fq config get <键> 显示类型、当前值、默认值与设置示例。
+    ///
+    /// 输入类型：bool 用 true/false；颜色用 #RRGGBB 或命名色；路径为任意文件/目录；可选值见各键说明中 = 后内容。
     #[command(display_order = 33)]
     Config {
         #[command(subcommand)]
         cmd: Option<ConfigCmd>,
-        /// 键（旧式 git 用法，兼容保留）
+        /// 键，兼容旧式 git 用法
         key: Option<String>,
-        /// 新值（旧式）
+        /// 新值
         value: Option<String>,
-        #[arg(long, help = "列出全部键值（旧式，等价 get --all）")]
+        #[arg(long, help = "列出全部键值，等价 get --all")]
         list: bool,
-        #[arg(long, help = "删除该键（旧式）")]
+        #[arg(long, help = "删除该键")]
         unset: bool,
         #[arg(long, help = "config init 时覆盖已存在文件")]
         force: bool,
@@ -181,11 +185,7 @@ enum Cmd {
         book_id: String,
         #[arg(short = 'r', long, help = "章节范围 1-50 / -5 / 10-")]
         range: Option<String>,
-        #[arg(
-            short = 'e',
-            long = "editor",
-            help = "外部编辑器命令（只读打开当前章）"
-        )]
+        #[arg(short = 'e', long = "editor", help = "外部编辑器命令，只读打开当前章")]
         editor: Option<String>,
         #[command(flatten)]
         pick: PickArgs,
@@ -206,17 +206,14 @@ enum Cmd {
     Custom(Vec<String>),
 }
 
-/// fetch 子命令组（110）：原顶层 download/audio/update/tts 移入，usage/help 原样保留。
+/// fetch 子命令组：拉取小说正文、音频、增量更新与文本转语音。
 #[derive(Subcommand)]
 enum FetchCmd {
-    /// 下载正文（原 download）
+    /// 拉取小说正文
     #[command(alias = "b")]
     #[command(alias = "d")]
     Book {
-        #[arg(
-            value_name = "id|path|@shelf/组",
-            help = "id、key、已下载目录或 @shelf/组名"
-        )]
+        #[arg(value_name = "id|key|path", help = "id、key、已下载目录或 @shelf/组名")]
         book_id: String,
         #[arg(short = 'o', long, help = "输出目录")]
         output: Option<String>,
@@ -233,7 +230,7 @@ enum FetchCmd {
         #[command(flatten)]
         pick: PickArgs,
     },
-    /// 下载语音（原 audio）
+    /// 拉取小说音频
     #[command(alias = "a")]
     Audio {
         #[arg(value_name = "id|key", help = "id 或 key")]
@@ -254,14 +251,14 @@ enum FetchCmd {
             short = 'T',
             long = "type",
             value_name = "类型",
-            help = "来源 real|ai|tts（真人讲书/智能朗读/本地合成，互斥）"
+            help = "来源 real|ai|tts，真人讲书/智能朗读/本地合成，互斥"
         )]
         only: Option<String>,
         #[arg(
             short = 'c',
             long = "container",
             value_name = "容器",
-            help = "输出容器 m4a/mp3/ogg（默认 ogg）"
+            help = "输出容器 m4a/mp3/ogg"
         )]
         container: Option<String>,
         #[arg(
@@ -283,13 +280,10 @@ enum FetchCmd {
         #[command(flatten)]
         pick: PickArgs,
     },
-    /// 增量更新已下载的书籍（原 update）
+    /// 拉取增量更新
     #[command(alias = "u")]
     Update {
-        #[arg(
-            value_name = "id|path|@shelf/组",
-            help = "id、key、已下载目录或 @shelf/组名"
-        )]
+        #[arg(value_name = "id|key|path", help = "id、key、已下载目录或 @shelf/组名")]
         target: String,
         #[arg(short = 'o', long, help = "输出目录")]
         output: Option<String>,
@@ -309,37 +303,43 @@ enum FetchCmd {
         #[arg(short = 'i', long, default_value = "0", help = "请求间隔毫秒")]
         interval: u64,
     },
-    /// 文本转语音（原 tts，等价 fq fetch audio -T tts）
+    /// 文本转语音：文件、目录、内联文字，或 - 读标准输入
     #[command(alias = "t")]
     Tts {
+        /// 文件、目录、内联文字，或 - 读标准输入
+        #[arg(value_name = "text|path", help = "文件、目录、内联文字，- 读标准输入")]
         path: String,
-        #[arg(long, default_value = "zh-CN-XiaoxiaoNeural", help = "Edge-TTS 语音名")]
+        #[arg(
+            long,
+            default_value = "zh-CN-XiaoxiaoNeural",
+            help = "Edge-TTS 语音名，如 zh-CN-XiaoxiaoNeural"
+        )]
         voice: String,
-        #[arg(short = 'j', long, help = "并发数")]
+        #[arg(short = 'j', long, help = "目录批量并发数：默认 1，上限 8")]
         jobs: Option<usize>,
     },
 }
 
-/// key 搜索选书序号 flag（99/104）：多结果时取第 n 个、跳过手动输入；-n 优先于 search.mode
+/// 选书序号 flag：多结果时静默取第 n 个，-n 优先于 search.mode
 #[derive(clap::Args)]
 struct PickArgs {
     #[arg(
         short = 'n',
         long = "nth",
         value_name = "n",
-        help = "key 多结果时取第 n 个（跳过手动输入）"
+        help = "静默选取搜索第n个结果"
     )]
     nth: Option<usize>,
 }
 
 /// `fq info` 子命令：书籍 section + 发现流 + 个人数据。
-/// 原位置参数 section 改为真子命令，flag 按子命令归属（通用 flag 仅 --timeout/-v）。
+/// 真子命令结构，flag 按子命令归属，通用 flag 仅 --timeout/-v。
 #[derive(Subcommand)]
 enum InfoCmd {
     /// 概览：标题/热度/简介 + 前 N 章 + 前 N 条书评
     Overview {
         /// id 或 key
-        #[arg(value_name = "id|path|@shelf/组", help = "id、key、目录或 @shelf/组名")]
+        #[arg(value_name = "id|key|path", help = "id、key、目录或 @shelf/组名")]
         book_id: String,
         #[arg(short = 'r', long, help = "章节范围")]
         range: Option<String>,
@@ -350,7 +350,7 @@ enum InfoCmd {
         #[command(flatten)]
         pick: PickArgs,
     },
-    /// 目录（含 item_id）
+    /// 目录，含 item_id
     Chapters {
         #[arg(value_name = "id|key", help = "id 或 key")]
         book_id: String,
@@ -466,13 +466,13 @@ enum InfoCmd {
     },
 }
 
-/// `fq shelf` 子命令（42②：裸 shelf 报错要求子命令，list 为书架入口）。
-/// 预留：查看类可加 `--dump` flag 打印原始结构（42④，暂未实现）。
+/// fq shelf 子命令：裸 shelf 报错要求子命令，list 为书架入口。
+/// 预留：查看类可加 --dump flag 打印原始结构，暂未实现。
 #[derive(Subcommand)]
 enum ShelfCmd {
     /// 书架列表：未登录显示本地，已登录显示云端，--local 强制本地
     List {
-        /// 组名：指定则显示该组内书目，无参显示第一层（未分组书 + 分组条目）
+        /// 组名：指定则显示该组内书目，无参显示第一层，含未分组书与分组条目
         group: Option<String>,
         #[arg(long, help = "显示本地书架")]
         local: bool,
@@ -563,8 +563,8 @@ const FLAG_HELP: &[(&str, &str, FlagDoc)] = &[
     ]}),
     ("audio", "--type", FlagDoc { brief: "来源 real|ai|tts", takes_value: true, fields: &[
         ("类型", "字符串"),
-        ("取值", "real 真人讲书版 / ai 智能朗读 / tts 本地合成（Edge-TTS），三者互斥"),
-        ("说明", "real 自动发现最热真人听书版；ai 用文字版音色配 --tone；tts 先下正文再本地合成 MP3（需 edge-tts）"),
+        ("取值", "real 真人讲书版 / ai 智能朗读 / tts 本地合成 Edge-TTS；三者互斥"),
+        ("说明", "real 自动发现最热真人听书版；ai 用文字版音色配 --tone；tts 先下正文再本地合成 MP3，需 edge-tts"),
         ("示例", "fq fetch audio <id> -T real    fq fetch audio <id> -T ai --tone 6    fq fetch audio <id> -T tts"),
         ("相关", "--tone --voice -c/--container"),
         ("查询", "fq info relative <id> 查看该书真人版"),
@@ -828,7 +828,11 @@ fn option_rows(cmd: &clap::Command) -> Vec<(String, String)> {
             continue;
         }
         let long = a.get_long().unwrap_or("");
-        let is_sub = SUBITEMS.iter().any(|(_, ch)| ch.contains(&long));
+        // 114：仅当 parent 是本 cmd 真实 flag 时才把 child 当子行跳过——
+        // 无 long="ai"/"tts" 父 arg 的命令（如 fetch tts）voice 不再被误吞
+        let is_sub = SUBITEMS.iter().any(|(parent, ch)| {
+            ch.contains(&long) && cmd.get_arguments().any(|pa| pa.get_long() == Some(*parent))
+        });
         if is_sub {
             continue;
         }
@@ -963,8 +967,22 @@ fn render_sub_help(path: &[String], examples: bool) {
     for t in path {
         cmd = cmd.find_subcommand(t).expect("path validated").clone();
     }
-    let about = cmd.get_about().map(|a| a.to_string()).unwrap_or_default();
-    crate::emit_line(about.lines().next().unwrap_or("").trim());
+    // 114⑥：有 long_about 全量渲染（键名格式/输入类型等长段），否则 about 首行
+    let text = match cmd.get_long_about() {
+        Some(l) => l.to_string(),
+        None => cmd
+            .get_about()
+            .map(|a| a.to_string())
+            .unwrap_or_default()
+            .lines()
+            .next()
+            .unwrap_or("")
+            .trim()
+            .to_string(),
+    };
+    for l in text.lines() {
+        crate::emit_line(l);
+    }
     crate::emit_line("");
     let usage = crate::helpfile::usage_of(&cmd, &path.join(" "));
     crate::emit_line(&format!("{TITLE}Usage:{RST} {usage}"));
@@ -1476,11 +1494,20 @@ async fn resolve_book_id(
         }
         return None;
     }
+    // 114①：-n 仅搜索语境有效——直取 id（未经过搜索）给 -n → 报错
     if target.chars().all(|c| c.is_ascii_digit()) && target.len() >= 10 {
+        if nth.is_some() {
+            eprintln!("  err -n/--nth 仅搜索语境有效：{target} 直接识别为书籍 id，未经过搜索");
+            return None;
+        }
         return Some((target, None));
     }
     if let Some(rest) = target.strip_prefix("N_") {
         if !rest.is_empty() && rest.chars().all(|c| c.is_ascii_digit()) {
+            if nth.is_some() {
+                eprintln!("  err -n/--nth 仅搜索语境有效：{target} 直接识别为书籍 id，未经过搜索");
+                return None;
+            }
             return Some((target, None));
         }
     }
@@ -1694,6 +1721,7 @@ async fn dispatch_audio(
             "",
             "external",
             vb,
+            None,
         )
         .await;
         return;
@@ -1810,13 +1838,7 @@ async fn dispatch_update(
 }
 
 #[allow(clippy::too_many_arguments)]
-async fn dispatch_tts(
-    path: String,
-    voice: &str,
-    _jobs: Option<usize>,
-    verbose: bool,
-    cfg: &Config,
-) {
+async fn dispatch_tts(path: String, voice: &str, jobs: Option<usize>, verbose: bool, cfg: &Config) {
     let vb = verbose || cfg.verbose;
     workflow::audio::run_tts(
         &path,
@@ -1831,6 +1853,7 @@ async fn dispatch_tts(
         "",
         "external",
         vb,
+        jobs,
     )
     .await;
 }

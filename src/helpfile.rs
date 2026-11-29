@@ -188,6 +188,11 @@ const CONVENTION: &str = "\
 fq 命令参考 — 命令的格式与目的、各参数与端点的作用、底层 API 请求格式
 
   <尖括号> 必填参数 · [方括号] 可选参数 · | 分隔二选一
+  TARGET 能输入什么（<id|key|path> 等占位的取值）:
+    id    纯数字 book_id，如 7185478854738185271
+    key   书名关键词，交互选书，如 诡秘之主
+    path  本地已下载目录，如 ./output
+    @shelf/组名  书架分组逐本处理，@shelf. 点分隔同义，如 @shelf/推理
   全局选项，任何命令都可用: --timeout <秒> 请求超时 · -v 详细日志
   单条命令的完整帮助: fq <命令> --help
 
@@ -206,9 +211,9 @@ fq api 把任意端点路径交给 fqapi 核心执行，自动携带签名与设
   -d 请求体  POST/PUT 的 body 原文
   --jq 路径  按点号路径从响应取值，如 data.book_name；无匹配退出码 1
   --status   HTTP 状态码打到 stderr，stdout 只留数据
-  --list     打印端点清单（方法/路径/必填参数/说明）
+  --list     打印端点清单，含方法/路径/必填参数/说明
 
-端点清单（未列入的路径同样可透传；fq api --list 输出同表）:
+端点清单，未列入的路径同样可透传，fq api --list 输出同表:
 ";
 
 /// 端点清单之后：各命令实际发出的请求格式。
@@ -266,9 +271,9 @@ fq info highlights
   GET /reading/reader/bookmark/personal_list/              划线书单，需 Cookie
 
 fq view <id|key> [-r 范围]
-  GET /api/v1/books/{book_id}/directory                    取目录与 item_id（TUI 逐章）
+  GET /api/v1/books/{book_id}/directory                    取目录与 item_id，TUI 逐章
   GET /api/v1/chapters/{item_id}                           单章正文，n/p 切章时加载
-  GET /api/v1/books/{book_id}                              书名（顶栏，失败回退 id）
+  GET /api/v1/books/{book_id}                              书名，顶栏，失败回退 id
 
 fq download <id> [-r 范围]
   GET /api/v1/books/{book_id}/directory                    取目录与 item_id
@@ -306,24 +311,23 @@ fq api <路径>
 /// view TUI 快捷键（m0137：快捷键明细只在 README/help.txt 说明，view 内不写）。
 fn view_tui_section() -> String {
     r##"
-## view TUI 快捷键（阅读界面按 ? 或 h 打开内置帮助）
+## view TUI 快捷键 · 阅读界面按 ? 或 h 打开内置帮助
 
   导航
-    j k / ↑ ↓       移动段落选中光标（整段高亮，图片段不高亮）
-    ← →              平行翻页（光标落同相对段；上下滚到屏底自动翻页）
+    j k / ↑ ↓       移动段落选中光标，整段高亮，图片段不高亮
+    ← →              平行翻页，光标落同相对段，上下滚到屏底自动翻页
     , .              上翻 2/3 页 / 下翻 1/2 页
     < > 或 n p       上一章 / 下一章
     d u              半页滚动
     g G              章首 / 章尾
-    Tab / t / Esc    目录面板（Enter 跳转选中章）
+    Tab / t / Esc    目录面板，Enter 跳转选中章
   查看
     space            放大光标处图片
     i                放大视窗内第一张图
-    z                zen 全屏（四边框，标题为章节名，底框进度）
-    ? / h            打开 / 关闭帮助（Esc 返回）
-    q                退出（记忆进度）
+    z                zen 全屏，四边框，标题为章节名，底框进度
+    ? / h            打开 / 关闭帮助，Esc 返回
+    q                退出，记忆进度
   说明
-    翻页方向由 config ui.page_mode 决定：right-left（默认）左右渲染 / up-down 上下渲染
 "##
     .to_string()
 }

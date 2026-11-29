@@ -122,8 +122,8 @@ impl Config {
                         "ui_clip_len" => cfg.ui_clip_len = v.parse().unwrap_or(40),
                         "ui_color" => cfg.ui_color = v != "false",
                         "ui_help_examples" => cfg.ui_help_examples = v != "false",
+                        "status_book_style" => cfg.ui_status_book_style = v.into(),
                         "mode" => cfg.search_mode = v.into(),
-                        "page_mode" => cfg.ui_page_mode = v.into(),
                         "view_mode" => cfg.ui_view_mode = v.into(),
                         "gutter" => cfg.ui_gutter = v.parse().unwrap_or(1),
                         "scroll_edge" => cfg.ui_scroll_edge = v.parse().unwrap_or(25),
@@ -256,8 +256,7 @@ ui_color = true
 # false=help 不带 Examples 段（默认），true=各命令 help 底部追加示例
 ui_help_examples = false
 # 阅读翻页模式：right-left=左右渲染（默认）/ up-down=上下渲染
-page_mode = right-left
-# 阅读视图默认模式：normal=分栏（默认）/ zen=全屏四边框（TUI 内 z 临时切换当次）
+# 阅读视图默认模式：normal=分栏 / zen=全屏四边框（TUI 内 z 临时切换当次）
 view_mode = normal
 # 正文/zen/help 距框内边距空格数（1 或 2，左右对称）
 gutter = 1
@@ -267,12 +266,14 @@ scroll_edge = 25
 tail_blank = 1
 # 过渡动画帧数（0=关闭动画；越大越平滑）
 anim_frames = 3
+# 底框书名样式（复合 token 逗号分隔：颜色 #RRGGBB/命名色 + reverse 反色高亮 + bold/dim；normal 去反色）
+status_book_style = #5f87ff,reverse
 # 外部编辑器命令（view 按 e 打开）：空=依次 VISUAL/EDITOR→探测 nvim/vim/micro/leaf/glow
 editor =
 
 ## Theme
 [theme]
-# TUI 主题预设：default=现版配色（默认）/ nord / dracula / gruvbox
+# TUI 主题预设：default=现版配色 / nord / dracula / gruvbox
 preset = default
 # 单项覆盖 #RRGGBB（留空=用预设）：边框/标题/正文/目录/选中/状态
 border =
@@ -532,9 +533,6 @@ pub const KEYS: &[KeyEntry] = &[
     ("search.mode", "mode", "search", Kind::Str, |c| {
         c.search_mode.clone()
     }),
-    ("ui.page_mode", "page_mode", "ui", Kind::Str, |c| {
-        c.ui_page_mode.clone()
-    }),
     ("ui.view_mode", "view_mode", "ui", Kind::Str, |c| {
         c.ui_view_mode.clone()
     }),
@@ -553,6 +551,13 @@ pub const KEYS: &[KeyEntry] = &[
     ("ui.editor", "editor", "ui", Kind::Str, |c| {
         c.ui_editor.clone()
     }),
+    (
+        "ui.status_book_style",
+        "status_book_style",
+        "ui",
+        Kind::Str,
+        |c| c.ui_status_book_style.clone(),
+    ),
     ("theme.preset", "preset", "theme", Kind::Str, |c| {
         c.ui_theme.clone()
     }),
@@ -599,7 +604,7 @@ const CONFIG_HELP: &[(&str, &str, &str)] = &[
     ("audio.abr", "MP3 压缩码率", "0=不重编码；32/64/128 kbps"),
     ("audio.post_process", "后处理命令模板", "{input} {output} 占位；如 lame --abr 32 {input} {output}"),
     ("audio.keep_m4a", "保持 m4a 原样", "true=不解码重编码；默认 false 有 ffmpeg 即 remux Ogg；audio --keep-m4a 同义覆盖"),
-    ("audio.mp3", "转码 MP3", "true=有 ffmpeg 时 libmp3lame 转码 MP3（iOS/WMP 兜底）；默认 false 输出 Ogg Opus；audio --mp3 同义覆盖，与 --keep-m4a 互斥"),
+    ("audio.mp3", "转码 MP3", "true=有 ffmpeg 时 libmp3lame 转码 MP3，iOS/WMP 兜底；默认 false 输出 Ogg Opus；audio --mp3 同义覆盖，与 --keep-m4a 互斥"),
     ("audio.cover", "嵌入书籍封面", "true=新下载 MP3 写入 ID3 APIC；audio --cover 同义覆盖"),
     ("tts.rate", "Edge-TTS 语速", "如 +0% / +10%；audio --tts 时生效"),
     ("tts.volume", "Edge-TTS 音量", "如 +0% / -20%"),
@@ -616,16 +621,16 @@ const CONFIG_HELP: &[(&str, &str, &str)] = &[
     (
         "search.mode",
         "key 搜索选书模式",
-        "first=多结果默认取第 1 个（默认）/ pick=列出后输入序号（-n 优先）",
+        "first=多结果默认取第 1 个 / pick=列出后输入序号，-n 优先",
     ),
-    ("ui.page_mode", "阅读翻页模式", "right-left=左右渲染（默认）/ up-down=上下渲染"),
-    ("ui.view_mode", "视图默认模式", "normal=分栏（默认）/ zen=全屏四边框；view TUI 内 z 临时切换当次"),
-    ("ui.gutter", "正文内边距", "正文/zen/help 距框空格数 1-2（默认 1），左右对称"),
-    ("ui.scroll_edge", "滚动边缘区", "上下滚动触发光标停驻区（距上端百分比）：25=1/4 屏（默认）、33≈1/3 屏"),
-    ("ui.tail_blank", "页尾空行", "翻页末尾保留空行数：1（默认）或 0"),
-    ("ui.anim_frames", "动画帧数", "翻页/滚动过渡帧数：3（默认）、0=关闭动画"),
+    ("ui.view_mode", "视图默认模式", "normal=分栏 / zen=全屏四边框；view TUI 内 z 临时切换当次"),
+    ("ui.gutter", "正文内边距", "正文/zen/help 距框空格数 1-2，该键默认 1，左右对称"),
+    ("ui.scroll_edge", "滚动边缘区", "上下滚动触发光标停驻区距上端百分比：25=1/4 屏，默认、33≈1/3 屏"),
+    ("ui.tail_blank", "页尾空行", "翻页末尾保留空行数：1 或 0，默认 1"),
+    ("ui.anim_frames", "动画帧数", "翻页/滚动过渡帧数：3、0=关闭动画，默认 3"),
+    ("ui.status_book_style", "底框书名样式", "复合 token 逗号分隔：颜色 #RRGGBB/命名色 + reverse 反色高亮 + bold/dim；如 #5f87ff,reverse 默认 / cyan,normal"),
     ("ui.editor", "外部编辑器", "view 按 e 打开；空=依次 VISUAL/EDITOR→探测 nvim/vim/micro/leaf/glow"),
-    ("theme.preset", "TUI 主题预设", "default=现版配色（默认）/ nord / dracula / gruvbox"),
+    ("theme.preset", "TUI 主题预设", "default=现版配色 / nord / dracula / gruvbox"),
     ("theme.border", "主题·边框", "view 边框色，#RRGGBB；留空=用预设"),
     ("theme.title", "主题·标题", "面板标题与章题色，#RRGGBB；留空=用预设"),
     ("theme.content", "主题·正文", "正文文本色，#RRGGBB；留空=用预设"),
@@ -945,10 +950,18 @@ mod tests {
     use super::*;
 
     #[test]
-    fn default_view_and_page_mode() {
+    fn default_view_and_status_style() {
         let c = Config::default();
         assert_eq!(c.ui_view_mode, "normal");
-        assert_eq!(c.ui_page_mode, "right-left");
+        assert_eq!(c.ui_status_book_style, "#5f87ff,reverse");
+        assert!(
+            KEYS.iter().any(|k| k.0 == "ui.status_book_style"),
+            "KEYS 应含 status_book_style"
+        );
+        assert!(
+            CONFIG_HELP.iter().any(|k| k.0 == "ui.status_book_style"),
+            "CONFIG_HELP 应含"
+        );
     }
 
     /// 103：config 四键默认值与 KEYS 在位。
