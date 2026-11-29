@@ -383,6 +383,12 @@ fn draw_frame(
 }
 
 /// 122② 帧预算：draw 耗时计入 16ms 预算内（原实现 draw 后再睡 16ms → fps<60 卡顿）。
+/// 130 连续翻页：帧间检测排队输入（poll 只查询不消费），有键即让位处理——
+/// 连按时键不再等动画播完（≤16ms 粒度），末帧仍落目标态。
+fn input_pending() -> bool {
+    crossterm::event::poll(std::time::Duration::ZERO).unwrap_or(false)
+}
+
 fn frame_sleep(frame_start: std::time::Instant) {
     let budget = std::time::Duration::from_millis(16);
     let used = frame_start.elapsed();
@@ -409,6 +415,9 @@ fn animate_scroll(
         rd.scroll = scroll_lerp(old, new, k as u32, frames as u32);
         draw_frame(term, rd)?;
         frame_sleep(frame_start);
+        if input_pending() {
+            break; // 130：有键排队——中断让位，末帧落 new
+        }
     }
     rd.scroll = new;
     sync_begin(term);
@@ -540,6 +549,9 @@ fn animate_page_flip(
         .map_err(|e| e.to_string())?;
         sync_end(term);
         frame_sleep(frame_start);
+        if input_pending() {
+            break; // 130：有键排队——中断让位，末帧落 new
+        }
     }
     rd.scroll = new;
     sync_begin(term);
@@ -820,14 +832,13 @@ fn prefetch_neighbors(rd: &Reader, api: &Client) {
     }
     let mut to_fetch: Vec<String> = Vec::new();
     {
-        use std::collections::HashSet;
         let cur = rd.cur.min(rd.chs.len() - 1);
-        let lo = cur.saturating_sub(3);
-        let hi = (cur + 3).min(rd.chs.len() - 1);
-        let keep: HashSet<String> = (lo..=hi).map(|i| rd.chs[i].item_id.clone()).collect();
-        let mut cache = rd.chapter_cache.lock().unwrap();
-        cache.retain(|k, _| keep.contains(k));
-        for d in [-1i64, 1] {
+        // 129（m0146「Allow it cache」）：不裁剪缓存——回翻/跳读后已取章节全部保留，
+        // 切章零等待；内存每章 ~20-50KB，翻完全本也仅十 MB 量级。
+        let cache = rd.chapter_cache.lock().unwrap();
+        // 129：预取深度 ±1 → ±5（130 连翻优化：80-300ms/键连按 5 次全在窗口内
+        // 一次就绪；Allow it cache 授权放宽，每章 ~20-50KB）
+        for d in [-5i64, -4, -3, -2, -1, 1, 2, 3, 4, 5] {
             let idx = cur as i64 + d;
             if idx < 0 || idx as usize >= rd.chs.len() {
                 continue;
