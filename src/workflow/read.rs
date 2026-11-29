@@ -448,28 +448,14 @@ fn content_rect(area: Rect, rd: &Reader) -> Rect {
     }
 }
 
-/// 只渲染正文段（动画合成用；框/目录/状态行不重画）。
-fn render_para_only(f: &mut Frame, rd: &Reader, rect: Rect) {
-    let body_style = if rd.focus == Focus::Content {
-        util::fg_t(rd.theme.content)
-    } else {
-        util::fg(DIM)
-    };
-    f.render_widget(
-        Paragraph::new(highlight_lines(rd))
-            .style(body_style)
-            .scroll((rd.scroll, 0)),
-        rect,
-    );
-}
-
 /// 112③ 水平翻页过渡：内容段旧页移出+新页滑入，框/目录/状态行按新页静止。
 /// dir>0 右翻（下一页自右入）；dir<0 左翻（上一页自左入）。16ms/帧，末帧落 new。
-/// 119②（m0161）smoothstep 缓动位移：起步缓→中段快→收尾缓（非匀速）。
+/// 128（m0259 变速宽幅）ease-out cubic：起步大步体感快、尾段平滑收敛（少帧也自然）。
 /// k∈[1,frames) 中间帧序号；返回列偏移 [0, w-1]。
 fn flip_off(w: u16, k: u16, frames: u16) -> u16 {
     let t = k as f32 / frames as f32;
-    let eased = t * t * (3.0 - 2.0 * t);
+    let u = 1.0 - t;
+    let eased = 1.0 - u * u * u; // 128 ease-out cubic（m0259 变速：起步大步、尾段平滑）
     ((w as f32 * eased) as u16).min(w.saturating_sub(1))
 }
 
@@ -489,37 +475,53 @@ fn animate_page_flip(
         term.draw(|f| draw(f, rd)).map_err(|e| e.to_string())?;
         return Ok(());
     }
+    // 128：预渲染两页整帧（一次性；sink 上画不产生终端输出）——
+    // 后续每帧只做「整帧 clone_from 底 + rect 列合成」，
+    // 省掉旧实现每帧 draw() 全算（layout/wrap/目录高亮）与重复建快照 ×2。
+    let mut probe: Terminal<CrosstermBackend<std::io::Sink>> =
+        Terminal::new(CrosstermBackend::new(std::io::sink())).map_err(|e| e.to_string())?;
+    rd.scroll = new;
+    let mut full_new = ratatui::buffer::Buffer::empty(Rect::new(0, 0, 0, 0));
+    probe
+        .draw(|f| {
+            draw(f, rd);
+            full_new = f.buffer_mut().clone();
+        })
+        .map_err(|e| e.to_string())?;
+    rd.scroll = old;
+    let mut full_old = ratatui::buffer::Buffer::empty(Rect::new(0, 0, 0, 0));
+    probe
+        .draw(|f| {
+            draw(f, rd);
+            full_old = f.buffer_mut().clone();
+        })
+        .map_err(|e| e.to_string())?;
+    rd.scroll = new;
+    // 静态底（新页整帧）+ 两页 rect 快照（相对索引）
+    let snap_rect = |b: &ratatui::buffer::Buffer| -> Vec<ratatui::buffer::Cell> {
+        let mut v = Vec::with_capacity((w as usize) * rect.height as usize);
+        for y in rect.y..rect.bottom() {
+            for x in rect.x..rect.right() {
+                v.push(b[(x, y)].clone());
+            }
+        }
+        v
+    };
+    let snap_new = snap_rect(&full_new);
+    let snap_old = snap_rect(&full_old);
+    let idx = |r: u16, y: u16| (y - rect.y) as usize * w as usize + r as usize;
     for k in 1..frames {
         let frame_start = std::time::Instant::now();
         let off = flip_off(w, k, frames);
-        rd.scroll = new;
         sync_begin(term);
         term.draw(|f| {
-            draw(f, rd); // 新页全屏（框/目录/状态=新章新位置）
-                         // 122③ 提速：快照只取 rect 子区（原全屏 clone×2 每帧多拷 ~2/3 cells）
-            let mut snap_new: Vec<ratatui::buffer::Cell> =
-                Vec::with_capacity((w as usize) * rect.height as usize);
-            for y in rect.y..rect.bottom() {
-                for x in rect.x..rect.right() {
-                    snap_new.push(f.buffer_mut()[(x, y)].clone());
-                }
-            }
-            rd.scroll = old;
-            render_para_only(f, rd, rect); // 内容段替换为旧页
-            let mut snap_old: Vec<ratatui::buffer::Cell> =
-                Vec::with_capacity((w as usize) * rect.height as usize);
-            for y in rect.y..rect.bottom() {
-                for x in rect.x..rect.right() {
-                    snap_old.push(f.buffer_mut()[(x, y)].clone());
-                }
-            }
+            // 128 层级①数据层：底帧一次 clone_from（静态区与上帧一致 → diff 零输出）
             let buf = f.buffer_mut();
-            // 相对索引：快照已是 rect 子区（119① 修复后免绝对坐标偏移）
-            let idx = |r: u16, y: u16| (y - rect.y) as usize * w as usize + r as usize;
+            buf.content.clone_from(&full_new.content);
+            // 层级②合成层：仅 rect 列合成写入（免每帧建快照）
             for y in rect.y..rect.bottom() {
                 for x in rect.x..rect.right() {
                     let rel = x - rect.x;
-                    // 列合成：dir>0 旧页左移出（左段旧[rel+off]）+新页右入；dir<0 镜像
                     let src_cell = if dir >= 0 {
                         if rel + off < w {
                             &snap_old[idx(rel + off, y)]
@@ -531,7 +533,7 @@ fn animate_page_flip(
                     } else {
                         &snap_old[idx(rel - off, y)]
                     };
-                    buf[(x, y)] = src_cell.clone();
+                    buf[(x, y)].clone_from(src_cell);
                 }
             }
         })
@@ -554,6 +556,12 @@ async fn loop_with(rd: &mut Reader, api: &Client, out: &mut Stdout) -> Result<()
     let mut shown: u16 = rd.scroll; // 上次绘制的窗口起点（103⑮ 过渡动画基准）
     loop {
         if rd.need_load {
+            // 124：正文未就绪先画骨架帧（目录+框+底框已就绪、正文区空）——
+            // 冷启动 reload 同步下载正文可能数秒~数十秒，避免 alt screen 后
+            // 长时间零输出（用户现场：底行空白/卡帧「尤其当冷启动时」）。
+            if rd.lines.is_empty() {
+                draw_frame(&mut term, rd)?;
+            }
             reload(rd, api, width).await?;
             rd.need_load = false;
             settle_pending(rd, height);
@@ -2207,29 +2215,28 @@ mod tests {
     }
 
     #[test]
-    fn flip_off_smoothstep_nonlinear() {
-        // 119②：中段位移应偏离匀速（k/frames），首末帧推进量先增后减
+    fn flip_off_easeout_decel() {
+        // 128（m0259 ease-out）：首帧推进大、逐帧递减、末帧收敛（体感快而稳）
         let (w, frames) = (100u16, 8u16);
         let offs: Vec<u16> = (1..frames).map(|k| flip_off(w, k, frames)).collect();
-        // 匀速值对照：明确偏离（如 k=1 → 匀速 12，smoothstep≈7）
+        // 匀速值对照：首帧大步（ease-out 快于匀速）
         let linear1 = w / frames; // 匀速首帧（k=1）
         assert!(
-            (offs[0] as i32 - linear1 as i32).abs() > 2,
-            "首帧应慢于匀速: {} vs {}",
+            offs[0] as i32 > linear1 as i32,
+            "首帧应快于匀速（体感快）: {} vs {}",
             offs[0],
             linear1
         );
-        // 相邻位移增量：首尾慢、中段快 = 非匀速（smoothstep 对称缓入缓出）
+        // 相邻推进量：首大尾小递减（起步大步、尾段平滑收敛）
         let d: Vec<i32> = offs
             .windows(2)
             .map(|w2| i32::from(w2[1]) - i32::from(w2[0]))
             .collect();
-        let maxd = *d.iter().max().unwrap();
+        assert!(d.iter().all(|&v| v > 0), "每帧仍推进: {d:?}");
         assert!(
-            d[0] < maxd && *d.last().unwrap() < maxd,
-            "首尾推进慢于中段（缓入缓出）: {d:?}"
+            d.windows(2).all(|w2| w2[0] >= w2[1]),
+            "推进量递减（ease-out 减速）: {d:?}"
         );
-        assert!(d.iter().all(|&v| v >= 0), "单调不减: {d:?}");
         assert!(offs.iter().all(|&o| o < w), "不越界: {offs:?}");
     }
 
