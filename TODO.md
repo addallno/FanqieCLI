@@ -254,3 +254,6 @@
 
 120. **🐛 状态行行号计数把段间空行算进去（m0162 用户）** — 用户原话：「实际上是为了渲染我们在每一段之间添加了空格。但是你居然在计数当中把空格行也算上了，这导致我往下翻一行时，它就会计两行的数。」——正文段落间为渲染插入的**空行被计入 total/pos 行号**，按 ↓ 视觉移动 1 行但行号跳 2。修复方向：read_pos/行号统计**剔除段间空行**（与渲染用的行模型对齐——计数用非空行/段行，或渲染时不再把空行算进 lines 列表），pos/total 语义=可见内容行。
 **完成（2026-11-29）**：read_pos 改非空前缀计数（prefix[i]=lines[..i] 非空行数，total=非空总数，段末 pos=prefix[end]）；单测 `line_pos_excludes_render_blank_lines`（3 内容段+空行 → 跨段 (1,3)→(2,3)→(3,3)，+1 非 +2）；50 段测试断言 100/100→50/50。77 passed。**`[x]` ✅v0.45.1
+
+121. **🎨 翻页动画整帧刷新（m0163 用户）** — 用户原话：「正常的左右翻页的话，它应该是从左往右的刷新，但是实际上在实现的过程当中，它是从上往下一行一行刷新动画的。」——每帧 term.draw 后 ratatui 按行序增量写 diff，终端逐行应用 → 横向滑动动画被纵向行刷撕裂=割裂感来源。修复方向：**crossterm BeginSynchronizedUpdate/EndSynchronizedUpdate（DCS 2026 synchronized output）包裹每帧 draw**——终端收完整帧一次应用；不支持的终端忽略该序列（安全降级）。验收：pty 输出含 `\x1b[?2026h`/`\x1b[?2026l` 包裹每帧 + 三绿 + 观感确认。
+**完成（2026-11-29）**：sync_begin/sync_end helper（crossterm 0.29 QueueableCommand + Begin/EndSynchronizedUpdate，Begin 后 flush → draw → End 后 flush）；包 animate_scroll 每帧+末帧、animate_page_flip 闭包帧+末帧。pty（/tmp/pty121.py）：`g` 翻页输出 7527 字节含 **3 对 `\x1b[?2026h`/`l`**、顺序 begin@0<end@7519 ✓。77 passed + clippy 0。**`[x]` ✅v0.45.2

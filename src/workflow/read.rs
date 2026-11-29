@@ -342,6 +342,26 @@ fn scroll_lerp(old: u16, new: u16, k: u32, frames: u32) -> u16 {
 
 /// 翻页/滚动过渡帧循环（103⑮，克制）：anim_frames 帧 × 16ms，末帧落 new。
 /// 超过 2 屏的大跳（切章、G 等）直接单帧；anim_frames ≤1 由调用方跳过。
+/// 121（m0164）帧同步输出（DCS ?2026 synchronized output）：终端收完整帧
+/// 一次应用——消除 ratatui 行序 diff 造成的逐行刷新撕裂（水平滑动看起来
+/// 一行行刷、上下滚动上下不同步的多重割裂）；不支持的终端忽略该序列，安全降级。
+fn sync_begin(term: &mut Terminal<CrosstermBackend<&mut Stdout>>) {
+    use crossterm::QueueableCommand;
+    use std::io::Write;
+    let _ = term
+        .backend_mut()
+        .queue(crossterm::terminal::BeginSynchronizedUpdate);
+    let _ = term.backend_mut().flush();
+}
+fn sync_end(term: &mut Terminal<CrosstermBackend<&mut Stdout>>) {
+    use crossterm::QueueableCommand;
+    use std::io::Write;
+    let _ = term
+        .backend_mut()
+        .queue(crossterm::terminal::EndSynchronizedUpdate);
+    let _ = term.backend_mut().flush();
+}
+
 fn animate_scroll(
     term: &mut Terminal<CrosstermBackend<&mut Stdout>>,
     rd: &mut Reader,
@@ -358,11 +378,15 @@ fn animate_scroll(
     let frames = rd.anim_frames.max(2);
     for k in 1..frames {
         rd.scroll = scroll_lerp(old, new, k as u32, frames as u32);
+        sync_begin(term);
         term.draw(|f| draw(f, rd)).map_err(|e| e.to_string())?;
+        sync_end(term);
         std::thread::sleep(std::time::Duration::from_millis(16));
     }
     rd.scroll = new;
+    sync_begin(term);
     term.draw(|f| draw(f, rd)).map_err(|e| e.to_string())?;
+    sync_end(term);
     Ok(())
 }
 
@@ -441,6 +465,7 @@ fn animate_page_flip(
     for k in 1..frames {
         let off = flip_off(w, k, frames);
         rd.scroll = new;
+        sync_begin(term);
         term.draw(|f| {
             draw(f, rd); // 新页全屏（框/目录/状态=新章新位置）
             let snap_new = f.buffer_mut().clone();
@@ -471,10 +496,13 @@ fn animate_page_flip(
             }
         })
         .map_err(|e| e.to_string())?;
+        sync_end(term);
         std::thread::sleep(std::time::Duration::from_millis(16));
     }
     rd.scroll = new;
+    sync_begin(term);
     term.draw(|f| draw(f, rd)).map_err(|e| e.to_string())?;
+    sync_end(term);
     Ok(())
 }
 
