@@ -51,7 +51,7 @@ enum ConfigCmd {
     name = "fq",
     version,
     about = "番茄小说下载器",
-    subcommand_help_heading = "Subcommands"
+    subcommand_help_heading = "Subcommand(s)"
 )]
 struct Cli {
     // 仅顶层出现（不进子命令 help）；须置于子命令前：fq --catalog-url X search …
@@ -101,7 +101,7 @@ enum Cmd {
     /// 查看书籍信息
     #[command(alias = "i")]
     #[command(display_order = 11)]
-    #[command(subcommand_help_heading = "Subcommands")]
+    #[command(subcommand_help_heading = "Subcommand(s)")]
     Info {
         #[command(subcommand)]
         cmd: InfoCmd,
@@ -109,7 +109,7 @@ enum Cmd {
     /// 获取：fetch book|audio|update|tts
     #[command(alias = "f")]
     #[command(display_order = 19)]
-    #[command(subcommand_help_heading = "Subcommands")]
+    #[command(subcommand_help_heading = "Subcommand(s)")]
     Fetch {
         #[command(subcommand)]
         cmd: FetchCmd,
@@ -117,7 +117,7 @@ enum Cmd {
     /// 书架管理
     #[command(alias = "s")]
     #[command(display_order = 30)]
-    #[command(subcommand_help_heading = "Subcommands")]
+    #[command(subcommand_help_heading = "Subcommand(s)")]
     Shelf {
         #[command(subcommand)]
         cmd: Option<ShelfCmd>,
@@ -143,14 +143,12 @@ enum Cmd {
     Config {
         #[command(subcommand)]
         cmd: Option<ConfigCmd>,
-        /// 键，兼容旧式 git 用法
+        /// 配置键，如 ui.editor
+        #[arg(value_name = "Key")]
         key: Option<String>,
         /// 新值
+        #[arg(value_name = "Value")]
         value: Option<String>,
-        #[arg(long, help = "列出全部键值，等价 get --all")]
-        list: bool,
-        #[arg(long, help = "删除该键")]
-        unset: bool,
         #[arg(long, help = "config init 时覆盖已存在文件")]
         force: bool,
     },
@@ -891,7 +889,7 @@ fn render_options(cmd: &clap::Command) {
     if rows.iter().all(|(l, _)| !l.contains("--help")) {
         rows.push(("  -h, --help ".to_string(), "查看帮助".to_string()));
     }
-    crate::emit_line(&format!("{TITLE}Options:{RST}"));
+    crate::emit_line(&format!("{TITLE}Option(s):{RST}"));
     emit_rows(&rows);
 }
 
@@ -906,7 +904,12 @@ fn render_pos_args(cmd: &clap::Command) {
                 .and_then(|v| v.first())
                 .map(|s| s.to_string())
                 .unwrap_or_else(|| a.get_id().to_string());
-            (format!("  <{name}> "), flag_help_text(a))
+            let ph = if a.is_required_set() {
+                format!("<{name}> ")
+            } else {
+                format!("[{name}] ")
+            };
+            (format!("  {ph}"), flag_help_text(a))
         })
         .collect();
     if rows.is_empty() {
@@ -925,7 +928,7 @@ fn render_commands(cmd: &clap::Command) {
     if subs.is_empty() {
         return;
     }
-    crate::emit_line(&format!("{TITLE}Subcommands:{RST}"));
+    crate::emit_line(&format!("{TITLE}Subcommand(s):{RST}"));
     let width = subs
         .iter()
         .map(|s| s.get_name().chars().count())
@@ -952,7 +955,7 @@ fn render_sub_help(path: &[String], examples: bool) {
         crate::emit_line("");
         render_commands(&Cli::command());
         crate::emit_line("");
-        crate::emit_line(&format!("{TITLE}Options:{RST}"));
+        crate::emit_line(&format!("{TITLE}Option(s):{RST}"));
         crate::emit_line("  -h, --help   查看帮助");
         let tail = help_tail_text("help", examples);
         if !tail.is_empty() {
@@ -1067,9 +1070,9 @@ fn render_top_help() {
     let cmd = Cli::command();
     crate::emit_line(&format!("{CYAN}fq{RST} — 番茄小说下载器"));
     crate::emit_line("");
-    crate::emit_line(&format!("  {DIM}用法: fq [Options] <Subcommand>{RST}"));
+    crate::emit_line(&format!("  {DIM}用法: fq <Subcommand(s)> [Option(s)]{RST}"));
     crate::emit_line("");
-    crate::emit_line(&format!("{TITLE}Subcommands:{RST}"));
+    crate::emit_line(&format!("{TITLE}Subcommand(s):{RST}"));
     // 分类只决定顺序，不再打印组名（用户：按顺序列出即可，看得出用途）
     for (_, subs) in TOP_GROUPS {
         for s in *subs {
@@ -1077,7 +1080,7 @@ fn render_top_help() {
         }
     }
     crate::emit_line("");
-    crate::emit_line(&format!("{TITLE}Options:{RST}"));
+    crate::emit_line(&format!("{TITLE}Option(s):{RST}"));
     for (flag, about) in TOP_OPTIONS {
         crate::emit_line(&format!("  {flag}  {about}"));
     }
@@ -1320,15 +1323,13 @@ async fn main() {
             cmd,
             key,
             value,
-            list,
-            unset,
             force,
         } => match cmd {
             Some(ConfigCmd::Get { key, all }) => crate::config::run_get(key, all),
             Some(ConfigCmd::Set { key, value }) => crate::config::run_set(key, value),
             Some(ConfigCmd::Unset { key }) => crate::config::run_unset(key),
             Some(ConfigCmd::Init { force }) => crate::config::run_init(force),
-            None => crate::config::run_cmd(key, value, list, unset, force), // 旧式 git 用法兼容
+            None => crate::config::run_cmd(key, value, force), // 位置式 fq config <key> [value]
         },
         Cmd::Api {
             path,

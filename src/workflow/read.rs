@@ -1326,61 +1326,72 @@ fn frame_status_fit(rd: &Reader, width: u16) -> (String, String, String) {
     let ch_n = rd.cur + 1;
     let ch_t = rd.chs.len();
     let book = rd.title.trim().to_string();
+    let w = |s: &str| Span::raw(s.to_string()).width() as u16;
+    let wb = w(&book);
+    // 115⑥ 按信息重要度降级（m0138+m0144）：1 压 fill/dash（P0 书名全保，dash 4→0）
+    // → 2 删行号+·（P1={n}/{t}章，保留 dash 与空格，dash 再 4→0）→ 3 截书名
+    // → 4 删书名；底线 = `{n}/{t}章`。固定 4 空格 = 左1 + 书名右1 + 填充右1 + 尾1。
     let progs = [
         format!("{ch_n}/{ch_t}章 · {pos}/{total}行"),
-        format!("{ch_n}/{ch_t}章 · {pos}/{total}"),
         format!("{ch_n}/{ch_t}章"),
-        format!("{ch_n}/{ch_t}"),
     ];
-    let w = |s: &str| Span::raw(s.to_string()).width() as u16;
-    // 115：宽度不够优先级 = 压 fill → 截书名 → dash 4→3→2→1→0 逐级收紧（m@48@+m@58@）
-    // → 最后才降级 prog（行字保住）。固定 3 空格 = 左1 + 书名右1 + 填充右1。
+    // pass A：书名全保 × P0→P1 × dash 4→0
     for prog in &progs {
         let wp = w(prog);
-        let wb = w(&book);
-        let book_min = wb.min(8); // 书名保底：短书名全保、长书名至少 8 格（保不住才收 dash）
-        let mut hit: Option<(u16, u16)> = None; // (dash, avail)
         for dash in [4u16, 3u16, 2u16, 1u16, 0u16] {
-            let status_w = dash * 2 + 2 + wp; // `---- {prog} ----`，dash=0 → ` {prog} ` 仍留空格
-            let avail = i32::from(width) - 3 - i32::from(status_w); // 书名+填充空间
-            if avail > i32::from(book_min) {
-                hit = Some((dash, avail as u16));
-                break;
+            let status_w = dash * 2 + 2 + wp;
+            let avail = i32::from(width) - 4 - i32::from(status_w);
+            if avail > i32::from(wb) {
+                let fill = avail as u16 - wb;
+                let dashes = "-".repeat(dash as usize);
+                return (
+                    book.clone(),
+                    fill_dots(fill as usize),
+                    format!("{dashes} {prog} {dashes}"),
+                );
             }
         }
-        let (dash, avail) = match hit {
-            Some(h) => h,
-            None => {
-                // 所有 dash 都保不住书名底 → dash=0 硬装截书名；仍不行降 prog
-                let avail = i32::from(width) - 3 - i32::from(2 + wp);
-                if avail < 2 {
-                    continue;
-                }
-                let avail = avail as u16;
-                let b = truncate_width(&book, (avail - 1) as usize);
-                if w(&b) < 1 {
-                    continue;
-                }
-                let fill = avail - w(&b);
-                return (b, fill_dots(fill as usize), format!(" {prog} "));
-            }
-        };
-        let b = if wb >= 1 && wb < avail {
-            book.clone() // 书名全放，fill 吃剩余（≥1）
-        } else {
-            truncate_width(&book, (avail - 1) as usize) // 截书名（≥book_min），保 fill=1
-        };
-        if wb > 0 && w(&b) < 1 {
-            continue; // 首字符超宽放不下 → 降下一档 prog
-        }
-        let fill = avail - w(&b);
-        let dashes = "-".repeat(dash as usize);
-        let p = format!("{dashes} {prog} {dashes}");
-        return (b, fill_dots(fill as usize), p);
     }
-    // 极窄：只留最小进度级并截到 width
-    let p = truncate_width(progs.last().unwrap(), width as usize);
-    (String::new(), String::new(), p)
+    // pass B：截书名（P1；进此阶段=P1 全保已 miss，dash 从 0 起回加保排版）
+    let prog = &progs[1];
+    let wp = w(prog);
+    for dash in [0u16, 1u16, 2u16, 3u16, 4u16] {
+        let status_w = dash * 2 + 2 + wp;
+        let avail = i32::from(width) - 4 - i32::from(status_w);
+        if avail < 2 {
+            continue;
+        }
+        let avail = avail as u16;
+        let b = truncate_width(&book, (avail - 1) as usize);
+        if w(&b) >= 1 {
+            let fill = avail - w(&b);
+            let dashes = "-".repeat(dash as usize);
+            return (
+                b,
+                fill_dots(fill as usize),
+                format!("{dashes} {prog} {dashes}"),
+            );
+        }
+    }
+    // pass C：删书名（最后牺牲，m0138「最后删去书名只保留章节的显示」）
+    for dash in [0u16, 1u16, 2u16, 3u16, 4u16] {
+        let status_w = dash * 2 + 2 + wp;
+        let avail = i32::from(width) - 4 - i32::from(status_w);
+        if avail >= 1 {
+            let dashes = "-".repeat(dash as usize);
+            return (
+                String::new(),
+                fill_dots(avail as usize),
+                format!("{dashes} {prog} {dashes}"),
+            );
+        }
+    }
+    // 极窄底线：只留章节级并截到 width
+    (
+        String::new(),
+        String::new(),
+        truncate_width(prog, width as usize),
+    )
 }
 
 /// 112② 填充串：1 格紧挨时用 `·` 分隔（比单格 ─ 更像分隔符），≥2 格用 ─。
@@ -1418,6 +1429,7 @@ fn frame_status_line(rd: &Reader, width: u16) -> Line<'static> {
         Span::styled(fill, util::fg_t(rd.theme.border)),
         Span::raw(" "),                               // 填充与进度间 1 空格
         Span::styled(p, util::fg_t(rd.theme.status)), // 115③ `---- 进度 ----` v0.41.0 样式挪右
+        Span::raw(" "),                               // 115⑥① 进度右 1 空格（贴 ┘ 前）
     ])
 }
 
@@ -2116,9 +2128,14 @@ mod tests {
             Some(ratatui::style::Color::Rgb(0x5f, 0x87, 0xff)),
             "书名应高亮块（bg）"
         );
-        // 115② 书名右 1 空格、③ 进度带 ---- 装饰、结构=6 span
+        // 115② 书名右 1 空格、③ 进度带 ---- 装饰、⑥① 尾 1 空格、结构=7 span
         assert_eq!(line.spans[2].content.as_ref(), " ", "书名右 1 空格");
-        assert_eq!(line.spans.len(), 6, "115 结构应 6 span");
+        assert_eq!(line.spans.len(), 7, "115⑥ 结构应 7 span（含尾空格）");
+        assert_eq!(
+            line.spans[6].content.as_ref(),
+            " ",
+            "115⑥① 进度右 1 空格（贴 ┘ 前）"
+        );
         let p = line.spans[5].content.as_ref();
         assert!(
             p.starts_with("---- ") && p.ends_with(" ----"),
@@ -2139,28 +2156,18 @@ mod tests {
         let mut rd = Reader::new("书".repeat(60), chs);
         rd.lines = (0..100).map(|i| Line::from(format!("L{i}"))).collect();
         rebuild_paras(&mut rd);
-        // ① 中等宽度：行字必须保住（不降级丢行）
-        let (_, fill, p) = frame_status_fit(&rd, 60);
-        assert!(p.contains("行"), "60 宽行字应保住: {p}");
-        assert!(
-            p.starts_with("---- ") && p.ends_with(" ----"),
-            "60 宽 dash=4: {p}"
-        );
+        // ① 115⑥ 重要度链：超长书名 60 宽 → 先删行号（P1）保书名（截书名在删行号之后）
+        let (b, fill, p) = frame_status_fit(&rd, 60);
+        assert!(p.contains("1/1章"), "60 宽保章节: {p}");
+        assert!(!p.contains("行"), "行号先于书名牺牲（m0138 链）: {p}");
+        assert!(!b.is_empty(), "60 宽书名保留: {b:?}");
         assert!(!fill.is_empty(), "填充不应为空");
-        // ⑤ 收紧趋势：宽度递减时 dash 数单调不升（4→3→2→1→0）
-        let mut last_dash = usize::MAX;
-        let mut seen_zero = false;
+        // ② 宽度递减：每档渲染总宽不超 width（1+书名+1+fill+1+p+1 ≤ w）
+        let wcalc = |s: &str| Span::raw(s.to_string()).width() as u16;
         for w in [60u16, 52, 46, 42, 40, 38, 36, 34, 32] {
-            let (_, _, p) = frame_status_fit(&rd, w);
-            let dashes = p.split(' ').next().unwrap_or("").len();
-            if seen_zero {
-                assert_eq!(dashes, 0, "已收紧到 0 不应回升: w={w} {p}");
-            } else if dashes == 0 {
-                seen_zero = true;
-            } else {
-                assert!(dashes <= last_dash, "dash 应单调不升: w={w} {p}");
-                last_dash = dashes;
-            }
+            let (b, fill, p) = frame_status_fit(&rd, w);
+            let total = 4 + wcalc(&b) + wcalc(&fill) + wcalc(&p);
+            assert!(total <= w, "w={w} 总宽 {total} 溢出: {b:?}|{fill}|{p}");
         }
         // ⑤ dash=0 仍保留空格（prog 两侧各 1）
         let (_, _, p0) = frame_status_fit(&rd, 32);
@@ -2173,11 +2180,15 @@ mod tests {
             !trimmed.starts_with('-') && !trimmed.ends_with('-'),
             "无 dash 残留: {p0:?}"
         );
-        // ① 极窄降级前先保行：dash=0 硬装截书名也保行字
+        // ① 115⑥ 链：30 宽 → 删行号后截书名（行号先于书名牺牲）
         let (b, fill, p) = frame_status_fit(&rd, 30);
-        assert!(p.contains("行"), "30 宽硬装仍保行: {p}");
+        assert!(p.contains("1/1章") && !p.contains("行"), "30 宽删行号: {p}");
+        assert!(!b.is_empty(), "30 宽保留书名（截）: {b:?}");
         assert!(!fill.is_empty(), "30 宽 fill 应在: {p}");
-        let _ = b;
+        // 极窄：书名最后牺牲（只留章节显示，m0138）
+        let (b8, _, p8) = frame_status_fit(&rd, 10);
+        assert!(b8.is_empty(), "10 宽应删书名: {b8:?} {p8}");
+        assert!(p8.contains("1/1章"), "10 宽保章节: {p8}");
     }
 
     #[test]

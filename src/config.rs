@@ -49,6 +49,10 @@ impl Config {
                         cfg.custom_commands.insert(k.to_string(), v.to_string());
                         continue;
                     }
+                    // 118：空值静默回退默认（留空且空非期望值 → Config::default 生效；不回写不报错）
+                    if v.trim().is_empty() {
+                        continue;
+                    }
                     match k {
                         "concurrent" => {
                             let n: usize = v.parse().unwrap_or(0);
@@ -801,20 +805,14 @@ fn list_all() {
     }
 }
 
-/// 旧式 git 用法兼容入口（`config <key> [value]` / --list / --unset / init）——help 不再宣传。
-pub fn run_cmd(key: Option<String>, value: Option<String>, list: bool, unset: bool, force: bool) {
-    if list {
-        return list_all();
-    }
+/// 位置式入口 `fq config <key> [value]`（get/set/init 无子命令时兜底）。
+pub fn run_cmd(key: Option<String>, value: Option<String>, force: bool) {
     let Some(k) = key else {
         eprintln!("  err 用法: fq config get <key>|--all | set <key> <value> | unset <key> | init [--force]");
         return;
     };
-    if k == "init" && value.is_none() && !unset {
+    if k == "init" && value.is_none() {
         return run_init(force);
-    }
-    if unset {
-        return unset_key(&k);
     }
     match value {
         Some(v) => set_key(&k, &v),

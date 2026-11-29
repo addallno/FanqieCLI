@@ -48,7 +48,7 @@ fn render_cmd(cmd: &Command, prefix: &str, depth: usize, out: &mut String) {
         }
         out.push_str(&format!("{}格式: {}\n", pad, usage_of(cmd, &full)));
         render_args(cmd, &pad, out);
-        render_subs(cmd, &format!("{}  ", pad), "Subcommands:", out);
+        render_subs(cmd, &format!("{}  ", pad), "Subcommand(s):", out);
     }
     let sub_prefix: &str = if depth == 0 { "" } else { &full };
     for sub in cmd.get_subcommands() {
@@ -75,7 +75,7 @@ fn render_args(cmd: &Command, pad: &str, out: &mut String) {
     }
     let opts: Vec<&clap::Arg> = cmd.get_arguments().filter(|a| !a.is_positional()).collect();
     if !opts.is_empty() {
-        out.push_str(&format!("{}Options:\n", pad));
+        out.push_str(&format!("{}Option(s):\n", pad));
         for a in opts {
             let long = a.get_long().unwrap_or("");
             let is_sub = crate::SUBITEMS.iter().any(|(_, ch)| ch.contains(&long));
@@ -114,21 +114,43 @@ pub(crate) fn usage_of(cmd: &Command, full: &str) -> String {
         .find(|l| l.contains("Usage:"))
         .map(|l| l.trim_start().trim_start_matches("Usage: ").to_string())
         .unwrap_or_else(|| format!("fq {}", cmd.get_name()));
-    // 词表大小写（m0160/m0162）：clap 全大写占位 → Options / Subcommands / Subcommand
+    // 段名统一（m0134）：全大写/开头大写一律 Subcommand(s) / Option(s)
     let u = u
-        .replace("[OPTIONS]", "[Options]")
-        .replace("[SUBCOMMANDS]", "[Subcommands]")
-        .replace("<COMMAND>", "<Subcommand>");
+        .replace("[OPTIONS]", "[Option(s)]")
+        .replace("[SUBCOMMANDS]", "[Subcommand(s)]")
+        .replace("<SUBCOMMAND>", "<Subcommand(s)>")
+        .replace("<COMMAND>", "<Subcommand(s)>")
+        .replace("[COMMAND]", "<Subcommand(s)>");
     let u = if u.starts_with("fq ") {
         u
     } else {
         format!("fq {u}")
     };
     let name = format!("fq {} ", cmd.get_name());
-    match u.strip_prefix(&name) {
-        Some(rest) => format!("fq {full} {rest}"),
+    let rest = match u.strip_prefix(&name) {
+        Some(r) => r.to_string(),
         None => u,
+    };
+    // 位置顺序（m0134 拍板）：subcommand → positional → options
+    if full == "config" {
+        return "fq config <Subcommand(s)> [Key] [Value] [Option(s)]".to_string();
     }
+    let (mut subs, mut pos, mut opts): (Vec<&str>, Vec<&str>, Vec<&str>) =
+        (Vec::new(), Vec::new(), Vec::new());
+    for t in rest.split_whitespace() {
+        if t.contains("Subcommand") {
+            subs.push(t);
+        } else if t == "[Option(s)]" {
+            opts.push(t);
+        } else {
+            pos.push(t);
+        }
+    }
+    let mut parts: Vec<&str> = Vec::new();
+    parts.extend(subs);
+    parts.extend(pos);
+    parts.extend(opts);
+    format!("fq {} {}", full, parts.join(" "))
 }
 
 /// flag 左列签名：`-r, --range <RANGE> `（尾随单空格）；无短名用 6 空格对齐。

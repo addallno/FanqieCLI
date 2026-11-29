@@ -131,6 +131,7 @@ args → try_flag_help（FLAG_HELP 逐 flag 详情，clap 解析前）
 - [ ] config 键变化 → `DEFAULT_INI` 节标题与每键注释同步？
 - [ ] 输出有变化 → 同步 `TUI.md` §2.1/§5
 - [ ] help 改动一律走既有机制（`HELP_TAILS`/`FLAG_HELP`/`SUBITEMS`+`option_rows`/变体 doc long_about），不新造渲染路径（114 批用户强调）
+- [ ] 段名/占位只用 `Subcommand(s)`/`Option(s)`（大小写变体全查：`grep -rn "Options:\|Subcommands:\|COMMANDS" src/`）；usage 顺序 subcommand→positional→options；不写「旧式/兼容」类描述（m0134）
 - [ ] 冒烟：`fq --help`、`fq <cmd> --help`、`fq <cmd> <flag> --help`、`fq help <cmd>` 四路；**Options 段逐 flag 对账**（每个未隐藏 arg 都出现，防 SUBITEMS 误吞）
 
 ---
@@ -233,7 +234,7 @@ Cmd 变体        → 该命令专属 flag（download 的 -t、audio 的 --lrc�
 ### 5.6 措辞统一性（m0153 子项）
 
 - **动词/名词统一**：摘要行一律动词开头（`下载正文`、`搜索书籍`），对象名词只做宾语；Usage 行里子命令名本身是名词（`download`/`search`），不因摘要动词而改名——动词化约束只作用于 doc/help 文案，不作用于命令名。
-- **Usage 行格式**：`Usage: fq <cmd> [选项] <参数>`——子命令路径全写（help.txt 的 `usage_of` 补全父路径）；选项段 `Options:`、参数段 `Arguments:`、子命令段 `Subcommands:`（**一个词**、带冒号，m0115 纠正 m0151 的 `Sub commands:`）；bool flag 不占 value 位；占位符按 §2.5 规则 5 的合法形式。
+- **Usage 行格式（m0134 拍板，取代 m0115 旧规则）**：顺序恒为 **`fq <path> <Subcommand(s)> <positional…> [Option(s)]`**——子命令占位最前、位置参数居中、`[Option(s)]` 恒在最后（`usage_of` 里重排，config 顶层特判 `fq config <Subcommand(s)> [Key] [Value] [Option(s)]`）；段名与占位**全量统一** `Subcommand(s)` / `Option(s)`（含全大写 OPTIONS/COMMANDS、开头大写 Options/Commands/Subcommands 一律替换；`Arguments:` 段名保留）；Arguments 占位按可选性 `<>` 必填 / `[]` 可选，与 usage 同括号（m0134：曾 usage 用 [] 而 argument 用 <> 被指出不一致）；bool flag 不占 value 位。
 - **顶层 help 不写"优先级"尾行**（m0117）：flag > config 优先级说明不进顶层输出，需要时只放子命令 help text / FLAG_HELP 详情 / config.ini 模注。
 - **子命令排序**：顶层顺序 = `display_order`（与 `TOP_GROUPS` 组内顺序一致，§3.3）；组内常用在前；**同一命令在任何视图只出现一次**（别名列在定义处、不进帮助列表）。子命令 help 的 Options 段同理：专属 flag 在前、global flag（-v/--timeout）自动追加在后。
 - **fetch 组拉取措辞（114 批）**：移入 `fq fetch` 后一律「拉取」开头——`拉取小说正文`、`拉取小说音频`、`拉取增量更新`、`文本转语音`；不写「下载…（原 download）」类历史包袱（§5.2 第 4 行）。
