@@ -414,6 +414,14 @@ fn render_para_only(f: &mut Frame, rd: &Reader, rect: Rect) {
 
 /// 112③ 水平翻页过渡：内容段旧页移出+新页滑入，框/目录/状态行按新页静止。
 /// dir>0 右翻（下一页自右入）；dir<0 左翻（上一页自左入）。16ms/帧，末帧落 new。
+/// 119②（m0161）smoothstep 缓动位移：起步缓→中段快→收尾缓（非匀速）。
+/// k∈[1,frames) 中间帧序号；返回列偏移 [0, w-1]。
+fn flip_off(w: u16, k: u16, frames: u16) -> u16 {
+    let t = k as f32 / frames as f32;
+    let eased = t * t * (3.0 - 2.0 * t);
+    ((w as f32 * eased) as u16).min(w.saturating_sub(1))
+}
+
 fn animate_page_flip(
     term: &mut Terminal<CrosstermBackend<&mut Stdout>>,
     rd: &mut Reader,
@@ -431,7 +439,7 @@ fn animate_page_flip(
         return Ok(());
     }
     for k in 1..frames {
-        let off = (w as u32 * k as u32 / frames as u32) as u16;
+        let off = flip_off(w, k, frames);
         rd.scroll = new;
         term.draw(|f| {
             draw(f, rd); // 新页全屏（框/目录/状态=新章新位置）
@@ -443,17 +451,20 @@ fn animate_page_flip(
             for y in rect.y..rect.bottom() {
                 for x in rect.x..rect.right() {
                     let rel = x - rect.x;
+                    // 119① 列合成：快照是全屏 buffer（绝对坐标），采样列必须 +rect.x，
+                    // 否则把目录/框列内容搬进正文（m0161「框跟着翻页」bug）。
+                    let sx = |rel: u16| (rect.x + rel).min(rect.right() - 1);
                     // 列合成：dir>0 旧页左移出（左段旧[rel+off]）+新页右入；dir<0 镜像
                     let src_cell = if dir >= 0 {
                         if rel + off < w {
-                            &snap_old[(rel + off, y)]
+                            &snap_old[(sx(rel + off), y)]
                         } else {
-                            &snap_new[(rel + off - w, y)]
+                            &snap_new[(sx(rel + off - w), y)]
                         }
                     } else if rel < off {
-                        &snap_new[(rel + w - off, y)]
+                        &snap_new[(sx(rel + w - off), y)]
                     } else {
-                        &snap_old[(rel - off, y)]
+                        &snap_old[(sx(rel - off), y)]
                     };
                     buf[(x, y)] = src_cell.clone();
                 }
@@ -1302,16 +1313,28 @@ fn draw_zen(f: &mut Frame, rd: &Reader) {
 /// 行号语义（107②→111①）：光标段**末行**/总行——读到哪=段末；
 /// 章末末段（228..230）显示 230/230 不再卡 228（m0525①）。
 fn read_pos(rd: &Reader) -> (usize, usize) {
-    let total = rd.lines.len();
+    // 120（m0162）：段间空行是渲染插入的，不计入行号——只数非空内容行。
+    // prefix[i] = lines[..i] 中非空行数；段末行（exclusive end）前的内容行数即其行号。
+    let blank = |l: &Line<'static>| l.spans.iter().all(|s| s.content.trim().is_empty());
+    let mut prefix = Vec::with_capacity(rd.lines.len() + 1);
+    let mut acc = 0usize;
+    for l in &rd.lines {
+        prefix.push(acc);
+        if !blank(l) {
+            acc += 1;
+        }
+    }
+    prefix.push(acc);
+    let total = acc;
     let pos = rd
         .paras
         .get(rd.cursor)
         .map(|p| {
-            // 光标=末段 → total（文末尾空行不入段，end=total-1；读完末段=到底 → n/n 满）
+            // 光标=末段 → total（读完末段=到底 → n/n 满）
             if rd.cursor + 1 == rd.paras.len() {
                 total
             } else {
-                p.end // end=exclusive(0-based) → 末行 1-based 恰为 end
+                prefix[p.end.min(prefix.len() - 1)]
             }
         })
         .unwrap_or(rd.scroll as usize + 1)
@@ -1764,13 +1787,16 @@ mod tests {
             .collect();
         rebuild_paras(&mut rd);
         assert_eq!(rd.paras.len(), 50);
-        // ② 行号：光标=末段 → 100/100 满（111① 含尾空行语义），scroll 仍 0
+        // ② 行号：光标=末段 → 50/50 满（120：段间空行不计数，只数 50 内容行），scroll 仍 0
         rd.scroll = 0;
         rd.cursor = rd.paras.len() - 1;
         let s = fs_text(&rd, 80);
-        assert!(s.contains("100/100"), "末段行号应 100/100 满，got {s}");
+        assert!(
+            s.contains("50/50"),
+            "末段行号应 50/50 满（空行不计），got {s}"
+        );
         let z = fs_text(&rd, 80);
-        assert!(z.contains("100/100"), "底框状态同语义，got {z}");
+        assert!(z.contains("50/50"), "底框状态同语义，got {z}");
         // ③ 恢复 scroll 后 align：光标对齐视窗顶段，按键 ↓ 不跳回第一页
         rd.scroll = 50;
         align_cursor_to_view(&mut rd);
@@ -2105,6 +2131,62 @@ mod tests {
         rd.scroll = 0;
         apply_action(Action::Scroll(5), &mut rd, 20);
         assert!(rd.flip_anim.is_none(), "滚动不应触发翻页动画");
+    }
+
+    #[test]
+    fn flip_off_smoothstep_nonlinear() {
+        // 119②：中段位移应偏离匀速（k/frames），首末帧推进量先增后减
+        let (w, frames) = (100u16, 8u16);
+        let offs: Vec<u16> = (1..frames).map(|k| flip_off(w, k, frames)).collect();
+        // 匀速值对照：明确偏离（如 k=1 → 匀速 12，smoothstep≈7）
+        let linear1 = w / frames; // 匀速首帧（k=1）
+        assert!(
+            (offs[0] as i32 - linear1 as i32).abs() > 2,
+            "首帧应慢于匀速: {} vs {}",
+            offs[0],
+            linear1
+        );
+        // 相邻位移增量：首尾慢、中段快 = 非匀速（smoothstep 对称缓入缓出）
+        let d: Vec<i32> = offs
+            .windows(2)
+            .map(|w2| i32::from(w2[1]) - i32::from(w2[0]))
+            .collect();
+        let maxd = *d.iter().max().unwrap();
+        assert!(
+            d[0] < maxd && *d.last().unwrap() < maxd,
+            "首尾推进慢于中段（缓入缓出）: {d:?}"
+        );
+        assert!(d.iter().all(|&v| v >= 0), "单调不减: {d:?}");
+        assert!(offs.iter().all(|&o| o < w), "不越界: {offs:?}");
+    }
+
+    #[test]
+    fn line_pos_excludes_render_blank_lines() {
+        // 120（m0162）：段间空行为渲染插入——行号只数非空内容行，
+        // 下移一段跨过空行行号 +1 而非 +2。
+        let chs = vec![Chapter {
+            index: 1,
+            item_id: "a".into(),
+            title: "一".into(),
+        }];
+        let mut rd = Reader::new("t".into(), chs);
+        rd.lines = vec![
+            Line::from("内容A"),
+            Line::default(), // 段间空行（渲染插入）
+            Line::from("内容B"),
+            Line::default(),
+            Line::from("内容C"),
+            Line::default(), // 文末尾空行
+        ];
+        rebuild_paras(&mut rd);
+        assert_eq!(rd.paras.len(), 3, "3 内容段");
+        // total = 3（空行不计）
+        rd.cursor = 0;
+        assert_eq!(read_pos(&rd), (1, 3), "段0 → 内容行 1/3");
+        rd.cursor = 1;
+        assert_eq!(read_pos(&rd), (2, 3), "段1 → 跨空行只 +1 → 2/3");
+        rd.cursor = 2;
+        assert_eq!(read_pos(&rd), (3, 3), "末段 → 3/3 满");
     }
 
     #[test]
