@@ -362,6 +362,26 @@ fn sync_end(term: &mut Terminal<CrosstermBackend<&mut Stdout>>) {
     let _ = term.backend_mut().flush();
 }
 
+/// 122① 整屏帧：draw（目录+框+正文一帧画完）包进同步输出对——原子显示。
+fn draw_frame(
+    term: &mut Terminal<CrosstermBackend<&mut Stdout>>,
+    rd: &mut Reader,
+) -> Result<(), String> {
+    sync_begin(term);
+    term.draw(|f| draw(f, rd)).map_err(|e| e.to_string())?;
+    sync_end(term);
+    Ok(())
+}
+
+/// 122② 帧预算：draw 耗时计入 16ms 预算内（原实现 draw 后再睡 16ms → fps<60 卡顿）。
+fn frame_sleep(frame_start: std::time::Instant) {
+    let budget = std::time::Duration::from_millis(16);
+    let used = frame_start.elapsed();
+    if used < budget {
+        std::thread::sleep(budget - used);
+    }
+}
+
 fn animate_scroll(
     term: &mut Terminal<CrosstermBackend<&mut Stdout>>,
     rd: &mut Reader,
@@ -372,16 +392,14 @@ fn animate_scroll(
 ) -> Result<(), String> {
     let view = rd.view_h(height) as usize;
     if !force && !scroll_animateable(old, new, view) {
-        term.draw(|f| draw(f, rd)).map_err(|e| e.to_string())?;
-        return Ok(());
+        return draw_frame(term, rd);
     }
     let frames = rd.anim_frames.max(2);
     for k in 1..frames {
+        let frame_start = std::time::Instant::now();
         rd.scroll = scroll_lerp(old, new, k as u32, frames as u32);
-        sync_begin(term);
-        term.draw(|f| draw(f, rd)).map_err(|e| e.to_string())?;
-        sync_end(term);
-        std::thread::sleep(std::time::Duration::from_millis(16));
+        draw_frame(term, rd)?;
+        frame_sleep(frame_start);
     }
     rd.scroll = new;
     sync_begin(term);
@@ -463,33 +481,46 @@ fn animate_page_flip(
         return Ok(());
     }
     for k in 1..frames {
+        let frame_start = std::time::Instant::now();
         let off = flip_off(w, k, frames);
         rd.scroll = new;
         sync_begin(term);
         term.draw(|f| {
             draw(f, rd); // 新页全屏（框/目录/状态=新章新位置）
-            let snap_new = f.buffer_mut().clone();
+                         // 122③ 提速：快照只取 rect 子区（原全屏 clone×2 每帧多拷 ~2/3 cells）
+            let mut snap_new: Vec<ratatui::buffer::Cell> =
+                Vec::with_capacity((w as usize) * rect.height as usize);
+            for y in rect.y..rect.bottom() {
+                for x in rect.x..rect.right() {
+                    snap_new.push(f.buffer_mut()[(x, y)].clone());
+                }
+            }
             rd.scroll = old;
             render_para_only(f, rd, rect); // 内容段替换为旧页
-            let snap_old = f.buffer_mut().clone();
+            let mut snap_old: Vec<ratatui::buffer::Cell> =
+                Vec::with_capacity((w as usize) * rect.height as usize);
+            for y in rect.y..rect.bottom() {
+                for x in rect.x..rect.right() {
+                    snap_old.push(f.buffer_mut()[(x, y)].clone());
+                }
+            }
             let buf = f.buffer_mut();
+            // 相对索引：快照已是 rect 子区（119① 修复后免绝对坐标偏移）
+            let idx = |r: u16, y: u16| (y - rect.y) as usize * w as usize + r as usize;
             for y in rect.y..rect.bottom() {
                 for x in rect.x..rect.right() {
                     let rel = x - rect.x;
-                    // 119① 列合成：快照是全屏 buffer（绝对坐标），采样列必须 +rect.x，
-                    // 否则把目录/框列内容搬进正文（m0161「框跟着翻页」bug）。
-                    let sx = |rel: u16| (rect.x + rel).min(rect.right() - 1);
                     // 列合成：dir>0 旧页左移出（左段旧[rel+off]）+新页右入；dir<0 镜像
                     let src_cell = if dir >= 0 {
                         if rel + off < w {
-                            &snap_old[(sx(rel + off), y)]
+                            &snap_old[idx(rel + off, y)]
                         } else {
-                            &snap_new[(sx(rel + off - w), y)]
+                            &snap_new[idx(rel + off - w, y)]
                         }
                     } else if rel < off {
-                        &snap_new[(sx(rel + w - off), y)]
+                        &snap_new[idx(rel + w - off, y)]
                     } else {
-                        &snap_old[(sx(rel - off), y)]
+                        &snap_old[idx(rel - off, y)]
                     };
                     buf[(x, y)] = src_cell.clone();
                 }
@@ -497,7 +528,7 @@ fn animate_page_flip(
         })
         .map_err(|e| e.to_string())?;
         sync_end(term);
-        std::thread::sleep(std::time::Duration::from_millis(16));
+        frame_sleep(frame_start);
     }
     rd.scroll = new;
     sync_begin(term);
@@ -520,22 +551,27 @@ async fn loop_with(rd: &mut Reader, api: &Client, out: &mut Stdout) -> Result<()
             // 107⑤：内容整章替换 → 强制全量重绘，清掉跨章前状态行残影
             rd.full_redraw = true;
         }
-        // 107⑤：全量重绘帧先 clear（ratatui prev buffer 复位 → 本帧全量 diff）
-        if rd.full_redraw {
+        // 107⑤ 全量重绘先 clear；122① clear 与本帧包进同一同步输出段——
+        // 目录+框+正文整屏原子显示，消除切章清屏闪烁（切章=目录高亮也变的整屏帧）。
+        let full = std::mem::take(&mut rd.full_redraw);
+        if full {
+            sync_begin(&mut term);
             term.clear().map_err(|e| e.to_string())?;
-            rd.full_redraw = false;
         }
         // 112③ 翻页/跨章 → 水平过渡（旧页移出+新页滑入）；滚动 → 103⑮ 垂直小步
         if let Some((old, dir)) = rd.flip_anim.take() {
             if rd.anim_frames > 1 && old != rd.scroll {
                 animate_page_flip(&mut term, rd, old, rd.scroll, dir)?;
             } else {
-                term.draw(|f| draw(f, rd)).map_err(|e| e.to_string())?;
+                draw_frame(&mut term, rd)?;
             }
         } else if rd.scroll != shown && rd.anim_frames > 1 {
             animate_scroll(&mut term, rd, shown, rd.scroll, height, false)?;
         } else {
-            term.draw(|f| draw(f, rd)).map_err(|e| e.to_string())?;
+            draw_frame(&mut term, rd)?;
+        }
+        if full {
+            sync_end(&mut term);
         }
         shown = rd.scroll;
         let ev = event::read().map_err(|e| e.to_string())?;
