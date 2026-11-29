@@ -225,7 +225,7 @@ impl Default for Config {
             ui_clip_len: 40,
             ui_color: true,
             ui_help_examples: false,
-            search_mode: "first".into(),
+            search_mode: "pick".into(),
             ui_view_mode: "normal".into(),
             ui_theme: "default".into(),
             ui_gutter: 1,
