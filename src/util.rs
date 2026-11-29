@@ -47,6 +47,79 @@ pub fn shelf_group_prefix(t: &str) -> Option<&str> {
     (!g.is_empty()).then_some(g)
 }
 
+/// `@` 引用结构（126② m@178@）：通用格式化解析，keyword 可扩展（shelf 是首个）。
+///
+/// 语法：`@<keyword>` | `@<keyword>/<seg>…`（树路径）| `@<keyword>:<op><rest>`（操作，如 `@shelf:search词`）。
+/// `@shelf.组` 兼容写法（100）按 `/` 同义处理。
+#[derive(Debug, PartialEq, Eq)]
+pub enum AtRef {
+    /// `@keyword[/seg…]`：路径树（path 空 = 根）
+    Tree { keyword: String, path: Vec<String> },
+    /// `@keyword:op rest`：如 `@shelf:search诡秘` → op="search", arg="诡秘"
+    Op {
+        keyword: String,
+        op: String,
+        arg: String,
+    },
+}
+
+/// 解析 `@` 引用；非 `@` 开头或 `@` 后为空 → None。
+pub fn parse_at(t: &str) -> Option<AtRef> {
+    let t = t.trim();
+    let rest = t.strip_prefix('@')?.trim();
+    if rest.is_empty() {
+        return None;
+    }
+    if let Some((kw, tail)) = rest.split_once(':') {
+        let kw = kw.trim();
+        if kw.is_empty() {
+            return None;
+        }
+        // op = 尾串的前导字母（如 search），其余为 arg（可含空格）
+        let tail = tail.trim_start();
+        let op_len = tail.chars().take_while(|c| c.is_ascii_alphabetic()).count();
+        if op_len == 0 {
+            return None;
+        }
+        let (op, arg) = tail.split_at(op_len);
+        let arg = arg.trim();
+        if arg.is_empty() {
+            return None;
+        }
+        return Some(AtRef::Op {
+            keyword: kw.to_string(),
+            op: op.to_string(),
+            arg: arg.to_string(),
+        });
+    }
+    let (kw, segs) = match rest.split_once('/') {
+        Some((k, p)) => (
+            k.trim(),
+            p.split('/')
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .collect::<Vec<_>>(),
+        ),
+        None => (rest, Vec::new()),
+    };
+    // `@shelf.组` 兼容（100）：无 `/` 但含 `.` 且前段=keyword → 点后为首段
+    let (kw, mut segs) = if !segs.is_empty() {
+        (kw.to_string(), segs)
+    } else if let Some((k, g)) = kw.split_once('.') {
+        (k.to_string(), vec![g.trim().to_string()])
+    } else {
+        (kw.to_string(), segs)
+    };
+    segs.retain(|s| !s.is_empty());
+    if kw.is_empty() {
+        return None;
+    }
+    Some(AtRef::Tree {
+        keyword: kw,
+        path: segs,
+    })
+}
+
 /// 语义色 → ratatui Style（TUI 用；色值仍单点来自本文件）。
 pub fn fg(c: Color) -> ratatui::style::Style {
     ratatui::style::Style::default().fg(to_tcolor(c))
@@ -512,6 +585,59 @@ mod tests {
 
     use super::{jq_extract, parse_style_spec, rev, shelf_group_prefix};
     use serde_json::json;
+
+    /// 100：组前缀两形态与边界（空组/无前缀/路径不误判）。
+    #[test]
+    fn parse_at_forms() {
+        use super::{parse_at, AtRef};
+        assert_eq!(
+            parse_at("@shelf/Reading/诡秘之主"),
+            Some(AtRef::Tree {
+                keyword: "shelf".into(),
+                path: vec!["Reading".into(), "诡秘之主".into()]
+            })
+        );
+        assert_eq!(
+            parse_at("@shelf/"),
+            Some(AtRef::Tree {
+                keyword: "shelf".into(),
+                path: vec![]
+            })
+        );
+        assert_eq!(
+            parse_at("@shelf"),
+            Some(AtRef::Tree {
+                keyword: "shelf".into(),
+                path: vec![]
+            })
+        );
+        assert_eq!(
+            parse_at("@shelf.阅读"),
+            Some(AtRef::Tree {
+                keyword: "shelf".into(),
+                path: vec!["阅读".into()]
+            })
+        );
+        assert_eq!(
+            parse_at("@shelf:search诡秘之主"),
+            Some(AtRef::Op {
+                keyword: "shelf".into(),
+                op: "search".into(),
+                arg: "诡秘之主".into()
+            })
+        );
+        assert_eq!(
+            parse_at("@bookmarks/list"),
+            Some(AtRef::Tree {
+                keyword: "bookmarks".into(),
+                path: vec!["list".into()]
+            })
+        );
+        assert_eq!(parse_at("7185478854738185271"), None);
+        assert_eq!(parse_at("@"), None);
+        assert_eq!(parse_at("@:search词"), None);
+        assert_eq!(parse_at("@shelf:"), None);
+    }
 
     /// 100：组前缀两形态与边界（空组/无前缀/路径不误判）。
     #[test]

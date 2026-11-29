@@ -345,21 +345,30 @@ fn scroll_lerp(old: u16, new: u16, k: u32, frames: u32) -> u16 {
 /// 121（m0164）帧同步输出（DCS ?2026 synchronized output）：终端收完整帧
 /// 一次应用——消除 ratatui 行序 diff 造成的逐行刷新撕裂（水平滑动看起来
 /// 一行行刷、上下滚动上下不同步的多重割裂）；不支持的终端忽略该序列，安全降级。
+// 123（m0168）：同步段深度计数——xterm 系 2026 多为布尔开关，内层 ?2026l 会提前
+// 结束外层同步（clear+帧间显示中间态 → 切章闪一次）。只在最外层发一对 h/l，
+// 调用点零改动；嵌套调用（full 段内含动画帧 draw_frame）合并为单对。
+static SYNC_DEPTH: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
 fn sync_begin(term: &mut Terminal<CrosstermBackend<&mut Stdout>>) {
     use crossterm::QueueableCommand;
     use std::io::Write;
-    let _ = term
-        .backend_mut()
-        .queue(crossterm::terminal::BeginSynchronizedUpdate);
-    let _ = term.backend_mut().flush();
+    if SYNC_DEPTH.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0 {
+        let _ = term
+            .backend_mut()
+            .queue(crossterm::terminal::BeginSynchronizedUpdate);
+        let _ = term.backend_mut().flush();
+    }
 }
 fn sync_end(term: &mut Terminal<CrosstermBackend<&mut Stdout>>) {
     use crossterm::QueueableCommand;
     use std::io::Write;
-    let _ = term
-        .backend_mut()
-        .queue(crossterm::terminal::EndSynchronizedUpdate);
-    let _ = term.backend_mut().flush();
+    if SYNC_DEPTH.fetch_sub(1, std::sync::atomic::Ordering::SeqCst) == 1 {
+        let _ = term
+            .backend_mut()
+            .queue(crossterm::terminal::EndSynchronizedUpdate);
+        let _ = term.backend_mut().flush();
+    }
 }
 
 /// 122① 整屏帧：draw（目录+框+正文一帧画完）包进同步输出对——原子显示。

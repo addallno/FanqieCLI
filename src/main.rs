@@ -1475,14 +1475,76 @@ async fn dispatch_info_book(cmd: InfoCmd, vb: bool, cfg: &Config) {
 /// 否则关键词交互选书并自动加书架（download/audio/info 共用）
 /// 解析 TARGET → (book_id, 关键词搜索命中的书名 hint)。数字/N_ 直传无 hint；
 /// 关键词走 search::pick，命中书名一并带回（103⑰：详情接口失败时 view 标题兜底）。
+/// 126②（m@171@）：组名不匹配时按 @shelf 路径末段书名解析（download/audio/update 只接书名）。
+/// 组存在但为空 → 不吞原错误；命中单本 → Some(id)。
+async fn shelf_book_fallback(target: &str, cfg: &Config, nth: Option<usize>) -> Option<String> {
+    let at = crate::util::parse_at(target)?;
+    let crate::util::AtRef::Tree { keyword, path } = at else {
+        return None;
+    };
+    if keyword != "shelf" || path.is_empty() {
+        return None;
+    }
+    match crate::workflow::account::shelf_resolve(&path, cfg, nth).await {
+        Ok(crate::workflow::account::ShelfTarget::Book { id, name }) => {
+            emit_line(&format!("  书架命中 {CYAN}{name}{RST} {DIM}{id}{RST}"));
+            Some(id)
+        }
+        _ => None,
+    }
+}
+
+/// 126②：`@` 引用解析——shelf 树/搜索 → 单本；Dir/Root → 目录导航（126③ yazi UI后续升级）。
+async fn resolve_at(
+    at: crate::util::AtRef,
+    cfg: &Config,
+    vb: bool,
+    nth: Option<usize>,
+) -> Option<(String, Option<String>)> {
+    use crate::util::AtRef;
+    let _ = vb;
+    let res: Result<crate::workflow::account::ShelfTarget, String> = match at {
+        AtRef::Tree { keyword, path } if keyword == "shelf" => {
+            crate::workflow::account::shelf_resolve(&path, cfg, nth).await
+        }
+        AtRef::Tree { keyword, .. } | AtRef::Op { keyword, .. } => {
+            Err(format!("未知 @ 引用 {keyword}（现支持 @shelf 路径树）"))
+        }
+    };
+    use crate::workflow::account::ShelfTarget;
+    match res {
+        Ok(ShelfTarget::Book { id, name }) => {
+            config::add_bookmark(&id, &name).ok();
+            Some((id, Some(name)))
+        }
+        Ok(ShelfTarget::Dir(g)) => {
+            // 目录 → v1 序号导航列书（126③ 换 yazi 式 UI）
+            crate::workflow::account::shelf_dir_pick(&g, cfg, nth)
+                .await
+                .map(|(id, name)| (id, Some(name)))
+        }
+        Ok(ShelfTarget::Root) => crate::workflow::account::shelf_root_pick(cfg, nth)
+            .await
+            .map(|(id, name)| (id, Some(name))),
+        Err(e) => {
+            eprintln!("  err {e}");
+            None
+        }
+    }
+}
+
 async fn resolve_book_id(
     target: String,
     cfg: &Config,
     vb: bool,
     nth: Option<usize>,
 ) -> Option<(String, Option<String>)> {
-    // 100：组引用单本命令拒收；路径只认已存在目录（download/audio 前置分流后不走到这）
     let t = target.trim();
+    // 126②（m@171@/m@175@/m@178@）：@ 引用走通用 parse_at → shelf 解析
+    if let Some(at) = crate::util::parse_at(t) {
+        return resolve_at(at, cfg, vb, nth).await;
+    }
+    // 100：组引用单本命令拒收；路径只认已存在目录（download/audio 前置分流后不走到这）
     if crate::util::shelf_group_prefix(t).is_some() {
         eprintln!("  err 单本命令不支持组（@shelf/组名 仅 download/update/audio）");
         return None;
@@ -1556,7 +1618,26 @@ async fn dispatch_download(
                     .await;
                 }
             }
-            Err(e) => eprintln!("  err {e}"),
+            Err(e) => {
+                // 126②：组不匹配 → @shelf 路径末段书名解析（m@171@）
+                if let Some(id) = shelf_book_fallback(&target, cfg, nth).await {
+                    Box::pin(dispatch_download(
+                        id,
+                        output.clone(),
+                        range.clone(),
+                        format.clone(),
+                        jobs,
+                        force,
+                        verbose,
+                        _interval,
+                        nth,
+                        cfg,
+                    ))
+                    .await;
+                } else {
+                    eprintln!("  err {e}");
+                }
+            }
         }
         return;
     }
@@ -1629,7 +1710,31 @@ async fn dispatch_audio(
                     .await;
                 }
             }
-            Err(e) => eprintln!("  err {e}"),
+            Err(e) => {
+                // 126②：组不匹配 → @shelf 路径末段书名解析
+                if let Some(id) = shelf_book_fallback(&book_id, base_cfg, nth).await {
+                    Box::pin(dispatch_audio(
+                        id,
+                        output.clone(),
+                        range.clone(),
+                        tone,
+                        lrc.clone(),
+                        _jobs,
+                        force,
+                        verbose,
+                        _interval,
+                        only,
+                        container,
+                        voice,
+                        cover,
+                        nth,
+                        base_cfg,
+                    ))
+                    .await;
+                } else {
+                    eprintln!("  err {e}");
+                }
+            }
         }
         return;
     }
@@ -1817,7 +1922,25 @@ async fn dispatch_update(
                     .await;
                 }
             }
-            Err(e) => eprintln!("  err {e}"),
+            Err(e) => {
+                // 126②：组不匹配 → @shelf 路径末段书名解析
+                // dispatch_update 无 nth（update 无 -n flag）
+                if let Some(id) = shelf_book_fallback(&target, cfg, None).await {
+                    workflow::update::run(
+                        &id,
+                        output.as_deref(),
+                        range.as_deref(),
+                        only.as_deref(),
+                        jobs,
+                        force,
+                        vb,
+                        cfg,
+                    )
+                    .await;
+                } else {
+                    eprintln!("  err {e}");
+                }
+            }
         }
         return;
     }

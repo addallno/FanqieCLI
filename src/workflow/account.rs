@@ -518,6 +518,257 @@ pub async fn shelf_group_ids(group: &str, cfg: &Config) -> Result<Vec<String>, S
     group_ids(&v, group)
 }
 
+/// `@shelf` 路径解析目标（126② m@171@/m@175@/m@180@）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ShelfTarget {
+    /// `@shelf/` 根：未分组书 + 组条目（view 目录导航起点）
+    Root,
+    /// `@shelf/组名` 目录（组名可含 `/`，路径整段匹配组集合）
+    Dir(String),
+    /// `@shelf/[组…/]书名` 或 `@shelf:search词` 命中单本
+    Book { id: String, name: String },
+}
+
+/// 书架值：新鲜快照直用；否则拉网页通道（落快照）。
+async fn shelf_value(cfg: &Config) -> Result<Value, String> {
+    if let Some((v, fresh)) = crate::store::shelf_snap() {
+        if fresh {
+            return Ok(v);
+        }
+    }
+    let cookie = crate::store::cookie_get().ok_or_else(|| "未登录，无法获取书架".to_string())?;
+    let v = fetch_shelf_web(&cookie, cfg, false).await?;
+    let _ = crate::store::shelf_snap_set(v.clone());
+    Ok(v)
+}
+
+/// `@shelf` 树路径 → 目标（126② 纯逻辑 + 候选选择）：
+/// - path 空 → Root
+/// - 整段 join 命中组集合 → Dir（顶层未分组书与组并列，m@180@）
+/// - 否则末段=书名、前段=组（空=顶层未分组区）→ 模糊匹配书名；多本 → nth/交互消歧
+pub async fn shelf_resolve(
+    path: &[String],
+    cfg: &Config,
+    nth: Option<usize>,
+) -> Result<ShelfTarget, String> {
+    let v = shelf_value(cfg).await?;
+    resolve_in(&v, path, nth)
+}
+
+/// shelf_resolve 的快照内纯逻辑（测试直喂 JSON）。
+fn resolve_in(v: &Value, path: &[String], nth: Option<usize>) -> Result<ShelfTarget, String> {
+    let arr = v
+        .get("books")
+        .and_then(|x| x.as_array())
+        .ok_or_else(|| "书架结构未知".to_string())?;
+    if path.is_empty() {
+        return Ok(ShelfTarget::Root);
+    }
+    let groups: Vec<String> = arr
+        .iter()
+        .filter_map(|it| it.get("group").and_then(|x| x.as_str()))
+        .filter(|g| !g.is_empty())
+        .map(String::from)
+        .collect();
+    let joined = path.join("/");
+    if groups.contains(&joined) {
+        return Ok(ShelfTarget::Dir(joined));
+    }
+    // 末段=书名；前段=组（空=顶层未分组，m@180@）
+    let (title, group) = path.split_last().expect("path 非空");
+    let group = group.join("/");
+    if !group.is_empty() && !groups.contains(&group) {
+        return Err(format!("分组 {group} 不存在"));
+    }
+    let tl = title.to_lowercase();
+    let cands: Vec<(String, String)> = arr
+        .iter()
+        .filter(|it| it.get("group").and_then(|x| x.as_str()).unwrap_or("") == group)
+        .filter(|it| {
+            it.get("book_name")
+                .or_else(|| it.get("title"))
+                .and_then(|x| x.as_str())
+                .is_some_and(|n| n.to_lowercase().contains(&tl))
+        })
+        .filter_map(|it| {
+            Some((
+                it.get("book_id").and_then(|x| x.as_str())?.to_string(),
+                it.get("book_name")
+                    .or_else(|| it.get("title"))
+                    .and_then(|x| x.as_str())?
+                    .to_string(),
+            ))
+        })
+        .collect();
+    pick_candidate(cands, nth).map(|(id, name)| ShelfTarget::Book { id, name })
+}
+
+/// 目录导航：列组内书 → 序号选（126② v1，126③ 换 yazi UI）。
+pub async fn shelf_dir_pick(
+    group: &str,
+    cfg: &Config,
+    nth: Option<usize>,
+) -> Option<(String, String)> {
+    let v = match shelf_value(cfg).await {
+        Ok(v) => v,
+        Err(e) => {
+            eprintln!("  err {e}");
+            return None;
+        }
+    };
+    let cands = group_books(&v, group);
+    match pick_candidate(cands, nth) {
+        Ok(x) => Some(x),
+        Err(e) => {
+            eprintln!("  err {e}");
+            None
+        }
+    }
+}
+
+/// 根导航（m@180@：顶层未分组书与组并列）：nth → 未分组书第 n 本 / 第 n 组的第 n 本；否则交互。
+pub async fn shelf_root_pick(cfg: &Config, nth: Option<usize>) -> Option<(String, String)> {
+    let v = match shelf_value(cfg).await {
+        Ok(v) => v,
+        Err(e) => {
+            eprintln!("  err {e}");
+            return None;
+        }
+    };
+    let ungrouped = group_books(&v, "");
+    let mut groups: Vec<String> = Vec::new();
+    if let Some(arr) = v.get("books").and_then(|x| x.as_array()) {
+        for it in arr {
+            let g = it.get("group").and_then(|x| x.as_str()).unwrap_or("");
+            if !g.is_empty() && !groups.iter().any(|x| x == g) {
+                groups.push(g.to_string());
+            }
+        }
+    }
+    if let Some(n) = nth {
+        if let Some(x) = ungrouped.into_iter().nth(n - 1) {
+            return Some(x);
+        }
+        let g = match groups.into_iter().nth(n - 1) {
+            Some(g) => g,
+            None => {
+                eprintln!("  err 第 {n} 个根条目不存在");
+                return None;
+            }
+        };
+        return shelf_dir_pick(&g, cfg, nth).await;
+    }
+    use std::io::{IsTerminal, Write};
+    eprintln!(
+        "  书架根：{} 本未分组书 · {} 个分组",
+        ungrouped.len(),
+        groups.len()
+    );
+    let mut items: Vec<(char, String, Option<String>)> = Vec::new();
+    for (id, name) in &ungrouped {
+        items.push((' ', name.clone(), Some(id.clone())));
+    }
+    for g in &groups {
+        items.push(('/', g.clone(), None));
+    }
+    if items.is_empty() {
+        eprintln!("  err 书架为空");
+        return None;
+    }
+    for (i, (mark, label, _)) in items.iter().enumerate() {
+        if *mark == '/' {
+            eprintln!("  {:>2}. {CYAN}{label}/{RST}", i + 1);
+        } else {
+            eprintln!("  {:>2}. {label}", i + 1);
+        }
+    }
+    if !std::io::stdin().is_terminal() {
+        eprintln!("  err 非交互 · 用 @shelf/组/书名 直达");
+        return None;
+    }
+    eprint!("\n  {DIM}输入序号 (1-{}, 0=取消): {RST}", items.len());
+    std::io::stderr().flush().ok();
+    let mut inp = String::new();
+    std::io::stdin().read_line(&mut inp).ok();
+    match inp.trim().parse::<usize>() {
+        Ok(n) if n >= 1 && n <= items.len() => {
+            let (_mark, label, id) = items.into_iter().nth(n - 1).expect("in range");
+            if let Some(id) = id {
+                Some((id, label))
+            } else {
+                shelf_dir_pick(&label, cfg, None).await
+            }
+        }
+        _ => {
+            eprintln!("  {DIM}取消{RST}");
+            None
+        }
+    }
+}
+
+/// 快照内某组的书（group 精确匹配，(id, 书名)）；空组 → 空 vec。
+fn group_books(v: &Value, group: &str) -> Vec<(String, String)> {
+    let Some(arr) = v.get("books").and_then(|x| x.as_array()) else {
+        return Vec::new();
+    };
+    arr.iter()
+        .filter(|it| it.get("group").and_then(|x| x.as_str()).unwrap_or("") == group)
+        .filter_map(|it| {
+            Some((
+                it.get("book_id").and_then(|x| x.as_str())?.to_string(),
+                it.get("book_name")
+                    .or_else(|| it.get("title"))
+                    .and_then(|x| x.as_str())?
+                    .to_string(),
+            ))
+        })
+        .collect()
+}
+
+/// 多候选消歧：0 → Err；1 → 直取；nth(1-based) → 静默取第 n；否则交互序号（非终端 Err）。
+fn pick_candidate(
+    cands: Vec<(String, String)>,
+    nth: Option<usize>,
+) -> Result<(String, String), String> {
+    match cands.len() {
+        0 => Err("书架中无匹配的书".to_string()),
+        1 => Ok(cands.into_iter().next().expect("len 1")),
+        _ => {
+            if let Some(n) = nth {
+                let total = cands.len();
+                return cands
+                    .into_iter()
+                    .nth(n - 1)
+                    .ok_or_else(|| format!("第 {n} 个匹配不存在（共 {total} 本）"));
+            }
+            use std::io::IsTerminal;
+            if !std::io::stdin().is_terminal() {
+                let head: Vec<&str> = cands.iter().take(5).map(|(_, n)| n.as_str()).collect();
+                return Err(format!(
+                    "匹配到 {} 本（{} …）· 交互选择或写全组路径",
+                    cands.len(),
+                    head.join("、")
+                ));
+            }
+            eprintln!("  {} 本匹配：", cands.len());
+            for (i, (id, name)) in cands.iter().enumerate() {
+                eprintln!("  {:>2}. {name}  {DIM}{id}{RST}", i + 1);
+            }
+            eprint!("\n  {DIM}输入序号 (1-{}, 0=取消): {RST}", cands.len());
+            use std::io::Write;
+            std::io::stderr().flush().ok();
+            let mut inp = String::new();
+            std::io::stdin().read_line(&mut inp).ok();
+            match inp.trim().parse::<usize>() {
+                Ok(n) if n >= 1 && n <= cands.len() => {
+                    Ok(cands.into_iter().nth(n - 1).expect("in range"))
+                }
+                _ => Err("已取消".to_string()),
+            }
+        }
+    }
+}
+
 /// 快照内按组过滤书 id（100 纯函数）：books[].group 精确匹配，取 book_id。
 fn group_ids(v: &Value, group: &str) -> Result<Vec<String>, String> {
     let arr = v
@@ -1365,6 +1616,60 @@ fn util_clear() {
 
 #[cfg(test)]
 mod tests {
+
+    /// 126②：@shelf 路径解析纯逻辑（根/组/顶层书/组内书/搜索）。
+    #[test]
+    fn shelf_resolve_paths() {
+        let v: serde_json::Value = serde_json::from_str(
+            r#"{"books":[
+                {"book_id":"111","book_name":"诡秘之主","group":"Reading"},
+                {"book_id":"222","book_name":"夜的命名术","group":"ToRead"},
+                {"book_id":"333","book_name":"神秘复苏","group":""},
+                {"book_id":"444","book_name":"诡秘降临","group":"Reading"}
+            ]}"#,
+        )
+        .unwrap();
+        // 根
+        assert_eq!(
+            super::resolve_in(&v, &[], None),
+            Ok(super::ShelfTarget::Root)
+        );
+        // 组（整段 join 命中）
+        assert_eq!(
+            super::resolve_in(&v, &["Reading".into()], None),
+            Ok(super::ShelfTarget::Dir("Reading".into()))
+        );
+        // 组内书（模糊书名，单命中）
+        assert_eq!(
+            super::resolve_in(&v, &["Reading".into(), "之主".into()], None),
+            Ok(super::ShelfTarget::Book {
+                id: "111".into(),
+                name: "诡秘之主".into()
+            })
+        );
+        // 多命中非终端 → Err（消歧提示）
+        assert!(super::resolve_in(&v, &["Reading".into(), "诡秘".into()], None).is_err());
+        // 顶层未分组书（m@180@）
+        assert_eq!(
+            super::resolve_in(&v, &["神秘复苏".into()], None),
+            Ok(super::ShelfTarget::Book {
+                id: "333".into(),
+                name: "神秘复苏".into()
+            })
+        );
+        // 组不存在
+        assert!(super::resolve_in(&v, &["Nope".into(), "书".into()], None).is_err());
+        // 无匹配
+        assert!(super::resolve_in(&v, &["Reading".into(), "不存在的书".into()], None).is_err());
+        // nth 静默取第 n（组内两本诡秘*：111 第1、444 第2）
+        assert_eq!(
+            super::resolve_in(&v, &["Reading".into(), "诡秘".into()], Some(2)),
+            Ok(super::ShelfTarget::Book {
+                id: "444".into(),
+                name: "诡秘降临".into()
+            })
+        );
+    }
     use super::*;
 
     /// 100：快照按组过滤书 id（book_id 字段、组精确匹配、空组报错）。

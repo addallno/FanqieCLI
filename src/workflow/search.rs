@@ -146,8 +146,10 @@ pub async fn pick(
         eprintln!("  err 无结果: {keyword}");
         return None;
     }
-    // 114①：给定 -n → 静默选取，不打印搜索结果列表
-    if nth.is_none() {
+    // 126①（m0176）：-n 静默（114①）；search.mode 已指定 first（config 默认自动取）
+    // 同样静默不打印结果列表——仅 pick（需交互看列表选）才打印
+    let silent = nth.is_some() || cfg.search_mode != "pick";
+    if !silent {
         println!("  {CYAN}{} 本{RST}", books.len());
         println!();
         print_list(&books);
@@ -155,7 +157,7 @@ pub async fn pick(
 
     let idx = match pick_choice(nth, &cfg.search_mode, books.len()) {
         Ok(PickChoice::At(i)) => {
-            if nth.is_none() && books.len() > 1 {
+            if !silent && books.len() > 1 {
                 println!(
                     "  {DIM}取第 {} 个（search.mode={} · -n 可指定）{RST}",
                     i + 1,
