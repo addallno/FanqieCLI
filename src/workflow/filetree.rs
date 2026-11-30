@@ -14,7 +14,7 @@ use std::sync::{Arc, Mutex};
 const IC_DIR: &str = "\u{e5ff}"; // 󰣏
 const IC_FILE: &str = "\u{f15b}"; // 
 const IC_TXT: &str = "\u{f0219}"; // 󰈙
-const IC_BOOK: &str = "\u{e28b}"; // （epub/书目录）
+pub(crate) const IC_BOOK: &str = "\u{e28b}"; // （epub/书目录）
 
 /// 过滤器（m0401 ④）：只放行支持的文件类型。
 pub fn supported_ext(ext: &str) -> bool {
@@ -120,7 +120,7 @@ impl FileTree {
 
 /// 联网 overview 文本（132c ⑤ 联网半）：detail_json `/data` 字段，
 /// 样式向 `fq info overview` 的 print_head 靠（作者/热度/简介），纯文本无 ANSI。
-fn net_overview(d: &serde_json::Value) -> String {
+pub(crate) fn net_overview(d: &serde_json::Value) -> String {
     let s = |p: &str| {
         d.pointer(p)
             .and_then(|x| x.as_str())

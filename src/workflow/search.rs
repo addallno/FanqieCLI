@@ -2,7 +2,10 @@ use crate::api::Client;
 use crate::config;
 use crate::types::{Book, Config, DownloadParams};
 use crate::util::{self, CYAN, DIM, MAGENTA, RST, YELLOW};
+use std::collections::{HashMap, HashSet};
 use std::io::Write;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 /// 搜索结果列表：一行一本（序号 书名 作者 · 分类 · 评分 · 状态 #id）。
@@ -103,6 +106,115 @@ pub(crate) enum PickChoice {
 }
 
 /// 决策纯函数（可单测）：`-n` 越界返回 `Err` 文案。
+/// 132d：搜索结果 NavSource——navui 呈现选书（预览=联网 overview 后台预取，
+/// 与 132c 书目录同机制：独立线程 + block_on，失败存空不重试）。
+pub struct SearchResults {
+    keyword: String,
+    books: Vec<Book>,
+    net: Arc<Mutex<HashMap<String, String>>>,
+    inflight: Arc<Mutex<HashSet<String>>>,
+    gen: Arc<AtomicU64>,
+}
+
+impl SearchResults {
+    pub fn new(keyword: &str, books: Vec<Book>) -> Self {
+        Self {
+            keyword: keyword.to_string(),
+            books,
+            net: Arc::new(Mutex::new(HashMap::new())),
+            inflight: Arc::new(Mutex::new(HashSet::new())),
+            gen: Arc::new(AtomicU64::new(0)),
+        }
+    }
+
+    /// 发现书 id：缓存命中跳过，否则后台预取（同 filetree::FileTree::touch）。
+    fn touch(&self, id: &str) {
+        {
+            let net = self.net.lock().unwrap();
+            if net.contains_key(id) {
+                return;
+            }
+        }
+        {
+            let mut f = self.inflight.lock().unwrap();
+            if !f.insert(id.to_string()) {
+                return;
+            }
+        }
+        let net = self.net.clone();
+        let inflight = self.inflight.clone();
+        let gen = self.gen.clone();
+        let bid = id.to_string();
+        std::thread::spawn(move || {
+            let text = tokio::runtime::Handle::try_current()
+                .ok()
+                .and_then(|h| h.block_on(crate::workflow::info::detail_json(&bid)))
+                .map(|d| crate::workflow::filetree::net_overview(&d))
+                .unwrap_or_default();
+            net.lock().unwrap().insert(bid.clone(), text);
+            inflight.lock().unwrap().remove(&bid);
+            gen.fetch_add(1, Ordering::SeqCst);
+        });
+    }
+
+    fn net_text(&self, id: &str) -> String {
+        self.net
+            .lock()
+            .unwrap()
+            .get(id)
+            .cloned()
+            .unwrap_or_default()
+    }
+}
+
+impl crate::workflow::navui::NavSource for SearchResults {
+    fn entries(&self, _path: &[String]) -> Result<Vec<crate::workflow::navui::Item>, String> {
+        Ok(self
+            .books
+            .iter()
+            .map(|b| crate::workflow::navui::Item::Leaf {
+                name: format!("{}  {DIM}{}{RST}", b.title, b.author),
+                value: b.book_id.clone(),
+            })
+            .collect())
+    }
+
+    fn crumb(&self, _path: &[String]) -> String {
+        format!("搜索 {} ", self.keyword)
+    }
+
+    fn preview(&self, _path: &[String], sel: Option<&crate::workflow::navui::Item>) -> String {
+        let Some(crate::workflow::navui::Item::Leaf { value, .. }) = sel else {
+            return String::new();
+        };
+        let Some(b) = self.books.iter().find(|b| b.book_id == *value) else {
+            return String::new();
+        };
+        self.touch(&b.book_id);
+        let net = self.net_text(&b.book_id);
+        let net = if net.is_empty() {
+            "联网预览加载中…".to_string()
+        } else {
+            net
+        };
+        format!(
+            "{} 书 · overview\n\n{}\n{}\n{} · {} · {}分 · {}\n\n{}\n\nEnter 选择",
+            crate::workflow::filetree::IC_BOOK,
+            b.title,
+            b.book_id,
+            b.author,
+            b.category,
+            b.score,
+            b.status_text(),
+            net
+        )
+    }
+
+    fn revision(&self) -> u64 {
+        self.gen.load(Ordering::SeqCst)
+    }
+}
+
 pub(crate) fn pick_choice(
     nth: Option<usize>,
     mode: &str,
@@ -146,45 +258,64 @@ pub async fn pick(
         eprintln!("  err 无结果: {keyword}");
         return None;
     }
-    // 126①（m0176）：-n 静默（114①）；search.mode 已指定 first（config 默认自动取）
-    // 同样静默不打印结果列表——仅 pick（需交互看列表选）才打印
-    let silent = nth.is_some() || cfg.search_mode != "pick";
-    if !silent {
-        println!("  {CYAN}{} 本{RST}", books.len());
-        println!();
-        print_list(&books);
-    }
-
-    let idx = match pick_choice(nth, &cfg.search_mode, books.len()) {
-        Ok(PickChoice::At(i)) => {
-            if !silent && books.len() > 1 {
-                println!(
-                    "  {DIM}取第 {} 个（search.mode={} · -n 可指定）{RST}",
-                    i + 1,
-                    cfg.search_mode
-                );
-            }
-            i
-        }
+    // 132d：先定选择方式——pick+TTY 走 navui TUI（带 overview 预览），
+    // CLI 序号输入仅作非 tty 兜底；126① 静默规则挪到 At 分支（TUI 自带列表不再打印）
+    let choice = match pick_choice(nth, &cfg.search_mode, books.len()) {
+        Ok(c) => c,
         Err(e) => {
             eprintln!("  err {e}");
             return None;
         }
-        Ok(PickChoice::Prompt) => {
+    };
+    let idx = match choice {
+        PickChoice::At(i) => {
+            let silent = nth.is_some() || cfg.search_mode != "pick";
+            if !silent {
+                println!("  {CYAN}{} 本{RST}", books.len());
+                println!();
+                print_list(&books);
+                if books.len() > 1 {
+                    println!(
+                        "  {DIM}取第 {} 个（search.mode={} · -n 可指定）{RST}",
+                        i + 1,
+                        cfg.search_mode
+                    );
+                }
+            }
+            i
+        }
+        PickChoice::Prompt => {
             use std::io::IsTerminal;
-            if !std::io::stdin().is_terminal() {
+            let tty = std::io::stdin().is_terminal() && std::io::stdout().is_terminal();
+            if tty {
+                let th = crate::theme::resolve(&cfg.ui_theme, &cfg.theme_override());
+                let src = SearchResults::new(keyword, books.clone());
+                match crate::workflow::navui::run(&src, &[], &th) {
+                    Some(crate::workflow::navui::Item::Leaf { value, .. }) => {
+                        match books.iter().position(|b| b.book_id == value) {
+                            Some(i) => i,
+                            None => return None,
+                        }
+                    }
+                    _ => {
+                        eprintln!("  {DIM}取消{RST}");
+                        return None;
+                    }
+                }
+            } else if !std::io::stdin().is_terminal() {
                 eprintln!("  err 多个结果且非交互 · search.mode=first 或 -n <n> 可跳过选择");
                 return None;
-            }
-            eprint!("\n  {DIM}输入序号 (1-{}, 0=取消): {RST}", books.len());
-            std::io::stderr().flush().ok();
-            let mut inp = String::new();
-            std::io::stdin().read_line(&mut inp).ok()?;
-            match inp.trim().parse::<usize>() {
-                Ok(n) if n >= 1 && n <= books.len() => n - 1,
-                _ => {
-                    eprintln!("  {DIM}取消{RST}");
-                    return None;
+            } else {
+                eprint!("\n  {DIM}输入序号 (1-{}, 0=取消): {RST}", books.len());
+                std::io::stderr().flush().ok();
+                let mut inp = String::new();
+                std::io::stdin().read_line(&mut inp).ok()?;
+                match inp.trim().parse::<usize>() {
+                    Ok(n) if n >= 1 && n <= books.len() => n - 1,
+                    _ => {
+                        eprintln!("  {DIM}取消{RST}");
+                        return None;
+                    }
                 }
             }
         }
@@ -198,6 +329,32 @@ mod tests {
     use super::*;
 
     /// 99/104：-n 优先、越界报错、first 默认取第 1、pick 才交互
+    #[test]
+    fn search_results_preview_contains_net_placeholder() {
+        use crate::workflow::navui::NavSource;
+        let b = Book {
+            book_id: "123".into(),
+            title: "秘诡法典".into(),
+            author: "祈祷者".into(),
+            score: "9.5".into(),
+            category: "玄幻".into(),
+            abstract_: String::new(),
+            status: 1,
+        };
+        let src = SearchResults::new("诡秘", vec![b]);
+        let item = crate::workflow::navui::Item::Leaf {
+            name: "秘诡法典".into(),
+            value: "123".into(),
+        };
+        let t = src.preview(&[], Some(&item));
+        assert!(t.contains("overview"), "头: {t}");
+        assert!(t.contains("秘诡法典"), "题: {t}");
+        assert!(t.contains("联网预览"), "net 段: {t:?}");
+        assert!(t.contains("Enter 选择"), "尾: {t:?}");
+        // None → 空
+        assert_eq!(src.preview(&[], None), "");
+    }
+
     #[test]
     fn pick_choice_priority() {
         // -n 最高：覆盖 first/pick 两种 mode

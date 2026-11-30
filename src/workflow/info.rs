@@ -650,7 +650,7 @@ pub(crate) async fn detail_json(book_id: &str) -> Option<Value> {
     match crate::fqapi::get_json(&format!("/api/v1/books/{book_id}"), "").await {
         Ok(v) => Some(v),
         Err(e) => {
-            eprintln!("  {RED}err{RST} 获取详情失败: {e}");
+            crate::util::note(&format!("  {RED}err{RST} 获取详情失败: {e}")); // 132m③：navui 预取线程不滚屏
             None
         }
     }

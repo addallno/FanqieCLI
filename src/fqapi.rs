@@ -357,12 +357,19 @@ fn prep_runtime() -> Result<(String, String, String, String), String> {
 }
 
 /// 确保运行时已初始化（不监听端口）。幂等；重复调用直接返回。
+/// 132m②：进程内就绪标志早退——省 prep_runtime 的 fs 开销与 progress/clear
+/// （TUI 内每次 API 调用都走这，是闪屏触发源与切章 120ms join 卡帧源）。
+static CORE_READY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 pub async fn ensure_runtime() -> Result<(), String> {
+    if CORE_READY.load(std::sync::atomic::Ordering::SeqCst) {
+        return Ok(());
+    }
     let (config, pool, filter, data) = prep_runtime()?;
     crate::util::progress("启动 core");
     let r = runtime::init_core(config, pool, filter, data, 0, ListenMode::Disabled, None).await;
     crate::util::clear_progress();
     r?;
+    CORE_READY.store(true, std::sync::atomic::Ordering::SeqCst);
     Ok(())
 }
 

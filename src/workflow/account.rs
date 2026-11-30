@@ -831,8 +831,8 @@ impl crate::workflow::navui::NavSource for ShelfTree {
             Some(Item::Dir(g)) => {
                 let books = self.group_books(g);
                 let mut s = format!("{g}/   {} 本\n\n", books.len());
-                for (i, (_, name)) in books.iter().enumerate() {
-                    s.push_str(&format!(" {}. {name}\n", i + 1));
+                for (_, name) in books {
+                    s.push_str(&format!(" {name}\n"));
                 }
                 s
             }

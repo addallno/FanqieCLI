@@ -1,6 +1,6 @@
-//! 通用两栏导航选择 UI（yazi 式：面包屑头 + 列表 + 预览 + 键位栏）。
+//! 通用两栏导航选择 UI（yazi 式：两栏 Block 标题=路径/选中项，列表 + 预览，? 帮助）。
 //! 126③ 泛化拍板（m0362）：不绑定 shelf，数据源由 NavSource trait 注入，后续功能复用。
-//! v1 两栏（列表+预览）；键位 jk/↑↓ 移动、h/←/Backspace 上级、l/→/Enter 进入或选择、g/G 首尾、q/Esc 取消。
+//! 键位 jk/↑↓ 移动、h/←/Backspace 上级、l/→/Enter 进入或选择、g/G 首尾、? 帮助、q/Esc 取消（帮助开时 ?/Esc 关帮助）。
 //! 非终端环境 available()=false，调用方回退非交互路径。
 
 use ratatui::layout::{Constraint, Direction, Layout};
@@ -49,6 +49,8 @@ pub enum Action {
     Enter,
     Back,
     Cancel,
+    Help,
+    Close,
 }
 
 /// 键 → 动作（hjkl/方向键/Enter/q 均支持）。
@@ -61,7 +63,9 @@ pub fn key_action(key: crossterm::event::KeyCode) -> Action {
         K::Char('G') | K::End => Action::End,
         K::Char('l') | K::Right | K::Enter => Action::Enter,
         K::Char('h') | K::Left | K::Backspace => Action::Back,
-        K::Char('q') | K::Esc | K::Char('\u{3}') => Action::Cancel,
+        K::Char('?') => Action::Help,
+        K::Esc => Action::Close,
+        K::Char('q') | K::Char('\u{3}') => Action::Cancel,
         _ => Action::None,
     }
 }
@@ -75,6 +79,7 @@ pub fn available() -> bool {
 /// 调用方负责先拉好数据、选定主题（网络等待在 UI 之前完成，进 UI 即有数据）。
 pub fn run<S: NavSource>(src: &S, path: &[String], th: &crate::theme::ThemeColors) -> Option<Item> {
     use crossterm::{execute, terminal};
+    let _tui = crate::util::TuiGuard::enter(); // 132m①：navui 预取线程的 API 进度不得进托管行
     terminal::enable_raw_mode().ok()?;
     let mut out = std::io::stdout();
     let _ = execute!(out, terminal::EnterAlternateScreen);
@@ -95,6 +100,7 @@ fn loop_with<S: NavSource>(
         ratatui::Terminal::new(ratatui::backend::CrosstermBackend::new(std::io::stdout())).ok()?;
     let mut cursor = 0usize;
     let mut offset = 0usize;
+    let mut show_help = false; // 132f：底栏常显条已删，? 开/关帮助
     loop {
         let entries = match src.entries(&path) {
             Ok(e) => e,
@@ -109,15 +115,16 @@ fn loop_with<S: NavSource>(
             cursor = entries.len() - 1;
         }
         if term
-            .draw(|f| draw(f, &entries, cursor, offset, &path, src, th))
+            .draw(|f| draw(f, &entries, cursor, offset, &path, src, th, show_help))
             .is_err()
         {
             return None;
         }
         // 光标进窗后回写 offset（下次 draw 保持可见）
+        // 132j：无顶行，可视列表高 = H - 帮助行(0/1) - 上下边框 2
         let view = term
             .size()
-            .map(|s| s.height.saturating_sub(4) as usize)
+            .map(|s| s.height.saturating_sub(2 + u16::from(show_help)) as usize)
             .unwrap_or(20);
         if cursor < offset {
             offset = cursor;
@@ -173,11 +180,20 @@ fn loop_with<S: NavSource>(
                     offset = 0;
                 }
             }
+            Action::Help => show_help = !show_help,
+            Action::Close => {
+                if show_help {
+                    show_help = false;
+                } else {
+                    return None;
+                }
+            }
             Action::Cancel => return None,
         }
     }
 }
 
+#[allow(clippy::too_many_arguments)] // 132f 加 show_help 后 8 参（先例 api/download/main）
 fn draw<S: NavSource>(
     f: &mut Frame,
     entries: &[Item],
@@ -186,30 +202,27 @@ fn draw<S: NavSource>(
     path: &[String],
     src: &S,
     th: &crate::theme::ThemeColors,
+    show_help: bool,
 ) {
     let area = f.area();
+    // 132j：顶行面包屑已移入两栏 Block 标题，中部占满（底 0/1 帮助行）
     let rows = Layout::default()
         .direction(Direction::Vertical)
         .constraints([
-            Constraint::Length(1),
             Constraint::Min(3),
-            Constraint::Length(1),
+            Constraint::Length(if show_help { 1 } else { 0 }),
         ])
         .split(area);
-    // 头：面包屑 + 条目数
-    f.render_widget(
-        Paragraph::new(format!(" {}  ·  {} 项", src.crumb(path), entries.len()))
-            .style(Style::default().fg(th.title)),
-        rows[0],
-    );
-    // 底：键位栏（TUI 四问：下一步能做什么）
-    f.render_widget(
-        Paragraph::new(" jk/↑↓ 移动  l/→/Enter 进入·选择  h/← 上级  g/G 首尾  q/Esc 取消")
-            .style(Style::default().fg(th.status)),
-        rows[2],
-    );
+    // 底：? 帮助（132f：常显键位栏已删）
+    if show_help {
+        f.render_widget(
+            Paragraph::new(" jk/↑↓ 移动  l/→/Enter 进入·选择  h/← 上级  g/G 首尾  ? 关闭  q 取消")
+                .style(Style::default().fg(th.status)),
+            rows[1],
+        );
+    }
     // 中部左右：宽 ≥50 两栏（左 42%），否则单栏列表
-    let mid = rows[1];
+    let mid = rows[0];
     let (left, right) = if mid.width >= 50 {
         let lw = (mid.width * 42 / 100).max(24);
         let halves = Layout::default()
@@ -228,15 +241,23 @@ fn draw<S: NavSource>(
             Item::Leaf { .. } => ListItem::new(src.label(e)).style(Style::default().fg(th.content)),
         })
         .collect();
+    // 132j：左标题=当前路径（crumb 去尾 /）；132h：选中行反选（与 reader 目录同款 rev(selected)）
+    let crumb = src.crumb(path);
+    let crumb = crumb.trim_end_matches('/');
+    let sel_title = match entries.get(cursor) {
+        Some(Item::Dir(g)) => format!(" {g} "),
+        Some(Item::Leaf { name, .. }) => format!(" {name} "),
+        None => " 预览 ".to_string(),
+    };
     let list = List::new(items)
         .block(
             Block::default()
                 .borders(Borders::ALL)
                 .border_style(Style::default().fg(th.border))
-                .title(" 选择 ")
+                .title(format!(" {crumb} "))
                 .title_style(Style::default().fg(th.title)),
         )
-        .highlight_style(Style::default().fg(th.selected).bold())
+        .highlight_style(crate::util::rev(th.selected))
         .highlight_symbol("▸ ");
     let mut st = ListState::default().with_offset(offset);
     if !entries.is_empty() {
@@ -251,7 +272,7 @@ fn draw<S: NavSource>(
                 Block::default()
                     .borders(Borders::ALL)
                     .border_style(Style::default().fg(th.border))
-                    .title(" 预览 ")
+                    .title(sel_title)
                     .title_style(Style::default().fg(th.title)),
             );
         f.render_widget(pv, rp);
@@ -311,7 +332,8 @@ mod tests {
         assert_eq!(key_action(KeyCode::Char('h')), Action::Back);
         assert_eq!(key_action(KeyCode::Backspace), Action::Back);
         assert_eq!(key_action(KeyCode::Char('q')), Action::Cancel);
-        assert_eq!(key_action(KeyCode::Esc), Action::Cancel);
+        assert_eq!(key_action(KeyCode::Char('?')), Action::Help);
+        assert_eq!(key_action(KeyCode::Esc), Action::Close);
         assert_eq!(key_action(KeyCode::Char('x')), Action::None);
     }
 

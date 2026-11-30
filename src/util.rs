@@ -304,6 +304,28 @@ static SPIN_HANDLE: std::sync::Mutex<Option<std::thread::JoinHandle<()>>> =
     std::sync::Mutex::new(None);
 // 当前运行中的 indicatif 进度条（with_progress_async 注册），note() 优先经它输出
 static ACTIVE_PB: std::sync::Mutex<Option<ProgressBar>> = std::sync::Mutex::new(None);
+// 132m R1：TUI（alt screen）活动期——progress/clear_progress/note 一律 no-op。
+// ratatui diff 不知外部 stderr 改写，`\r  ` 会覆盖行首、`\x1b[2K` 会擦整行
+// （边框/底框行），且永不回写修复；触发源=切章 reload/预取/预取线程的 API 调用。
+static TUI_ACTIVE: AtomicBool = AtomicBool::new(false);
+
+/// TUI 会话守卫：进入 raw/alt screen 前持有（先停旧 spinner），Drop 恢复 stderr 输出。
+/// 置位点 = read::event_loop、navui::run（全局量：调用来自后台线程，调用方无法自知）。
+pub struct TuiGuard;
+
+impl TuiGuard {
+    pub fn enter() -> Self {
+        stop_spinner();
+        TUI_ACTIVE.store(true, Ordering::SeqCst);
+        TuiGuard
+    }
+}
+
+impl Drop for TuiGuard {
+    fn drop(&mut self) {
+        TUI_ACTIVE.store(false, Ordering::SeqCst);
+    }
+}
 
 fn stop_spinner() {
     SPIN_STOP.store(true, Ordering::SeqCst);
@@ -316,6 +338,9 @@ fn stop_spinner() {
 /// 日志接在进度行尾并推走光标，导致进度帧/擦行错位、屏幕残留两行。本函数按
 /// 「暂停进度 → 擦行 → 输出 → 进度在下一行继续」的协议输出；无进度运行时等价 eprintln。
 pub fn note(line: &str) {
+    if TUI_ACTIVE.load(Ordering::SeqCst) {
+        return; // 132m①：alt screen 内 eprintln 会推走上边框 → 滚屏闪一下
+    }
     // indicatif 运行中：pb.println 自带清行/重画，非 TTY（hidden pb）则退回 eprintln
     if let Some(pb) = ACTIVE_PB.lock().unwrap().clone() {
         if !pb.is_hidden() {
@@ -345,8 +370,8 @@ pub fn note(line: &str) {
 /// [`clear_progress`] 停动画并擦行，保证 stdout 只剩结果数据。
 pub fn progress(msg: &str) {
     use std::io::IsTerminal;
-    if !std::io::stderr().is_terminal() {
-        return;
+    if TUI_ACTIVE.load(Ordering::SeqCst) || !std::io::stderr().is_terminal() {
+        return; // 132m①：TUI 内不起 spinner（120ms 帧会写进托管行）
     }
     stop_spinner();
     SPIN_STOP.store(false, Ordering::SeqCst);
@@ -378,6 +403,9 @@ pub fn progress(msg: &str) {
 pub fn clear_progress() {
     stop_spinner();
     SPIN_ACTIVE.store(false, Ordering::SeqCst);
+    if TUI_ACTIVE.load(Ordering::SeqCst) {
+        return; // 132m①：TUI 内绝不 `\x1b[2K`（擦掉的是边框/底框行）
+    }
     use std::io::IsTerminal;
     if std::io::stderr().is_terminal() {
         eprint!("\x1b[2K\r");

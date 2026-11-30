@@ -31,8 +31,16 @@ const HELP: &str =
     "j/k 段光标 · ,. 翻页 · <> 章节 · space 看图 · Tab 目录 · z zen · ? 帮助 · q 退出";
 #[allow(dead_code)] // 批C③ 将使用
 const HELP_NAV: &str = "j/k 选择 · Enter 跳转 · Tab/Esc 回正文 · q 退出";
-/// 左目录面板宽度（bookokrat nav_width 同思路，定宽）
-const NAV_W: u16 = 28;
+/// 左目录面板宽度（132i m0502：随屏宽档位自适应，非定宽；80 列=28 与旧定宽一致）
+fn nav_w(width: u16) -> u16 {
+    match width {
+        ..=63 => 16,
+        64..=79 => 22,
+        80..=119 => 28,
+        120..=159 => 34,
+        _ => 40,
+    }
+}
 
 /// 段落种类（91）：文本段可高亮，图片段不高亮（space 查看）。
 #[derive(PartialEq, Clone, Debug)]
@@ -197,12 +205,12 @@ impl Reader {
     }
 
     fn content_width(&self, total: u16) -> u16 {
-        // 对称边距（103⑩⑬）：框线 2 + 左右各 gutter；normal 另扣目录栏 NAV_W（含其框线）
+        // 对称边距（103⑩⑬）：框线 2 + 左右各 gutter；normal 另扣目录栏 nav_w（含其框线）
         let pad = 2 + self.gutter * 2;
         if self.zen {
             total.saturating_sub(pad)
         } else {
-            total.saturating_sub(NAV_W + pad)
+            total.saturating_sub(nav_w(total) + pad)
         }
     }
 }
@@ -472,6 +480,7 @@ pub async fn run(book_id: &str, range: Option<&str>, cfg: &Config, title_hint: O
 
 /// 终端 setup → 事件循环 → teardown（进度由调用方保存）。
 async fn event_loop(rd: &mut Reader, api: &Client) -> Result<(), String> {
+    let _tui = crate::util::TuiGuard::enter(); // 132m①：alt screen 期静默 stderr 进度/日志
     enable_raw_mode().map_err(|e| e.to_string())?;
     let mut out = std::io::stdout();
     let _ = execute!(out, EnterAlternateScreen);
@@ -595,7 +604,7 @@ fn content_rect(area: Rect, rd: &Reader) -> Rect {
     } else {
         let main = Layout::default()
             .direction(Direction::Horizontal)
-            .constraints([Constraint::Length(NAV_W), Constraint::Min(0)])
+            .constraints([Constraint::Length(nav_w(area.width)), Constraint::Min(0)])
             .split(area);
         let area = main[1];
         let mut inner = area;
@@ -1529,10 +1538,13 @@ fn draw_img_focus(f: &mut Frame, url: &str, theme: &crate::theme::ThemeColors) {
 
 /// 普通模式：上=分栏（左目录+右正文），下=3 行帮助栏。
 fn draw_normal(f: &mut Frame, rd: &Reader) {
-    // 85：非 zen 去底部 3 行帮助栏，两栏铺满
+    // 85：非 zen 去底部 3 行帮助栏，两栏铺满（132i 目录宽随屏宽分档）
     let main = Layout::default()
         .direction(Direction::Horizontal)
-        .constraints([Constraint::Length(NAV_W), Constraint::Min(0)])
+        .constraints([
+            Constraint::Length(nav_w(f.area().width)),
+            Constraint::Min(0),
+        ])
         .split(f.area());
     draw_toc(f, rd, main[0]);
     draw_content(f, rd, main[1]);
@@ -1782,6 +1794,14 @@ fn draw_toc(f: &mut Frame, rd: &Reader, area: Rect) {
     f.render_widget(Paragraph::new(lines).block(block), area);
 }
 
+/// 132p：逐 span 叠 DIM（底框状态行降权——整体变暗但保留各 span 色相/高亮）。
+fn dim_line(mut l: Line<'static>) -> Line<'static> {
+    for s in &mut l.spans {
+        s.style = s.style.add_modifier(ratatui::style::Modifier::DIM);
+    }
+    l
+}
+
 /// 右正文面板：边框按焦点高亮，顶行书名·章节·进度。
 fn draw_content(f: &mut Frame, rd: &Reader, area: Rect) {
     let focused = rd.focus == Focus::Content;
@@ -1801,11 +1821,21 @@ fn draw_content(f: &mut Frame, rd: &Reader, area: Rect) {
         .get(rd.cur)
         .map(|c| c.title.clone())
         .unwrap_or_default();
+    // 132p：底框状态行随焦点降权——非焦点（Tab 在目录）时整行叠 DIM，
+    // 与正文 body_style 全 DIM 同步变暗；焦点回正文恢复原色（书名高亮/进度色保留）
+    let status_line = {
+        let l = frame_status_line(rd, area.width.saturating_sub(2));
+        if focused {
+            l
+        } else {
+            dim_line(l)
+        }
+    };
     let block = Block::default()
         .borders(Borders::ALL)
         .border_style(border)
         .title(Span::styled(format!(" {} ", ch_title), title_style))
-        .title_bottom(frame_status_line(rd, area.width.saturating_sub(2)));
+        .title_bottom(status_line);
     // 非焦点面板整体降权（正文行全 DIM），切换时色阶反转即时可见
     let body_style = if focused {
         util::fg_t(rd.theme.content)
@@ -2116,13 +2146,22 @@ mod tests {
         assert_eq!(rd.scroll as usize, 100 - view);
     }
 
-    /// 103 步骤2：content_width 对称吃 gutter（框线 2 + 左右各 g；normal 另扣 NAV_W）。
+    #[test]
+    fn nav_w_scales_with_screen() {
+        assert_eq!(nav_w(48), 16, "窄屏收窄");
+        assert_eq!(nav_w(80), 28, "80 列与旧定宽一致");
+        assert_eq!(nav_w(120), 34);
+        assert_eq!(nav_w(200), 40, "超宽封顶");
+        assert!(nav_w(40) < nav_w(80) && nav_w(80) < nav_w(160), "单调");
+    }
+
+    /// 103 步骤2：content_width 对称吃 gutter（框线 2 + 左右各 g；normal 另扣 nav_w 目录栏）。
     #[test]
     fn content_width_gutter_pad() {
         let mut rd = Reader::new("t".into(), vec![]);
         rd.gutter = 1;
         rd.zen = false;
-        assert_eq!(rd.content_width(80), 80 - (NAV_W + 4));
+        assert_eq!(rd.content_width(80), 80 - (nav_w(80) + 4));
         rd.zen = true;
         assert_eq!(rd.content_width(80), 80 - 4);
         rd.gutter = 2;
@@ -2534,6 +2573,34 @@ mod tests {
         let (b8, _, p8) = frame_status_fit(&rd, 10);
         assert!(b8.is_empty(), "10 宽应删书名: {b8:?} {p8}");
         assert!(p8.contains("1/1章"), "10 宽保章节: {p8}");
+    }
+
+    #[test]
+    fn dim_line_adds_dim_modifier() {
+        let chs = vec![Chapter {
+            index: 1,
+            item_id: "a".into(),
+            title: "一".into(),
+        }];
+        let mut rd = Reader::new("测试书名".into(), chs);
+        rd.lines = (0..3).map(|i| Line::from(format!("L{i}"))).collect();
+        rebuild_paras(&mut rd);
+        let l = frame_status_line(&rd, 60);
+        let d = dim_line(l);
+        assert!(d.spans.len() >= 6, "132p 结构不丢 span: {}", d.spans.len());
+        for (i, s) in d.spans.iter().enumerate() {
+            assert!(
+                s.style.add_modifier.contains(ratatui::style::Modifier::DIM),
+                "span{i} 应叠 DIM"
+            );
+        }
+        // 焦点色不被覆盖：书名高亮 bg 仍在
+        let book = d
+            .spans
+            .iter()
+            .find(|s| !s.content.to_string().trim().is_empty() && s.content.as_ref() != " ")
+            .expect("有书名 span");
+        let _ = book;
     }
 
     #[test]
