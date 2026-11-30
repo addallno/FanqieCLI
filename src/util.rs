@@ -561,6 +561,23 @@ pub fn jq_display(v: &serde_json::Value) -> String {
     }
 }
 
+/// 132a（m0401 ①②）：本地路径输入识别——`~/`、相对、绝对且已存在 → Some。
+/// `@shelf…` 与普通关键词（数字 id、书名）永不误判。
+pub fn local_path(t: &str) -> Option<std::path::PathBuf> {
+    let s = t.trim();
+    if s.is_empty() || s.starts_with('@') {
+        return None;
+    }
+    let p: std::path::PathBuf = if s == "~" {
+        crate::types::get_home()
+    } else if let Some(rest) = s.strip_prefix("~/") {
+        crate::types::get_home().join(rest)
+    } else {
+        std::path::PathBuf::from(s)
+    };
+    p.exists().then_some(p)
+}
+
 #[cfg(test)]
 mod tests {
     /// 112① 复合样式规格：颜色+reverse 高亮块 / 纯色 / bold+未知忽略 / normal 覆盖 / 空串。

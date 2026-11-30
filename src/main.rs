@@ -1303,15 +1303,20 @@ async fn main() {
             editor,
             pick,
         } => {
-            let Some((id, title_hint)) = resolve_book_id(book_id, &cfg, verbose, pick.nth).await
-            else {
-                return;
-            };
             // -e 优先级最高：覆盖 config ui.editor（87）
             let mut cfg = cfg.clone();
             if let Some(e) = editor {
                 cfg.ui_editor = e;
             }
+            // 132a（m0401 ①②）：本地路径（文件/目录/~）→ 本地书源
+            if let Some(p) = crate::util::local_path(&book_id) {
+                workflow::read::run_local(&p, range.as_deref(), &cfg).await;
+                return;
+            }
+            let Some((id, title_hint)) = resolve_book_id(book_id, &cfg, verbose, pick.nth).await
+            else {
+                return;
+            };
             workflow::read::run(&id, range.as_deref(), &cfg, title_hint.as_deref()).await;
         }
         Cmd::Login {

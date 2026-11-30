@@ -220,6 +220,28 @@
   ④ **删 page_mode（question 拍板 m0601：「删除 page_mode（推荐）」）**——m0596 阐明实证：`page_mode` 是死配置（90/91 引入差异，103 步骤7 删 ensure_cursor_visible 分支后行为 100% 一致；help 1440 仍描述过时差异）→ 删 `PageMode` enum+Reader 字段+`ui.page_mode` 配置键（types/config KEYS/DEFAULT_INI/CONFIG_HELP）+过时 help 文本+相关测试；README/CONFIG-INI.md 同步。**完成（2026-11-29）**：PageMode enum+Reader 字段+ui.page_mode 配置键+过时 help 文本+测试全删，README/CONFIG-INI.md 同步；75 passed。**`[x]` ✅v0.44.0
   **全批验收**：①✓ ui.status_book_style 复合样式（parse_style_spec 测试）②✓ 底框内边距（7 span+尾空格测试）③✓ 水平翻页动画 pty 复验（2026-11-29：g 后按 →，5 批输出 +0→43ms、正文 17-20 行变、同文本列位移 3→5 空格=水平滑动，非垂直）④✓。112 全子项 **`[x]` ✅v0.44.0**
 
+131. **🧭 navui 通用 UI 复用扩展（m0378 用户方向拍板）** — 用户原话：「It we may use to render to view, overview, select, config, etc.」——navui（126③ 通用两栏导航 UI，NavSource trait 注入）未来复用到：**view**（选书打开阅读）、**overview**（浏览/选章节？待明确）、**select**（通用选择场景）、**config**（配置键可视化浏览/选择，替代逐键 `fq config get`）。实现路径=为各场景各写一个 `impl NavSource`（数据源适配器），UI 本体不动；具体先做哪个、各场景的 entries/preview 内容待用户逐个拍板。**暂不实现，等指令。** `[ ]`
+
+132. **📖 view 文件/目录书源 + yazi 式图标/过滤 + overview 预览 + 搜索 TUI（m0401 用户）** — 用户原话七要点：
+  ① **view 支持 path 书条目**：输入为本地文件时只认 **txt 和 epub**（其余报不支持）。
+  ② **view 可开目录路径**（如 `~`），扫描其下内容；**带 `info.list`（或其它标识）的目录识别为"书目录"**，显示为一本书——类比 macOS Finder 把 .app 目录识别为应用链接（「mac finder recongnize app directory as an app link, we show it as a book」）。
+  ③ **浏览 path 时加图标**（like yazi）：识别 epub/txt，将来可能 md、xml、html。
+  ④ **过滤器**：只显示我们支持的目录和文件（「as filter, we just show dir and files we can support」）。
+  ⑤ **书目录 preview 不显示内容，显示 overview**：类似 `fq info overview`，样式要好（「like browser show text in css, when network connected」）；联网→取网络信息，离线→收集本地书目录信息、尽量展示完整 overview；**epub 同样**。
+  ⑥ **overview 也用于搜索结果选择的 preview**（「The overview also for search result selecton to preview」）。
+  ⑦ **search 默认 config：TUI 展示结果**，非交互环境回退 CLI 标准输出；**config 可配**；作用于**所有按关键词搜索的动作**，不只是 `fq s`（「defult config show result in tui, then fallback to cli standard output, but configurable in config, for all actions of search by key but not just fq s」）。
+  **依赖**：②③④⑤ 走 navui（131 的第一个实例）；⑥ 搜索选择接 navui+overview；⑦ 与 127 search.mode=pick/TUI 选择器整合。
+  **子计划（每步=一动作+一验收，逐子项 [x]）**：
+  - **132a 本地书源输入**：view `<path>` 识别文件/目录——txt 直读进阅读、目录扫描滤 txt/epub+info.list 书目录；验收 `fq view ~/a.txt` 进阅读、`fq view ~` 列表。**完成（2026-11-30）**：util::local_path（@/空→None、~/ 展开、exists 才本地）+ Cmd::View 前置分支→read::run_local；local_book（info.list 书目录→章节+title、普通目录→navui+FileTree 递归、txt→父目录章序 info.list 优先/否则全 txt 排序、epub 报「开发中」占位）；reload 本地分支（fs::read_to_string(dir.join(item)) 不走网络）；Reader.local 字段；底框⑧空书名 `---------`（frame_status_empty_title_dashes 单测）。冒烟字节级：file 场景 2 章目录+正文 3;31H+底框 `---- 1/2章 · 1/2行 ----┘`、非 tty 拒 ✓。**epub 解析（132a-2）未做**。**`[x]` ✅v0.48.0（待发）**
+  - **132b navui 文件源**：图标（yazi 式）+过滤只显示支持项+书目录聚合为一本（Finder .app 语义）；验收 pty 列表带图标、md/xml/html 等不显示（further 再开）。**完成（2026-11-30）**：filetree.rs FileTree impl NavSource（supported_ext=txt|epub to_lowercase、is_book_dir=info.list→Leaf 聚合、icon_of 书 U+E28B/txt U+F0219/文件 U+F15B/目录 U+E5FF 抄 yazi theme-dark.toml、label 图标+名、preview=目录统计/书 info.list/文件元信息）；navui NavSource 加默认 `label()` 方法、path 段永远真实名（图标只进显示）。冒烟：`fq view /tmp/fq132` 帧1 `· 1 项` ▸ 测试书（md 被滤）→ l 打开阅读 ✓。测试 2 个（含大写 TXT）。**`[x]` ✅v0.48.0（待发）**
+  - **132c overview 预览**：书目录/epub 的 preview=样式化 overview（联网 fq info overview 数据、离线读 info.list/epub 元数据本地聚合）；验收断网 preview 有完整本地 overview。**完成（2026-11-30）**：本地聚合=info.list（书名/id/格式/章数/总 KB+章节目录前5+路径）；联网=FileTree 自带 net 缓存（Arc Mutex HashMap book_id→预渲染文本），entries 发现书 id 经 `Handle::try_current()` → **独立 OS 线程 block_on(detail_json)**（navui 同步阻塞 worker，spawn 会饥饿）拉 detail 拼 net_overview（作者/热度 read_cnt+score+收藏/简介 180字，同 print_head 字段），in-flight 去重+失败占位不重试；**NavSource::revision() 计数+navui `event::poll(150ms)` 超时检测**→预取完成自动重绘（不按键刷新 preview）。冒烟（/tmp/fq132 真 id 目录）：首帧本地聚合全出、**0.5s 后 790B 增量帧=自动重绘**、联网块 `作者 本止戒 / 2.5万人在读 · 9.5分 · 收藏3130 / 简介 秦渊…` ✓。单测 net_overview_fields+revision_starts_zero。**86 passed + clippy 0**。**`[x]` ✅v0.48.0（待发）**
+  - **132d 搜索选择 TUI 预览**：搜索结果选择走 navui、右栏 overview 预览（⑥）；验收 `fq search x` 选择器右侧显示书概况。
+  - **132e 搜索模式 config**：默认 TUI→非 tty 回退 stdout、config 可配、覆盖所有关键词搜索动作（resolve_book_id/shelf/audio 等非仅 `fq s`）；验收 config 关掉后回 CLI 列表、任意带关键词命令均走 TUI。
+  ⑧ **底框书名未知占位（m0409 用户）**：「in view the content if a input file cannot identify where it come from just can't know the book name, use --------- or/ replace?」——本地输入文件无法识别书名时，底框书名位用 **`---------`**（dash 占位，与填充/dash 同族样式）而非空或"无名"。
+  ⑨ **单 txt 输入章号逻辑（m0413 用户）**：「the chapter number if input a txt, count by the txts number in its parent dir, and logic also for other designs」——输入单个 txt 时**父目录即书**：章列表=父目录全部 txt（排序），总章数=父目录 txt 数，定位输入文件为当前章（进度 `n/N章`）；目录内有 info.list 则优先 info.list 的 chapters。**统一单位=文件**（不按文件内「第x章」切），其他设计同此逻辑。
+  ⑩ **图标照抄 yazi（m0417 用户）**：「也许图标你刚好就班抄鸭子的就可以了」——图标直接沿用 yazi 的类型→图标映射（目录/书目录/txt/epub 等），不自造 emoji 方案。
+  **已知事实（探查）**：info.list 读写在 download.rs:239-297/audio.rs:167（宽严两格式）；epub.rs 只有 write_book 无解析（读=zip+OPF 解析待写）；read.rs 无本地 txt 载入（现 view 全走 API 章节）；search_mode 键 first/pick（types.rs:119、config 校验 332）；overview=info.rs:248 async fn。`[ ]`
+
 113. **🔍 106 写方向重开：自寻进度上报端点（m0598 用户，不纯依赖上游）** — 用户原话（m0598）：「如果有没有上游是没有的端点的话，那么可以尝试自己寻找端点，直到真的发现他可能没有为止。也就是不纯依赖上游。」——**纠正 106 结论方式**：此前写方向结论基于「上游逆向端点全表无上报端点」=纯依赖上游清单；现要求**主动自寻**：① 番茄 App 抓包（本机/设备上装包抓阅读进度同步请求）；② 逆向 App/JS 找 progress 上报 API（域名+路径+参数）；③ 试探常见模式端点（fqapi 透传 `/api/v1/...` 试 POST progress/update 类）；④ 查 web端（reader 页面）自身的进度同步实现（localStorage/接口）。**直到确证不存在才回「没有」**。找到 → 106 写方向实现（本地 history/进度上报云端）。`[ ]`
 
 114. **🛠 help/交互 批修（m0612+m0616 用户）** — 用户原话要点：

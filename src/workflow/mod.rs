@@ -2,6 +2,7 @@ pub mod account;
 pub mod audio;
 pub mod discover;
 pub mod download;
+pub mod filetree;
 pub mod info;
 pub mod navui;
 pub mod read;

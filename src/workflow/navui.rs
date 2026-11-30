@@ -24,6 +24,18 @@ pub trait NavSource {
     fn crumb(&self, path: &[String]) -> String;
     /// 右栏预览（sel=None 时为整目录概览）。
     fn preview(&self, path: &[String], sel: Option<&Item>) -> String;
+
+    /// 数据版本（132c）：预取缓存更新后自增——loop_with poll 超时检测到变化即重绘。
+    fn revision(&self) -> u64 {
+        0
+    }
+    /// 列表行文本（默认实现；源可覆写加图标——path 段仍用真实名，m0417 yazi 图标）。
+    fn label(&self, item: &Item) -> String {
+        match item {
+            Item::Dir(g) => format!("{g}/"),
+            Item::Leaf { name, .. } => format!(" {name}"),
+        }
+    }
 }
 
 /// 选中动作（纯逻辑，供测试）。
@@ -112,7 +124,20 @@ fn loop_with<S: NavSource>(
         } else if view > 0 && cursor >= offset + view {
             offset = cursor + 1 - view;
         }
-        let ev = event::read().ok()?;
+        // 132c：联网 overview 预取完成后自动重绘（不按键也刷新 preview）
+        let rev0 = src.revision();
+        let ev = loop {
+            match event::poll(std::time::Duration::from_millis(150)) {
+                Ok(true) => break event::read().ok(),
+                Ok(false) => {
+                    if src.revision() != rev0 {
+                        break None; // 缓存代变化 → 外层重画
+                    }
+                }
+                Err(_) => return None,
+            }
+        };
+        let Some(ev) = ev else { continue };
         let Event::Key(k) = ev else { continue };
         if k.kind == KeyEventKind::Release {
             continue;
@@ -199,10 +224,8 @@ fn draw<S: NavSource>(
     let items: Vec<ListItem> = entries
         .iter()
         .map(|e| match e {
-            Item::Dir(g) => ListItem::new(format!("{g}/")).style(Style::default().fg(th.toc)),
-            Item::Leaf { name, .. } => {
-                ListItem::new(format!(" {name}")).style(Style::default().fg(th.content))
-            }
+            Item::Dir(_) => ListItem::new(src.label(e)).style(Style::default().fg(th.toc)),
+            Item::Leaf { .. } => ListItem::new(src.label(e)).style(Style::default().fg(th.content)),
         })
         .collect();
     let list = List::new(items)

@@ -385,7 +385,7 @@ async fn print_top_comments(book_id: &str, n: usize, clip: usize) {
 }
 
 /// 万/亿缩写（收藏数等大数字）。
-fn fmt_wan(n: u64) -> String {
+pub(crate) fn fmt_wan(n: u64) -> String {
     if n >= 100_000_000 {
         format!("{:.1}亿", n as f64 / 100_000_000.0)
     } else if n >= 10_000 {
@@ -646,7 +646,7 @@ fn print_count(v: &[&crate::types::Chapter], all: &[crate::types::Chapter]) {
 }
 
 /// 书籍详情 JSON（fqapi 直连，同 discover::fetch）。
-async fn detail_json(book_id: &str) -> Option<Value> {
+pub(crate) async fn detail_json(book_id: &str) -> Option<Value> {
     match crate::fqapi::get_json(&format!("/api/v1/books/{book_id}"), "").await {
         Ok(v) => Some(v),
         Err(e) => {

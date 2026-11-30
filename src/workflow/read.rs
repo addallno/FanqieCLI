@@ -101,6 +101,8 @@ struct Reader {
     editor: Option<String>,
     /// 切章预取缓存：item_id → 原始 HTML（111③ 提速：命中零网络，仅留 cur±3）
     chapter_cache: std::sync::Arc<std::sync::Mutex<std::collections::HashMap<String, String>>>,
+    /// 132a 本地书源：Some=章文本所在本地目录（item_id=文件名），None=网络书
+    local: Option<std::path::PathBuf>,
     /// 112① 底框书名样式（ui.status_book_style 复合规格，启动解析一次）
     status_book_style: ratatui::style::Style,
     /// 112③ 水平翻页动画挂起：(旧 scroll, 方向±1)——PageFlip/跨章时记，loop 消费
@@ -165,6 +167,7 @@ impl Reader {
             chapter_cache: std::sync::Arc::new(std::sync::Mutex::new(
                 std::collections::HashMap::new(),
             )),
+            local: None,
             status_book_style: ratatui::style::Style::default(),
             flip_anim: None,
             help_shown: false,
@@ -253,6 +256,157 @@ fn apply_progress_restore(
         }
     }
     false
+}
+
+/// 132a（m0401①②+m0413⑨）：本地书源阅读。
+/// - 文件 txt → 父目录即书（章=父目录 txt；有 info.list 优先 info.list 章表）
+/// - 目录含 info.list → 当书打开
+/// - 普通目录 → navui 文件浏览（选中再递归）
+/// - epub → 报「开发中」（132a-2 解析步）；进度本地不入 store
+pub async fn run_local(path: &std::path::Path, range: Option<&str>, cfg: &Config) {
+    if !std::io::stdout().is_terminal() {
+        eprintln!("  err read 需要交互式终端");
+        return;
+    }
+    let Some((dir, chs, title, start_item)) = local_book(path, cfg) else {
+        return;
+    };
+    let r = range.and_then(ChapterRange::parse);
+    let chs: Vec<Chapter> = util::filter_by_range(&chs, r.as_ref())
+        .into_iter()
+        .cloned()
+        .collect();
+    if chs.is_empty() {
+        eprintln!("  err 空范围");
+        return;
+    }
+    let start = chs
+        .iter()
+        .position(|c| c.item_id == start_item)
+        .unwrap_or(0);
+    let mut rd = Reader::new(title, chs);
+    rd.local = Some(dir);
+    apply_startup_modes(&mut rd, cfg);
+    rd.theme = crate::theme::resolve(&cfg.ui_theme, &cfg.theme_override());
+    rd.gutter = cfg.ui_gutter.min(4) as u16;
+    rd.scroll_edge = cfg.ui_scroll_edge.clamp(5, 45);
+    rd.tail_blank = cfg.ui_tail_blank.min(4) as u16;
+    rd.anim_frames = cfg.ui_anim_frames.min(12) as u16;
+    rd.editor = resolve_editor(cfg);
+    rd.cur = start;
+    rd.sel = start;
+    rd.need_load = true;
+    let api = Client::from_config(cfg, false);
+    if let Err(e) = event_loop(&mut rd, &api).await {
+        eprintln!("  err {e}");
+    }
+}
+
+/// 本地路径 → (章文件所在目录, 章列表, 书名, 起始 item_id)。
+/// 普通目录进文件浏览循环（选中递归本函数）；Cancel/非终端 → None。
+fn local_book(
+    path: &std::path::Path,
+    cfg: &Config,
+) -> Option<(std::path::PathBuf, Vec<Chapter>, String, String)> {
+    if path.is_dir() {
+        // 书目录（info.list）优先——Finder .app 语义（m0401②）
+        if let Ok((_, book_title, _fmt, chs0)) = crate::download::read_info_list(path) {
+            let chs: Vec<Chapter> = chs0
+                .iter()
+                .map(|(i, t, f)| Chapter {
+                    index: *i,
+                    item_id: f.clone(),
+                    title: t.clone(),
+                })
+                .collect();
+            let start = chs0.first().map(|c| c.2.clone()).unwrap_or_default();
+            let mut title = book_title;
+            if title.is_empty() {
+                title = path
+                    .file_name()
+                    .map(|s| s.to_string_lossy().into_owned())
+                    .unwrap_or_default();
+            }
+            return Some((path.to_path_buf(), chs, title, start));
+        }
+        // 普通目录 → 文件浏览
+        if !crate::workflow::navui::available() {
+            eprintln!("  err 目录浏览需要交互式终端");
+            return None;
+        }
+        let th = crate::theme::resolve(&cfg.ui_theme, &cfg.theme_override());
+        let ft = crate::workflow::filetree::FileTree::new(path.to_path_buf());
+        return match crate::workflow::navui::run(&ft, &[], &th) {
+            Some(crate::workflow::navui::Item::Leaf { value, .. }) => {
+                local_book(std::path::Path::new(&value), cfg)
+            }
+            _ => None, // Cancel / 错误
+        };
+    }
+    if !path.is_file() {
+        eprintln!("  err 路径不存在 {}", path.display());
+        return None;
+    }
+    let ext = crate::workflow::filetree::ext_of(path);
+    match ext.as_str() {
+        "txt" => {
+            let file_name = path.file_name()?.to_string_lossy().into_owned();
+            let parent = path.parent()?;
+            // 父目录是书（m0413⑨）：info.list 章表优先，否则父目录全部 txt 排序
+            if let Ok((_, book_title, _fmt, chs0)) = crate::download::read_info_list(parent) {
+                let chs: Vec<Chapter> = chs0
+                    .iter()
+                    .map(|(i, t, f)| Chapter {
+                        index: *i,
+                        item_id: f.clone(),
+                        title: t.clone(),
+                    })
+                    .collect();
+                let start = chs0
+                    .iter()
+                    .find(|c| c.2 == file_name)
+                    .map(|c| c.2.clone())
+                    .unwrap_or_else(|| file_name.clone());
+                let mut title = book_title;
+                if title.is_empty() {
+                    title = parent
+                        .file_name()
+                        .map(|s| s.to_string_lossy().into_owned())
+                        .unwrap_or_default();
+                }
+                return Some((parent.to_path_buf(), chs, title, start));
+            }
+            let mut names: Vec<String> = std::fs::read_dir(parent)
+                .ok()?
+                .flatten()
+                .filter(|e| crate::workflow::filetree::ext_of(&e.path()) == "txt")
+                .map(|e| e.file_name().to_string_lossy().into_owned())
+                .collect();
+            names.sort();
+            let chs: Vec<Chapter> = names
+                .iter()
+                .enumerate()
+                .map(|(i, n)| Chapter {
+                    index: i + 1,
+                    item_id: n.clone(),
+                    title: n.trim_end_matches(".txt").to_string(),
+                })
+                .collect();
+            let title = parent
+                .file_name()
+                .map(|s| s.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            Some((parent.to_path_buf(), chs, title, file_name))
+        }
+        "epub" => {
+            eprintln!("  err epub 阅读开发中（132a-2 解析步；当前支持 txt）");
+            None
+        }
+        _ => {
+            eprintln!("  err 不支持的文件类型 {ext}（支持 txt/epub）");
+            None
+        }
+    }
 }
 
 pub async fn run(book_id: &str, range: Option<&str>, cfg: &Config, title_hint: Option<&str>) {
@@ -865,6 +1019,20 @@ fn prefetch_neighbors(rd: &Reader, api: &Client) {
 /// 加载当前章：取正文（保留 <img>，107⑩）→ 剴 HTML 留图标记 → 按宽度折行。
 async fn reload(rd: &mut Reader, api: &Client, width: u16) -> Result<(), String> {
     let item = rd.chs[rd.cur].item_id.clone();
+    // 132a 本地书源：父目录+item 即章文件，直读零网络（不预取）
+    if let Some(dir) = rd.local.clone() {
+        let text =
+            std::fs::read_to_string(dir.join(&item)).map_err(|e| format!("读 {item}: {e}"))?;
+        rd.raw = text;
+        let (lines, imgs) = wrap_with_imgs(&rd.raw, rd.content_width(width));
+        rd.lines = lines;
+        rd.imgs = imgs;
+        rd.cursor = 0;
+        rebuild_paras(rd);
+        align_cursor_to_view(rd);
+        rd.msg.clear();
+        return Ok(());
+    }
     // 111③ 提速：缓存命中零网络（预取的相邻章切过去瞬时）
     let cached = rd.chapter_cache.lock().unwrap().get(&item).cloned();
     let res = match cached {
@@ -1440,7 +1608,11 @@ fn frame_status_fit(rd: &Reader, width: u16) -> (String, String, String) {
     let (pos, total) = read_pos(rd);
     let ch_n = rd.cur + 1;
     let ch_t = rd.chs.len();
-    let book = rd.title.trim().to_string();
+    let mut book = rd.title.trim().to_string();
+    // 132a⑧（m0409）：识别不到书名 → `---------` 占位（与 dash 同族）
+    if book.is_empty() {
+        book = "---------".into();
+    }
     let w = |s: &str| Span::raw(s.to_string()).width() as u16;
     let wb = w(&book);
     // 115⑥ 按信息重要度降级（m0138+m0144）：1 压 fill/dash（P0 书名全保，dash 4→0）
@@ -2362,6 +2534,21 @@ mod tests {
         let (b8, _, p8) = frame_status_fit(&rd, 10);
         assert!(b8.is_empty(), "10 宽应删书名: {b8:?} {p8}");
         assert!(p8.contains("1/1章"), "10 宽保章节: {p8}");
+    }
+
+    #[test]
+    fn frame_status_empty_title_dashes() {
+        let chs = vec![Chapter {
+            index: 1,
+            item_id: "a".into(),
+            title: "一".into(),
+        }];
+        let mut rd = Reader::new(String::new(), chs);
+        rd.lines = (0..5).map(|i| Line::from(format!("L{i}"))).collect();
+        rebuild_paras(&mut rd);
+        let (book, _, p) = frame_status_fit(&rd, 60);
+        assert_eq!(book, "---------", "132a⑧ 空书名 dash 占位");
+        assert!(p.contains("1/1章"), "进度不受影响: {p}");
     }
 
     #[test]
