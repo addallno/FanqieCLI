@@ -1517,15 +1517,40 @@ async fn resolve_at(
             config::add_bookmark(&id, &name).ok();
             Some((id, Some(name)))
         }
-        Ok(ShelfTarget::Dir(g)) => {
-            // 目录 → v1 序号导航列书（126③ 换 yazi 式 UI）
-            crate::workflow::account::shelf_dir_pick(&g, cfg, nth)
-                .await
-                .map(|(id, name)| (id, Some(name)))
+        // 126③：目录/根 → 通用两栏导航 UI（tty 且非 nth；非终端/nth 回退序号 pick）
+        Ok(target @ (ShelfTarget::Dir(_) | ShelfTarget::Root)) => {
+            let path: Vec<String> = match &target {
+                ShelfTarget::Dir(g) => vec![g.clone()],
+                _ => Vec::new(),
+            };
+            if crate::workflow::navui::available() && nth.is_none() {
+                let v = match crate::workflow::account::shelf_value(cfg).await {
+                    Ok(v) => v,
+                    Err(e) => {
+                        eprintln!("  err {e}");
+                        return None;
+                    }
+                };
+                let tree = crate::workflow::account::ShelfTree::from_json(&v);
+                let th = theme::resolve(&cfg.ui_theme, &cfg.theme_override());
+                match crate::workflow::navui::run(&tree, &path, &th) {
+                    Some(crate::workflow::navui::Item::Leaf { name, value }) => {
+                        config::add_bookmark(&value, &name).ok();
+                        Some((value, Some(name)))
+                    }
+                    _ => None,
+                }
+            } else {
+                match target {
+                    ShelfTarget::Dir(g) => crate::workflow::account::shelf_dir_pick(&g, cfg, nth)
+                        .await
+                        .map(|(id, name)| (id, Some(name))),
+                    _ => crate::workflow::account::shelf_root_pick(cfg, nth)
+                        .await
+                        .map(|(id, name)| (id, Some(name))),
+                }
+            }
         }
-        Ok(ShelfTarget::Root) => crate::workflow::account::shelf_root_pick(cfg, nth)
-            .await
-            .map(|(id, name)| (id, Some(name))),
         Err(e) => {
             eprintln!("  err {e}");
             None

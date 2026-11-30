@@ -1,0 +1,309 @@
+//! 通用两栏导航选择 UI（yazi 式：面包屑头 + 列表 + 预览 + 键位栏）。
+//! 126③ 泛化拍板（m0362）：不绑定 shelf，数据源由 NavSource trait 注入，后续功能复用。
+//! v1 两栏（列表+预览）；键位 jk/↑↓ 移动、h/←/Backspace 上级、l/→/Enter 进入或选择、g/G 首尾、q/Esc 取消。
+//! 非终端环境 available()=false，调用方回退非交互路径。
+
+use ratatui::layout::{Constraint, Direction, Layout};
+use ratatui::style::Style;
+use ratatui::widgets::{Block, Borders, List, ListItem, ListState, Paragraph};
+use ratatui::Frame;
+use std::io::IsTerminal;
+
+/// 导航条目：Dir=可进入的目录；Leaf=叶子（选中返回）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Item {
+    Dir(String),
+    Leaf { name: String, value: String },
+}
+
+/// 可导航数据源：树 + 面包屑 + 预览（调用方实现，UI 不关心数据域）。
+pub trait NavSource {
+    /// path 层条目；path 不合法 → Err（由 UI 打印并退出）。
+    fn entries(&self, path: &[String]) -> Result<Vec<Item>, String>;
+    /// 头部面包屑（如 `@shelf/Reading/` 或文件路径）。
+    fn crumb(&self, path: &[String]) -> String;
+    /// 右栏预览（sel=None 时为整目录概览）。
+    fn preview(&self, path: &[String], sel: Option<&Item>) -> String;
+}
+
+/// 选中动作（纯逻辑，供测试）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Action {
+    None,
+    Up,
+    Down,
+    Home,
+    End,
+    Enter,
+    Back,
+    Cancel,
+}
+
+/// 键 → 动作（hjkl/方向键/Enter/q 均支持）。
+pub fn key_action(key: crossterm::event::KeyCode) -> Action {
+    use crossterm::event::KeyCode as K;
+    match key {
+        K::Char('j') | K::Down => Action::Down,
+        K::Char('k') | K::Up => Action::Up,
+        K::Char('g') | K::Home => Action::Home,
+        K::Char('G') | K::End => Action::End,
+        K::Char('l') | K::Right | K::Enter => Action::Enter,
+        K::Char('h') | K::Left | K::Backspace => Action::Back,
+        K::Char('q') | K::Esc | K::Char('\u{3}') => Action::Cancel,
+        _ => Action::None,
+    }
+}
+
+/// 是否可进 UI（stdin+stdout 均为终端）。
+pub fn available() -> bool {
+    std::io::stdin().is_terminal() && std::io::stdout().is_terminal()
+}
+
+/// 入口：从 path 起导航 → Some(选中 Leaf) / None（取消或错误）。
+/// 调用方负责先拉好数据、选定主题（网络等待在 UI 之前完成，进 UI 即有数据）。
+pub fn run<S: NavSource>(src: &S, path: &[String], th: &crate::theme::ThemeColors) -> Option<Item> {
+    use crossterm::{execute, terminal};
+    terminal::enable_raw_mode().ok()?;
+    let mut out = std::io::stdout();
+    let _ = execute!(out, terminal::EnterAlternateScreen);
+    let res = loop_with(src, path.to_vec(), th);
+    let _ = terminal::disable_raw_mode();
+    let _ = execute!(std::io::stdout(), terminal::LeaveAlternateScreen);
+    res
+}
+
+fn loop_with<S: NavSource>(
+    src: &S,
+    path0: Vec<String>,
+    th: &crate::theme::ThemeColors,
+) -> Option<Item> {
+    use crossterm::event::{self, Event, KeyEventKind};
+    let mut path = path0;
+    let mut term =
+        ratatui::Terminal::new(ratatui::backend::CrosstermBackend::new(std::io::stdout())).ok()?;
+    let mut cursor = 0usize;
+    let mut offset = 0usize;
+    loop {
+        let entries = match src.entries(&path) {
+            Ok(e) => e,
+            Err(e) => {
+                eprintln!("  err {e}");
+                return None;
+            }
+        };
+        if entries.is_empty() {
+            cursor = 0;
+        } else if cursor >= entries.len() {
+            cursor = entries.len() - 1;
+        }
+        if term
+            .draw(|f| draw(f, &entries, cursor, offset, &path, src, th))
+            .is_err()
+        {
+            return None;
+        }
+        // 光标进窗后回写 offset（下次 draw 保持可见）
+        let view = term
+            .size()
+            .map(|s| s.height.saturating_sub(4) as usize)
+            .unwrap_or(20);
+        if cursor < offset {
+            offset = cursor;
+        } else if view > 0 && cursor >= offset + view {
+            offset = cursor + 1 - view;
+        }
+        let ev = event::read().ok()?;
+        let Event::Key(k) = ev else { continue };
+        if k.kind == KeyEventKind::Release {
+            continue;
+        }
+        match key_action(k.code) {
+            Action::None => {}
+            Action::Up => cursor = cursor.saturating_sub(1),
+            Action::Down => {
+                if !entries.is_empty() {
+                    cursor = (cursor + 1).min(entries.len() - 1);
+                }
+            }
+            Action::Home => cursor = 0,
+            Action::End => cursor = entries.len().saturating_sub(1),
+            Action::Enter => match entries.get(cursor) {
+                Some(Item::Dir(g)) => {
+                    path.push(g.clone());
+                    cursor = 0;
+                    offset = 0;
+                }
+                Some(Item::Leaf { name, value }) => {
+                    return Some(Item::Leaf {
+                        name: name.clone(),
+                        value: value.clone(),
+                    });
+                }
+                None => {}
+            },
+            Action::Back => {
+                if !path.is_empty() {
+                    path.pop();
+                    cursor = 0;
+                    offset = 0;
+                }
+            }
+            Action::Cancel => return None,
+        }
+    }
+}
+
+fn draw<S: NavSource>(
+    f: &mut Frame,
+    entries: &[Item],
+    cursor: usize,
+    offset: usize,
+    path: &[String],
+    src: &S,
+    th: &crate::theme::ThemeColors,
+) {
+    let area = f.area();
+    let rows = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([
+            Constraint::Length(1),
+            Constraint::Min(3),
+            Constraint::Length(1),
+        ])
+        .split(area);
+    // 头：面包屑 + 条目数
+    f.render_widget(
+        Paragraph::new(format!(" {}  ·  {} 项", src.crumb(path), entries.len()))
+            .style(Style::default().fg(th.title)),
+        rows[0],
+    );
+    // 底：键位栏（TUI 四问：下一步能做什么）
+    f.render_widget(
+        Paragraph::new(" jk/↑↓ 移动  l/→/Enter 进入·选择  h/← 上级  g/G 首尾  q/Esc 取消")
+            .style(Style::default().fg(th.status)),
+        rows[2],
+    );
+    // 中部左右：宽 ≥50 两栏（左 42%），否则单栏列表
+    let mid = rows[1];
+    let (left, right) = if mid.width >= 50 {
+        let lw = (mid.width * 42 / 100).max(24);
+        let halves = Layout::default()
+            .direction(Direction::Horizontal)
+            .constraints([Constraint::Length(lw), Constraint::Min(8)])
+            .split(mid);
+        (halves[0], Some(halves[1]))
+    } else {
+        (mid, None)
+    };
+    // 左栏列表
+    let items: Vec<ListItem> = entries
+        .iter()
+        .map(|e| match e {
+            Item::Dir(g) => ListItem::new(format!("{g}/")).style(Style::default().fg(th.toc)),
+            Item::Leaf { name, .. } => {
+                ListItem::new(format!(" {name}")).style(Style::default().fg(th.content))
+            }
+        })
+        .collect();
+    let list = List::new(items)
+        .block(
+            Block::default()
+                .borders(Borders::ALL)
+                .border_style(Style::default().fg(th.border))
+                .title(" 选择 ")
+                .title_style(Style::default().fg(th.title)),
+        )
+        .highlight_style(Style::default().fg(th.selected).bold())
+        .highlight_symbol("▸ ");
+    let mut st = ListState::default().with_offset(offset);
+    if !entries.is_empty() {
+        st.select(Some(cursor.min(entries.len() - 1)));
+    }
+    f.render_stateful_widget(list, left, &mut st);
+    // 右栏预览
+    if let Some(rp) = right {
+        let pv = Paragraph::new(src.preview(path, entries.get(cursor)))
+            .style(Style::default().fg(th.content))
+            .block(
+                Block::default()
+                    .borders(Borders::ALL)
+                    .border_style(Style::default().fg(th.border))
+                    .title(" 预览 ")
+                    .title_style(Style::default().fg(th.title)),
+            );
+        f.render_widget(pv, rp);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crossterm::event::KeyCode;
+
+    /// 假数据源：根 = 2 目录 + 1 书；组 = 2 书。
+    struct Fake;
+    impl NavSource for Fake {
+        fn entries(&self, path: &[String]) -> Result<Vec<Item>, String> {
+            if path.is_empty() {
+                return Ok(vec![
+                    Item::Dir("组A".into()),
+                    Item::Dir("组B".into()),
+                    Item::Leaf {
+                        name: "散书".into(),
+                        value: "1".into(),
+                    },
+                ]);
+            }
+            if path[0] == "组A" {
+                Ok(vec![Item::Leaf {
+                    name: "甲".into(),
+                    value: "10".into(),
+                }])
+            } else {
+                Err(format!("分组 {} 不存在", path[0]))
+            }
+        }
+        fn crumb(&self, path: &[String]) -> String {
+            format!("@fake/{}/", path.join("/"))
+        }
+        fn preview(&self, _path: &[String], sel: Option<&Item>) -> String {
+            match sel {
+                Some(Item::Leaf { name, value }) => format!("{name} ({value})"),
+                Some(Item::Dir(g)) => format!("{g}/ 目录"),
+                None => "空".into(),
+            }
+        }
+    }
+
+    #[test]
+    fn key_action_forms() {
+        assert_eq!(key_action(KeyCode::Char('j')), Action::Down);
+        assert_eq!(key_action(KeyCode::Down), Action::Down);
+        assert_eq!(key_action(KeyCode::Char('k')), Action::Up);
+        assert_eq!(key_action(KeyCode::Char('g')), Action::Home);
+        assert_eq!(key_action(KeyCode::Char('G')), Action::End);
+        assert_eq!(key_action(KeyCode::Char('l')), Action::Enter);
+        assert_eq!(key_action(KeyCode::Right), Action::Enter);
+        assert_eq!(key_action(KeyCode::Enter), Action::Enter);
+        assert_eq!(key_action(KeyCode::Char('h')), Action::Back);
+        assert_eq!(key_action(KeyCode::Backspace), Action::Back);
+        assert_eq!(key_action(KeyCode::Char('q')), Action::Cancel);
+        assert_eq!(key_action(KeyCode::Esc), Action::Cancel);
+        assert_eq!(key_action(KeyCode::Char('x')), Action::None);
+    }
+
+    #[test]
+    fn fake_source_forms() {
+        let f = Fake;
+        assert_eq!(f.entries(&[]).map(|e| e.len()), Ok(3));
+        assert_eq!(
+            f.entries(&["组A".into()]),
+            Ok(vec![Item::Leaf {
+                name: "甲".into(),
+                value: "10".into()
+            }])
+        );
+        assert!(f.entries(&["无".into()]).is_err());
+        assert_eq!(f.crumb(&["组A".into()]), "@fake/组A/");
+    }
+}

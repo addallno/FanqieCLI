@@ -530,7 +530,8 @@ pub enum ShelfTarget {
 }
 
 /// 书架值：新鲜快照直用；否则拉网页通道（落快照）。
-async fn shelf_value(cfg: &Config) -> Result<Value, String> {
+/// pub：126③ 通用导航 UI 入口在 UI 之前拉数据（main::resolve_at）。
+pub async fn shelf_value(cfg: &Config) -> Result<Value, String> {
     if let Some((v, fresh)) = crate::store::shelf_snap() {
         if fresh {
             return Ok(v);
@@ -702,6 +703,148 @@ pub async fn shelf_root_pick(cfg: &Config, nth: Option<usize>) -> Option<(String
         _ => {
             eprintln!("  {DIM}取消{RST}");
             None
+        }
+    }
+}
+
+/// 书架树（126③：快照 JSON 一次构建；组名可含 `/`，每组为单级条目、path 单元素即全名，
+/// 与 resolve_in 的 join 语义一致）。数据源给通用导航 UI（navui::NavSource）。
+pub struct ShelfTree {
+    /// 顶层未分组书 (id, 名)（m@180@：根层书与组并列）
+    ungrouped: Vec<(String, String)>,
+    /// 组名（出现顺序去重）
+    groups: Vec<String>,
+    /// 与 groups 平行的组内书
+    books: Vec<Vec<(String, String)>>,
+}
+
+impl ShelfTree {
+    /// 快照 JSON（`books[]`：book_id/book_name/title/group）→ 树。
+    pub fn from_json(v: &Value) -> Self {
+        let mut ungrouped = Vec::new();
+        let mut groups: Vec<String> = Vec::new();
+        let mut books: Vec<Vec<(String, String)>> = Vec::new();
+        if let Some(arr) = v.get("books").and_then(|x| x.as_array()) {
+            for it in arr {
+                let Some(id) = it.get("book_id").and_then(|x| x.as_str()) else {
+                    continue;
+                };
+                let name = it
+                    .get("book_name")
+                    .or_else(|| it.get("title"))
+                    .and_then(|x| x.as_str())
+                    .unwrap_or("")
+                    .to_string();
+                let g = it.get("group").and_then(|x| x.as_str()).unwrap_or("");
+                if g.is_empty() {
+                    ungrouped.push((id.to_string(), name));
+                    continue;
+                }
+                match groups.iter().position(|x| x == g) {
+                    Some(i) => books[i].push((id.to_string(), name)),
+                    None => {
+                        groups.push(g.to_string());
+                        books.push(vec![(id.to_string(), name)]);
+                    }
+                }
+            }
+        }
+        Self {
+            ungrouped,
+            groups,
+            books,
+        }
+    }
+
+    /// 组内书（预览清单用）；未知组 → 空。
+    pub fn group_books(&self, g: &str) -> &[(String, String)] {
+        self.groups
+            .iter()
+            .position(|x| x == g)
+            .map(|i| self.books[i].as_slice())
+            .unwrap_or(&[])
+    }
+
+    /// 根层统计（预览概览行）：`N 本顶层书 · M 个分组`。
+    pub fn root_summary(&self) -> String {
+        format!(
+            "{} 本顶层书 · {} 个分组",
+            self.ungrouped.len(),
+            self.groups.len()
+        )
+    }
+}
+
+impl crate::workflow::navui::NavSource for ShelfTree {
+    fn entries(&self, path: &[String]) -> Result<Vec<crate::workflow::navui::Item>, String> {
+        use crate::workflow::navui::Item;
+        if path.is_empty() {
+            let mut out = Vec::with_capacity(self.ungrouped.len() + self.groups.len());
+            for (id, name) in &self.ungrouped {
+                out.push(Item::Leaf {
+                    name: name.clone(),
+                    value: id.clone(),
+                });
+            }
+            for g in &self.groups {
+                out.push(Item::Dir(g.clone()));
+            }
+            return Ok(out);
+        }
+        let g = path.join("/");
+        let i = self
+            .groups
+            .iter()
+            .position(|x| *x == g)
+            .ok_or_else(|| format!("分组 {g} 不存在"))?;
+        Ok(self.books[i]
+            .iter()
+            .map(|(id, name)| Item::Leaf {
+                name: name.clone(),
+                value: id.clone(),
+            })
+            .collect())
+    }
+
+    fn crumb(&self, path: &[String]) -> String {
+        if path.is_empty() {
+            "@shelf/".to_string()
+        } else {
+            format!("@shelf/{}/", path.join("/"))
+        }
+    }
+
+    fn preview(&self, path: &[String], sel: Option<&crate::workflow::navui::Item>) -> String {
+        use crate::workflow::navui::Item;
+        match sel {
+            None => {
+                if path.is_empty() {
+                    self.root_summary()
+                } else {
+                    format!(
+                        "@shelf/{}/  ·  {} 本",
+                        path.join("/"),
+                        self.group_books(&path.join("/")).len()
+                    )
+                }
+            }
+            Some(Item::Dir(g)) => {
+                let books = self.group_books(g);
+                let mut s = format!("{g}/   {} 本\n\n", books.len());
+                for (i, (_, name)) in books.iter().enumerate() {
+                    s.push_str(&format!(" {}. {name}\n", i + 1));
+                }
+                s
+            }
+            Some(Item::Leaf { name, value }) => {
+                let g = path.join("/");
+                let g = if g.is_empty() {
+                    "顶层（未分组）".to_string()
+                } else {
+                    g
+                };
+                format!("{name}\n\n id  {value}\n 组  {g}\n\n Enter 打开")
+            }
         }
     }
 }
