@@ -639,6 +639,16 @@ pub fn local_path(t: &str) -> Option<std::path::PathBuf> {
     p.exists().then_some(p)
 }
 
+/// 133b：加载 spinner 帧（10 帧 braille，与 reader ⠹ 同族）——每调用推进一帧，
+/// navui 加载态按 150ms tick 重绘即成动画；文本调用方（search/filetree preview）取当前帧。
+const SPIN_FRAMES: [char; 10] = ['⠋', '⠙', '⠹', '⠸', '⠼', '⠴', '⠦', '⠧', '⠇', '⠏'];
+static SPIN_TICK: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+pub fn spinner_tick() -> char {
+    let i = SPIN_TICK.fetch_add(1, std::sync::atomic::Ordering::Relaxed) % SPIN_FRAMES.len();
+    SPIN_FRAMES[i]
+}
+
 // 132m④⑦：同步输出（?2026）深度计数抽 util——read/navui 共用；RAII guard
 // 防 `?` 提前 return 跳过 End 卡深度（R5）。depth 0→1 发 Begin、1→0 发 End。
 static SYNC_DEPTH: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
@@ -774,6 +784,17 @@ mod tests {
         assert_eq!(st.fg, Some(C::Black));
         // 断言里不出现 REVERSED：透明问题根因
         assert!(st.add_modifier.is_empty());
+    }
+
+    #[test]
+    fn spinner_tick_rotates_ten_frames() {
+        use super::{spinner_tick, SPIN_FRAMES};
+        let seen: Vec<char> = (0..10).map(|_| spinner_tick()).collect();
+        for c in &seen {
+            assert!(SPIN_FRAMES.contains(c), "未知帧 {c:?}");
+        }
+        // 连续两次调用不同（相邻帧不重复）
+        assert_ne!(seen[0], seen[1]);
     }
 
     #[test]

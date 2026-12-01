@@ -282,6 +282,12 @@ impl NavSource for FileTree {
                                         .sum()
                                 })
                                 .unwrap_or(0);
+                            // 133b：net 未就绪 → spinner 动画帧（与 search 同款）
+                            let net = if net.is_empty() {
+                                format!("{} 联网预览加载中…", crate::util::spinner_tick())
+                            } else {
+                                net
+                            };
                             let top = chs.len().min(5);
                             let mut list = String::new();
                             for (i, t, _) in chs.iter().take(top) {
@@ -319,6 +325,21 @@ impl NavSource for FileTree {
         match item {
             Item::Dir(g) => format!("{IC_DIR} {g}/"),
             Item::Leaf { name, .. } => format!(" {name}"),
+        }
+    }
+
+    /// 133b：书目录且 net 未就绪 = 加载态（navui 150ms tick 重绘 spinner）。
+    fn loading(&self, _path: &[String], sel: Option<&Item>) -> bool {
+        let Some(Item::Leaf { value, .. }) = sel else {
+            return false;
+        };
+        let p = std::path::Path::new(value);
+        if !(p.is_dir() && is_book_dir(p)) {
+            return false;
+        }
+        match crate::download::read_info_list(p) {
+            Ok((id, ..)) => self.net_text(&id).is_empty(),
+            Err(_) => false,
         }
     }
 

@@ -193,7 +193,7 @@ impl crate::workflow::navui::NavSource for SearchResults {
         self.touch(&b.book_id);
         let net = self.net_text(&b.book_id);
         let net = if net.is_empty() {
-            "联网预览加载中…".to_string()
+            format!("{} 联网预览加载中…", crate::util::spinner_tick()) // 133b：spinner 动画帧
         } else {
             net
         };
@@ -208,6 +208,12 @@ impl crate::workflow::navui::NavSource for SearchResults {
             b.status_text(),
             net
         )
+    }
+
+    /// 133b：net 未就绪 = 加载态（navui 150ms tick 重绘 spinner）。
+    fn loading(&self, _path: &[String], sel: Option<&crate::workflow::navui::Item>) -> bool {
+        matches!(sel, Some(crate::workflow::navui::Item::Leaf { value, .. })
+            if self.books.iter().any(|b| b.book_id == *value) && self.net_text(value).is_empty())
     }
 
     fn revision(&self) -> u64 {

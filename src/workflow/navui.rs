@@ -26,6 +26,11 @@ pub trait NavSource {
     fn preview(&self, path: &[String], sel: Option<&Item>) -> String;
 
     /// 数据版本（132c）：预取缓存更新后自增——loop_with poll 超时检测到变化即重绘。
+    /// 133b：预览是否处于联网加载态——true 时 navui 按 150ms tick 重绘（spinner 动画）。
+    fn loading(&self, _path: &[String], _sel: Option<&Item>) -> bool {
+        false
+    }
+
     fn revision(&self) -> u64 {
         0
     }
@@ -143,8 +148,9 @@ fn loop_with<S: NavSource>(
             match event::poll(std::time::Duration::from_millis(150)) {
                 Ok(true) => break event::read().ok(),
                 Ok(false) => {
-                    if src.revision() != rev0 {
-                        break None; // 缓存代变化 → 外层重画
+                    // 133b：缓存代变化或预览加载中 → 外层重画（加载态 150ms/帧 spinner 动画）
+                    if src.revision() != rev0 || src.loading(&path, entries.get(cursor)) {
+                        break None;
                     }
                 }
                 Err(_) => return None,
@@ -259,9 +265,13 @@ fn draw<S: NavSource>(
         .block(
             Block::default()
                 .borders(Borders::ALL)
-                .border_style(Style::default().fg(th.border))
+                .border_style(
+                    Style::default()
+                        .fg(th.border)
+                        .add_modifier(ratatui::style::Modifier::BOLD),
+                )
                 .title(format!(" {crumb} "))
-                .title_style(Style::default().fg(th.title)),
+                .title_style(crate::util::rev(th.title)), // 133b：与 reader 目录焦点标题同款反选
         )
         .highlight_style(crate::util::rev(th.selected))
         .highlight_symbol("▸ ");
@@ -277,9 +287,13 @@ fn draw<S: NavSource>(
             .block(
                 Block::default()
                     .borders(Borders::ALL)
-                    .border_style(Style::default().fg(th.border))
+                    .border_style(
+                        Style::default()
+                            .fg(th.border)
+                            .add_modifier(ratatui::style::Modifier::BOLD),
+                    )
                     .title(sel_title)
-                    .title_style(Style::default().fg(th.title)),
+                    .title_style(crate::util::rev(th.title)),
             );
         f.render_widget(pv, rp);
     }
@@ -313,6 +327,7 @@ mod tests {
                 Err(format!("分组 {} 不存在", path[0]))
             }
         }
+        // 133b：默认 loading=false（trait 默认实现回归）
         fn crumb(&self, path: &[String]) -> String {
             format!("@fake/{}/", path.join("/"))
         }
