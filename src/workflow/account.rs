@@ -652,7 +652,7 @@ pub async fn shelf_dir_pick(
     let v = match shelf_value(cfg).await {
         Ok(v) => v,
         Err(e) => {
-            eprintln!("  err {e}");
+            eprintln!("  {RED}err{RST} {e}");
             return None;
         }
     };
@@ -660,7 +660,7 @@ pub async fn shelf_dir_pick(
     match pick_candidate(cands, nth) {
         Ok(x) => Some(x),
         Err(e) => {
-            eprintln!("  err {e}");
+            eprintln!("  {RED}err{RST} {e}");
             None
         }
     }
@@ -671,7 +671,7 @@ pub async fn shelf_root_pick(cfg: &Config, nth: Option<usize>) -> Option<(String
     let v = match shelf_value(cfg).await {
         Ok(v) => v,
         Err(e) => {
-            eprintln!("  err {e}");
+            eprintln!("  {RED}err{RST} {e}");
             return None;
         }
     };
@@ -692,7 +692,7 @@ pub async fn shelf_root_pick(cfg: &Config, nth: Option<usize>) -> Option<(String
         let g = match groups.into_iter().nth(n - 1) {
             Some(g) => g,
             None => {
-                eprintln!("  err 第 {n} 个根条目不存在");
+                eprintln!("  {RED}err{RST} 第 {n} 个根条目不存在");
                 return None;
             }
         };
@@ -712,7 +712,7 @@ pub async fn shelf_root_pick(cfg: &Config, nth: Option<usize>) -> Option<(String
         items.push(('/', g.clone(), None));
     }
     if items.is_empty() {
-        eprintln!("  err 书架为空");
+        eprintln!("  {RED}err{RST} 书架为空");
         return None;
     }
     for (i, (mark, label, _)) in items.iter().enumerate() {
@@ -723,7 +723,7 @@ pub async fn shelf_root_pick(cfg: &Config, nth: Option<usize>) -> Option<(String
         }
     }
     if !std::io::stdin().is_terminal() {
-        eprintln!("  err 非交互 · 用 @shelf/组/书名 直达");
+        eprintln!("  {RED}err{RST} 非交互 · 用 @shelf/组/书名 直达");
         return None;
     }
     eprint!("\n  {DIM}输入序号 (1-{}, 0=取消): {RST}", items.len());

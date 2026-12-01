@@ -12,7 +12,7 @@ mod types;
 mod util;
 mod workflow;
 
-use crate::util::{CYAN, DIM, GREEN, RST, TITLE, YELLOW};
+use crate::util::{CYAN, DIM, GREEN, RED, RST, TITLE, YELLOW};
 use clap::{CommandFactory, FromArgMatches, Parser, Subcommand};
 use std::path::Path;
 use types::Config;
@@ -862,6 +862,7 @@ fn emit_rows(rows: &[(String, String)]) {
     if rows.is_empty() {
         return;
     }
+    // 134g：左列（flag/占位）=标识类上 CYAN；padding 按可见宽（左列当前无 ANSI）
     let width = rows
         .iter()
         .map(|(l, _)| l.chars().count())
@@ -869,7 +870,8 @@ fn emit_rows(rows: &[(String, String)]) {
         .unwrap_or(0)
         + 2;
     for (left, help) in rows {
-        crate::emit_line(&format!("{left:<width$}{help}"));
+        let pad = width.saturating_sub(left.chars().count());
+        crate::emit_line(&format!("{CYAN}{left}{RST}{}{help}", " ".repeat(pad)));
     }
 }
 
@@ -938,7 +940,9 @@ fn render_commands(cmd: &clap::Command) {
     for s in subs {
         let about = s.get_about().map(|a| a.to_string()).unwrap_or_default();
         let first = about.lines().next().unwrap_or("").trim();
-        crate::emit_line(&format!("  {:<width$}{}", s.get_name(), first));
+        let name = s.get_name();
+        let pad = width.saturating_sub(name.chars().count());
+        crate::emit_line(&format!("  {CYAN}{name}{RST}{}{first}", " ".repeat(pad)));
     }
 }
 
@@ -1076,13 +1080,18 @@ fn render_top_help() {
     // 分类只决定顺序，不再打印组名（用户：按顺序列出即可，看得出用途）
     for (_, subs) in TOP_GROUPS {
         for s in *subs {
-            crate::emit_line(&format!("  {s:<9} {}", sub_about(&cmd, s)));
+            let pad = 9usize.saturating_sub(s.chars().count());
+            crate::emit_line(&format!(
+                "  {CYAN}{s}{RST}{}{}",
+                " ".repeat(pad),
+                sub_about(&cmd, s)
+            ));
         }
     }
     crate::emit_line("");
     crate::emit_line(&format!("{TITLE}Option(s):{RST}"));
     for (flag, about) in TOP_OPTIONS {
-        crate::emit_line(&format!("  {flag}  {about}"));
+        crate::emit_line(&format!("  {CYAN}{flag}{RST}  {about}"));
     }
 }
 
@@ -1185,7 +1194,7 @@ async fn main() {
     let matches = match cmd.try_get_matches() {
         Ok(m) => m,
         Err(e) if e.kind() == clap::error::ErrorKind::MissingSubcommand => {
-            eprintln!("  err 缺少子命令");
+            eprintln!("  {RED}err{RST} 缺少子命令");
             let all: Vec<&str> = TOP_GROUPS
                 .iter()
                 .flat_map(|(_, subs)| subs.iter().copied())
@@ -1384,7 +1393,7 @@ fn dispatch_custom(args: Vec<String>, cfg: &Config) {
         _ => None,
     };
     if let Some(t) = moved {
-        eprintln!("  err 已移除：fq {cmd} → fq fetch {t}（--help 看用法）");
+        eprintln!("  {RED}err{RST} 已移除：fq {cmd} → fq fetch {t}（--help 看用法）");
         std::process::exit(2);
     }
     if let Some(template) = cfg.custom_commands.get(cmd) {
@@ -1409,14 +1418,14 @@ fn dispatch_custom(args: Vec<String>, cfg: &Config) {
             Ok(out) => {
                 print!("{}", String::from_utf8_lossy(&out.stdout));
                 if !out.status.success() {
-                    eprintln!("  err 退出码 {}", out.status);
+                    eprintln!("  {RED}err{RST} 退出码 {}", out.status);
                 }
             }
-            Err(e) => eprintln!("  err 执行失败: {}", e),
+            Err(e) => eprintln!("  {RED}err{RST} 执行失败: {}", e),
         }
         return;
     }
-    eprintln!("  err 未知命令: {}", cmd);
+    eprintln!("  {RED}err{RST} 未知命令: {}", cmd);
     let all: Vec<&str> = TOP_GROUPS
         .iter()
         .flat_map(|(_, subs)| subs.iter().copied())
@@ -1554,7 +1563,7 @@ async fn resolve_at(
                 let v = match crate::workflow::account::shelf_value(cfg).await {
                     Ok(v) => v,
                     Err(e) => {
-                        eprintln!("  err {e}");
+                        eprintln!("  {RED}err{RST} {e}");
                         return None;
                     }
                 };
@@ -1579,7 +1588,7 @@ async fn resolve_at(
             }
         }
         Err(e) => {
-            eprintln!("  err {e}");
+            eprintln!("  {RED}err{RST} {e}");
             None
         }
     }
@@ -1598,21 +1607,23 @@ async fn resolve_book_id(
     }
     // 100：组引用单本命令拒收；路径只认已存在目录（download/audio 前置分流后不走到这）
     if crate::util::shelf_group_prefix(t).is_some() {
-        eprintln!("  err 单本命令不支持组（@shelf/组名 仅 download/update/audio）");
+        eprintln!("  {RED}err{RST} 单本命令不支持组（@shelf/组名 仅 download/update/audio）");
         return None;
     }
     if t.contains('/') {
         if std::path::Path::new(t).is_dir() {
-            eprintln!("  err 不支持目录（download/update/audio 可用目录）");
+            eprintln!("  {RED}err{RST} 不支持目录（download/update/audio 可用目录）");
         } else {
-            eprintln!("  err 无法识别的路径 {t}");
+            eprintln!("  {RED}err{RST} 无法识别的路径 {t}");
         }
         return None;
     }
     // 114①：-n 仅搜索语境有效——直取 id（未经过搜索）给 -n → 报错
     if target.chars().all(|c| c.is_ascii_digit()) && target.len() >= 10 {
         if nth.is_some() {
-            eprintln!("  err -n/--nth 仅搜索语境有效：{target} 直接识别为书籍 id，未经过搜索");
+            eprintln!(
+                "  {RED}err{RST} -n/--nth 仅搜索语境有效：{target} 直接识别为书籍 id，未经过搜索"
+            );
             return None;
         }
         return Some((target, None));
@@ -1620,7 +1631,7 @@ async fn resolve_book_id(
     if let Some(rest) = target.strip_prefix("N_") {
         if !rest.is_empty() && rest.chars().all(|c| c.is_ascii_digit()) {
             if nth.is_some() {
-                eprintln!("  err -n/--nth 仅搜索语境有效：{target} 直接识别为书籍 id，未经过搜索");
+                eprintln!("  {RED}err{RST} -n/--nth 仅搜索语境有效：{target} 直接识别为书籍 id，未经过搜索");
                 return None;
             }
             return Some((target, None));
@@ -1687,7 +1698,7 @@ async fn dispatch_download(
                     ))
                     .await;
                 } else {
-                    eprintln!("  err {e}");
+                    eprintln!("  {RED}err{RST} {e}");
                 }
             }
         }
@@ -1784,7 +1795,7 @@ async fn dispatch_audio(
                     ))
                     .await;
                 } else {
-                    eprintln!("  err {e}");
+                    eprintln!("  {RED}err{RST} {e}");
                 }
             }
         }
@@ -1805,13 +1816,13 @@ async fn dispatch_audio(
                 "ai" => ai = true,
                 "tts" => tts = true,
                 other => {
-                    eprintln!("  err 未知来源 {}（可用 real/ai/tts）", other);
+                    eprintln!("  {RED}err{RST} 未知来源 {}（可用 real/ai/tts）", other);
                     return;
                 }
             }
         }
         if [real, ai, tts].iter().filter(|x| **x).count() > 1 {
-            eprintln!("  err -T 来源互斥，real/ai/tts 只能选一个");
+            eprintln!("  {RED}err{RST} -T 来源互斥，real/ai/tts 只能选一个");
             return;
         }
     }
@@ -1823,7 +1834,7 @@ async fn dispatch_audio(
             "mp3" => cfg2.audio_mp3 = true,
             "ogg" => {}
             other => {
-                eprintln!("  err 未知容器 {}（可用 m4a/mp3/ogg）", other);
+                eprintln!("  {RED}err{RST} 未知容器 {}（可用 m4a/mp3/ogg）", other);
                 return;
             }
         }
@@ -1919,7 +1930,7 @@ async fn dispatch_audio(
                 id
             }
             Err(e) => {
-                eprintln!("  err {e}");
+                eprintln!("  {RED}err{RST} {e}");
                 return;
             }
         }
@@ -1990,14 +2001,14 @@ async fn dispatch_update(
                     )
                     .await;
                 } else {
-                    eprintln!("  err {e}");
+                    eprintln!("  {RED}err{RST} {e}");
                 }
             }
         }
         return;
     }
     if target.contains('/') && !std::path::Path::new(target.trim()).is_dir() {
-        eprintln!("  err 无法识别的路径 {target}");
+        eprintln!("  {RED}err{RST} 无法识别的路径 {target}");
         return;
     }
     workflow::update::run(
@@ -2057,7 +2068,7 @@ async fn run_serve(port: u16, lan: bool) {
             println!("  {GREEN}ok{RST} 已退出（设备池已刷盘）");
         }
         Err(e) => {
-            eprintln!("  err {e}");
+            eprintln!("  {RED}err{RST} {e}");
             std::process::exit(1);
         }
     }
@@ -2115,7 +2126,7 @@ async fn run_api(
     let reply = match fqapi::call(&method.to_uppercase(), &p, &q, body).await {
         Ok(r) => r,
         Err(e) => {
-            eprintln!("  err {e}");
+            eprintln!("  {RED}err{RST} {e}");
             std::process::exit(1);
         }
     };
@@ -2131,7 +2142,7 @@ async fn run_api(
         {
             Some(v) => emit_line(&util::jq_display(&v)),
             None => {
-                eprintln!("  err jq 无匹配: {filter}");
+                eprintln!("  {RED}err{RST} jq 无匹配: {filter}");
                 std::process::exit(1);
             }
         },

@@ -1,7 +1,7 @@
 use crate::api::Client;
 use crate::types::{default_concurrent, Chapter};
 use crate::util;
-use crate::util::{GREEN, RST};
+use crate::util::{GREEN, RED, RST};
 use indicatif::ProgressBar;
 use std::fs;
 use std::io::Read;
@@ -690,7 +690,7 @@ pub fn post_process(
         return;
     }
     if !path.exists() {
-        eprintln!("  err {} 不存在", path.display());
+        eprintln!("  {RED}err{RST} {} 不存在", path.display());
         return;
     }
 
@@ -722,7 +722,7 @@ pub fn post_process(
                 false
             }
             Err(e) => {
-                crate::util::note(&format!("  err 后处理命令执行失败: {}", e));
+                crate::util::note(&format!("  {RED}err{RST} 后处理命令执行失败: {}", e));
                 false
             }
         }
@@ -753,7 +753,7 @@ pub fn post_process(
                     false
                 }
                 Err(e) => {
-                    crate::util::note(&format!("  err lame 未安装或执行失败: {}", e));
+                    crate::util::note(&format!("  {RED}err{RST} lame 未安装或执行失败: {}", e));
                     false
                 }
             }
@@ -765,8 +765,9 @@ pub fn post_process(
     if ok && tmp.exists() {
         let new_size = fs::metadata(&tmp).map(|m| m.len()).unwrap_or(0);
         if new_size > 1000 {
-            fs::rename(&tmp, path)
-                .unwrap_or_else(|e| crate::util::note(&format!("  err 重命名失败: {}", e)));
+            fs::rename(&tmp, path).unwrap_or_else(|e| {
+                crate::util::note(&format!("  {RED}err{RST} 重命名失败: {}", e))
+            });
             if verbose {
                 crate::util::note(&format!(
                     "  [verbose] 压缩完成: {}→{} ({}% of original)",
@@ -776,7 +777,10 @@ pub fn post_process(
                 ));
             }
         } else {
-            crate::util::note(&format!("  err 压缩后文件过小 ({}b), 保留原文件", new_size));
+            crate::util::note(&format!(
+                "  {RED}err{RST} 压缩后文件过小 ({}b), 保留原文件",
+                new_size
+            ));
             let _ = fs::remove_file(&tmp);
         }
     }
@@ -944,13 +948,13 @@ fn handle_lrc(
     match effective {
         "external" => {
             if let Err(e) = write_lrc_file(path, ch, content, timeline) {
-                crate::util::note(&format!("  err LRC: {}", e));
+                crate::util::note(&format!("  {RED}err{RST} LRC: {}", e));
             }
         }
         "embed" => embed_lrc(path, ch, verbose, content, timeline),
         "both" => {
             if let Err(e) = write_lrc_file(path, ch, content, timeline) {
-                crate::util::note(&format!("  err LRC: {}", e));
+                crate::util::note(&format!("  {RED}err{RST} LRC: {}", e));
             }
             embed_lrc(path, ch, verbose, content, timeline);
         }
@@ -966,11 +970,11 @@ pub fn convert_tts_path(path: &str, output_dir: Option<PathBuf>, p: &TtsParams) 
     if path == "-" {
         let mut text = String::new();
         if let Err(e) = std::io::Read::read_to_string(&mut std::io::stdin(), &mut text) {
-            eprintln!("  err 读标准输入: {e}");
+            eprintln!("  {RED}err{RST} 读标准输入: {e}");
             return;
         }
         if text.trim().is_empty() {
-            eprintln!("  err 标准输入为空");
+            eprintln!("  {RED}err{RST} 标准输入为空");
             return;
         }
         convert_tts_inline(&text, output_dir, p);
@@ -982,7 +986,7 @@ pub fn convert_tts_path(path: &str, output_dir: Option<PathBuf>, p: &TtsParams) 
     } else if pt.is_file() {
         convert_tts_file(pt, output_dir, p);
     } else if looks_like_path(path) {
-        eprintln!("  err 文件不存在: {path}");
+        eprintln!("  {RED}err{RST} 文件不存在: {path}");
     } else {
         convert_tts_inline(path, output_dir, p);
     }
@@ -1006,7 +1010,7 @@ fn convert_tts_inline(text: &str, output_dir: Option<PathBuf>, p: &TtsParams) {
         .unwrap_or(0);
     let tmp = std::env::temp_dir().join(format!("tts_{ts}.txt"));
     if let Err(e) = std::fs::write(&tmp, text) {
-        eprintln!("  err 写临时文件: {e}");
+        eprintln!("  {RED}err{RST} 写临时文件: {e}");
         return;
     }
     let out = output_dir.or_else(|| std::env::current_dir().ok());
@@ -1029,7 +1033,7 @@ pub fn convert_tts_file(input: &Path, output_dir: Option<PathBuf>, p: &TtsParams
     let text = match fs::read_to_string(input) {
         Ok(t) => t,
         Err(e) => {
-            eprintln!("  err 读文件: {}", e);
+            eprintln!("  {RED}err{RST} 读文件: {}", e);
             return;
         }
     };
@@ -1037,7 +1041,7 @@ pub fn convert_tts_file(input: &Path, output_dir: Option<PathBuf>, p: &TtsParams
     if let Err(e) = run_edge_tts(
         &text, &p.voice, &p.rate, &p.volume, &p.pitch, &out_path, p.verbose,
     ) {
-        eprintln!("  err {}", e);
+        eprintln!("  {RED}err{RST} {}", e);
         return;
     }
     post_process(&out_path, p.abr, p.speed, p.normalize, &p.cmd, p.verbose);
@@ -1074,7 +1078,7 @@ pub fn convert_tts_dir(input: &Path, output_dir: Option<PathBuf>, params: &TtsPa
             })
             .collect(),
         Err(e) => {
-            eprintln!("  err 读目录: {}", e);
+            eprintln!("  {RED}err{RST} 读目录: {}", e);
             return;
         }
     };

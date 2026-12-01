@@ -6,10 +6,8 @@
 
 use crate::fqapi;
 use crate::types::Config;
-use crate::util::{jq_display, jq_extract};
+use crate::util::{jq_display, jq_extract, CYAN, DIM, RED, RST, YELLOW};
 use serde_json::Value;
-
-use crate::util::{CYAN, DIM, RST, YELLOW};
 
 /// 取路径标量；无匹配返回空串
 fn get(v: &Value, path: &str) -> String {
@@ -41,7 +39,7 @@ async fn fetch(path: &str, query: &str, label: &str) -> Option<Value> {
     match fqapi::get_json(path, query).await {
         Ok(v) => Some(v),
         Err(e) => {
-            eprintln!("  err {label}失败: {e}");
+            eprintln!("  {RED}err{RST} {label}失败: {e}");
             None
         }
     }

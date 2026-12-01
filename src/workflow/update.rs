@@ -1,4 +1,5 @@
 use crate::types::{Config, DownloadParams};
+use crate::util::{RED, RST};
 use crate::workflow::download;
 
 /// # update — 增量更新（已静默并入 download，m0059 拍板选二）
@@ -36,7 +37,7 @@ pub async fn run(
                     continue;
                 }
                 if p != "content" && p != "audio" {
-                    eprintln!("  err 未知增量类别 {}（可用 content/audio）", p);
+                    eprintln!("  {RED}err{RST} 未知增量类别 {}（可用 content/audio）", p);
                     return;
                 }
                 if !kinds.contains(&p) {
@@ -44,7 +45,7 @@ pub async fn run(
                 }
             }
             if kinds.is_empty() {
-                eprintln!("  err -T 需要 content 或 audio");
+                eprintln!("  {RED}err{RST} -T 需要 content 或 audio");
                 return;
             }
             Some(kinds.join(","))

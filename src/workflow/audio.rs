@@ -2,6 +2,7 @@ use crate::api::Client;
 use crate::audio;
 use crate::types::{ChapterRange, Config};
 use crate::util;
+use crate::util::{RED, RST};
 use std::path::PathBuf;
 
 /// TTS 转换入口（从 get 命令调用）
@@ -90,7 +91,7 @@ pub async fn run(
     let bid = match book_id {
         Some(id) => id,
         None => {
-            eprintln!("  err 需要 book_id, 目录或 --tts");
+            eprintln!("  {RED}err{RST} 需要 book_id, 目录或 --tts");
             return;
         }
     };
@@ -118,7 +119,7 @@ pub async fn run(
         Ok(c) => c,
         Err(e) => {
             util::clear_progress();
-            eprintln!("  err {}", e);
+            eprintln!("  {RED}err{RST} {}", e);
             return;
         }
     };
@@ -126,7 +127,7 @@ pub async fn run(
     let r = range.and_then(ChapterRange::parse);
     let chs = util::filter_by_range(&all, r.as_ref());
     if chs.is_empty() {
-        eprintln!("  err 空范围");
+        eprintln!("  {RED}err{RST} 空范围");
         return;
     }
 
@@ -181,7 +182,7 @@ async fn run_dir(
         match download::read_audio_info_list(&audio_dir) {
             Ok(v) => v,
             Err(e) => {
-                eprintln!("  err {}", e);
+                eprintln!("  {RED}err{RST} {}", e);
                 return;
             }
         }
@@ -190,12 +191,12 @@ async fn run_dir(
         match download::read_info_list(path) {
             Ok((bid, btitle, _, _)) => (bid, btitle, vec![]),
             Err(e) => {
-                eprintln!("  err {}", e);
+                eprintln!("  {RED}err{RST} {}", e);
                 return;
             }
         }
     } else {
-        eprintln!("  err 目录中未找到 info.list");
+        eprintln!("  {RED}err{RST} 目录中未找到 info.list");
         return;
     };
 
@@ -205,7 +206,7 @@ async fn run_dir(
         Ok(c) => c,
         Err(e) => {
             util::clear_progress();
-            eprintln!("  err {}", e);
+            eprintln!("  {RED}err{RST} {}", e);
             return;
         }
     };

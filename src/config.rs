@@ -789,10 +789,10 @@ pub fn run_get(key: Option<String>, all: bool) {
         return list_all();
     }
     let Some(k) = key else {
-        return eprintln!("  err 用法: fq config get <key> | fq config get --all");
+        return eprintln!("  {RED}err{RST} 用法: fq config get <key> | fq config get --all");
     };
     if !key_help(&k) {
-        eprintln!("  err 未知键: {k}（get --all 查看全部）");
+        eprintln!("  {RED}err{RST} 未知键: {k}（get --all 查看全部）");
     }
 }
 
@@ -830,7 +830,7 @@ fn list_all() {
 /// 位置式入口 `fq config <key> [value]`（get/set/init 无子命令时兜底）。
 pub fn run_cmd(key: Option<String>, value: Option<String>, force: bool) {
     let Some(k) = key else {
-        eprintln!("  err 用法: fq config get <key>|--all | set <key> <value> | unset <key> | init [--force]");
+        eprintln!("  {RED}err{RST} 用法: fq config get <key>|--all | set <key> <value> | unset <key> | init [--force]");
         return;
     };
     if k == "init" && value.is_none() {
@@ -840,7 +840,7 @@ pub fn run_cmd(key: Option<String>, value: Option<String>, force: bool) {
         Some(v) => set_key(&k, &v),
         None => {
             if !key_help(&k) {
-                eprintln!("  err 未知键: {k}（get --all 查看全部）");
+                eprintln!("  {RED}err{RST} 未知键: {k}（get --all 查看全部）");
             }
         }
     }
@@ -849,7 +849,7 @@ pub fn run_cmd(key: Option<String>, value: Option<String>, force: bool) {
 /// 校验并写入单键；成功打 `  ok` 收据。
 fn set_key(dotted: &str, val: &str) {
     let Some(e) = KEYS.iter().find(|e| e.0 == dotted) else {
-        return eprintln!("  err 未知键: {dotted}（--list 查看全部）");
+        return eprintln!("  {RED}err{RST} 未知键: {dotted}（--list 查看全部）");
     };
     let bad = match e.3 {
         Kind::Int => val.parse::<u64>().is_err(),
@@ -868,7 +868,7 @@ fn set_key(dotted: &str, val: &str) {
     }
     let path = config_dir().join("config.ini");
     if let Err(err) = ini_write(&path, e.1, e.2, val) {
-        return eprintln!("  err {err}");
+        return eprintln!("  {RED}err{RST} {err}");
     }
     crate::emit_line(&format!("{GREEN}ok{RST} {dotted} = {val}"));
 }
@@ -876,11 +876,11 @@ fn set_key(dotted: &str, val: &str) {
 /// 删除键行（恢复代码默认值）。
 fn unset_key(dotted: &str) {
     let Some(e) = KEYS.iter().find(|e| e.0 == dotted) else {
-        return eprintln!("  err 未知键: {dotted}（--list 查看全部）");
+        return eprintln!("  {RED}err{RST} 未知键: {dotted}（--list 查看全部）");
     };
     let path = config_dir().join("config.ini");
     let Ok(text) = fs::read_to_string(&path) else {
-        return eprintln!("  err 配置未设置过: {dotted}");
+        return eprintln!("  {RED}err{RST} 配置未设置过: {dotted}");
     };
     let kept: Vec<&str> = text
         .lines()
@@ -892,12 +892,12 @@ fn unset_key(dotted: &str) {
         })
         .collect();
     if kept.len() == text.lines().count() {
-        return eprintln!("  err 配置未设置过: {dotted}");
+        return eprintln!("  {RED}err{RST} 配置未设置过: {dotted}");
     }
     let mut out = kept.join("\n");
     out.push('\n');
     if let Err(err) = fs::write(&path, out) {
-        return eprintln!("  err {err}");
+        return eprintln!("  {RED}err{RST} {err}");
     }
     crate::emit_line(&format!(
         "{GREEN}ok{RST} {dotted} 已删除（默认 {}）",

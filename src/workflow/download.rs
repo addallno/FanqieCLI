@@ -3,6 +3,7 @@ use crate::audio;
 use crate::download;
 use crate::types::{ChapterRange, Config, DownloadParams};
 use crate::util;
+use crate::util::{RED, RST};
 use std::path::Path;
 
 pub async fn run(book_id: &str, p: &DownloadParams, cfg: &Config) {
@@ -19,7 +20,7 @@ pub async fn run(book_id: &str, p: &DownloadParams, cfg: &Config) {
         Ok(c) => c,
         Err(e) => {
             util::clear_progress();
-            eprintln!("  err {}", e);
+            eprintln!("  {RED}err{RST} {}", e);
             return;
         }
     };
@@ -27,7 +28,7 @@ pub async fn run(book_id: &str, p: &DownloadParams, cfg: &Config) {
     let r = p.range.as_deref().and_then(ChapterRange::parse);
     let chs = util::filter_by_range(&all, r.as_ref());
     if chs.is_empty() {
-        eprintln!("  err 空范围");
+        eprintln!("  {RED}err{RST} 空范围");
         return;
     }
 
@@ -80,7 +81,7 @@ pub async fn run_dir(path: &Path, p: &DownloadParams, vb: bool, cfg: &Config) {
     let has_text = path.join("info.list").exists();
     let has_audio = path.join("Audio/info.list").exists();
     if !has_text && !has_audio {
-        eprintln!("  err 目录中未找到 info.list");
+        eprintln!("  {RED}err{RST} 目录中未找到 info.list");
         return;
     }
 
@@ -177,13 +178,13 @@ pub async fn fetch_and_dl_audio(
     match fetched {
         Ok(all) => {
             if all.is_empty() {
-                eprintln!("  err 空目录");
+                eprintln!("  {RED}err{RST} 空目录");
                 return;
             }
             let r = range.as_deref().and_then(ChapterRange::parse);
             let chs = util::filter_by_range(&all, r.as_ref());
             if chs.is_empty() {
-                eprintln!("  err 空范围");
+                eprintln!("  {RED}err{RST} 空范围");
                 return;
             }
             let fb = if fallbacks.is_empty() {
@@ -214,7 +215,7 @@ pub async fn fetch_and_dl_audio(
             );
             dler.run(&chs, None).await;
         }
-        Err(e) => eprintln!("  err {}", e),
+        Err(e) => eprintln!("  {RED}err{RST} {}", e),
     }
 }
 
@@ -235,7 +236,7 @@ pub async fn audio_increment(
     let (mut bid, btitle, tone, existing) = match download::read_audio_list_loose(dir) {
         Ok(v) => v,
         Err(e) => {
-            eprintln!("  err {}", e);
+            eprintln!("  {RED}err{RST} {}", e);
             return;
         }
     };
@@ -251,7 +252,7 @@ pub async fn audio_increment(
         Ok(c) => c,
         Err(e) => {
             util::clear_progress();
-            eprintln!("  err {}", e);
+            eprintln!("  {RED}err{RST} {}", e);
             return;
         }
     };
@@ -306,7 +307,7 @@ pub async fn audio_increment(
 /// 必须标题匹配（互含）才接受——实测模糊词首结果会误配完全不同的书（481 章下错教训）。
 async fn resolve_bid_by_title(title: &str, cfg: &Config, vb: bool) -> Option<String> {
     if title.is_empty() || title == "未知" {
-        eprintln!("  err info.list 缺少 book_id 且无书名可解析");
+        eprintln!("  {RED}err{RST} info.list 缺少 book_id 且无书名可解析");
         return None;
     }
     let norm = |s: &str| {
@@ -328,13 +329,13 @@ async fn resolve_bid_by_title(title: &str, cfg: &Config, vb: bool) -> Option<Str
                     Some(b.book_id.clone())
                 }
                 None => {
-                    eprintln!("  err 书名搜索无精确匹配（防误下错书），请手动在 info.list 补 book_id 后重试");
+                    eprintln!("  {RED}err{RST} 书名搜索无精确匹配（防误下错书），请手动在 info.list 补 book_id 后重试");
                     None
                 }
             }
         }
         Err(e) => {
-            eprintln!("  err 搜索解析 book_id 失败: {}", e);
+            eprintln!("  {RED}err{RST} 搜索解析 book_id 失败: {}", e);
             None
         }
     }

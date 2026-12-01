@@ -3,6 +3,7 @@
 //! 键位 jk/↑↓ 移动、h/←/Backspace 上级、l/→/Enter 进入或选择、g/G 首尾、? 帮助、q/Esc 取消（帮助开时 ?/Esc 关帮助）。
 //! 非终端环境 available()=false，调用方回退非交互路径。
 
+use crate::util::{RED, RST};
 use ratatui::layout::{Constraint, Direction, Layout};
 use ratatui::style::Style;
 use ratatui::widgets::{Block, Borders, List, ListItem, ListState, Paragraph};
@@ -113,7 +114,7 @@ fn loop_with<S: NavSource>(
             Ok(e) => e,
             Err(e) => {
                 crate::util::tui_session_release(); // 132l：还终端再打错误（防丢进 alt 屏）
-                eprintln!("  err {e}");
+                eprintln!("  {RED}err{RST} {e}");
                 return None;
             }
         };

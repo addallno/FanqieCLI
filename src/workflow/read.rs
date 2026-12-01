@@ -13,7 +13,7 @@
 use crate::api::{self, Client};
 use crate::store::{self, ReadPos};
 use crate::types::{Chapter, ChapterRange, Config};
-use crate::util::{self, DIM};
+use crate::util::{self, DIM, RED, RST};
 use crossterm::event::{self, Event, KeyCode, KeyEventKind};
 use crossterm::execute;
 use crossterm::terminal::{
@@ -310,7 +310,7 @@ fn apply_progress_restore(
 /// - epub → read_book 解析进内存章源（132a-2）；进度本地不入 store
 pub async fn run_local(path: &std::path::Path, range: Option<&str>, cfg: &Config) {
     if !std::io::stdout().is_terminal() {
-        eprintln!("  err read 需要交互式终端");
+        eprintln!("  {RED}err{RST} read 需要交互式终端");
         return;
     }
     let Some((dir, chs, title, start_item, mem)) = local_book(path, cfg) else {
@@ -323,7 +323,7 @@ pub async fn run_local(path: &std::path::Path, range: Option<&str>, cfg: &Config
         .collect();
     if chs.is_empty() {
         crate::util::tui_session_release(); // 132l：先还终端，错误打在主屏
-        eprintln!("  err 空范围");
+        eprintln!("  {RED}err{RST} 空范围");
         return;
     }
     let start = chs
@@ -350,7 +350,7 @@ pub async fn run_local(path: &std::path::Path, range: Option<&str>, cfg: &Config
     rd.need_load = true;
     let api = Client::from_config(cfg, false);
     if let Err(e) = event_loop(&mut rd, &api).await {
-        eprintln!("  err {e}");
+        eprintln!("  {RED}err{RST} {e}");
     }
 }
 
@@ -389,7 +389,7 @@ fn local_book(path: &std::path::Path, cfg: &Config) -> Option<LocalBook> {
         }
         // 普通目录 → 文件浏览
         if !crate::workflow::navui::available() {
-            eprintln!("  err 目录浏览需要交互式终端");
+            eprintln!("  {RED}err{RST} 目录浏览需要交互式终端");
             return None;
         }
         let th = crate::theme::resolve(&cfg.ui_theme, &cfg.theme_override());
@@ -402,7 +402,7 @@ fn local_book(path: &std::path::Path, cfg: &Config) -> Option<LocalBook> {
         };
     }
     if !path.is_file() {
-        eprintln!("  err 路径不存在 {}", path.display());
+        eprintln!("  {RED}err{RST} 路径不存在 {}", path.display());
         return None;
     }
     let ext = crate::workflow::filetree::ext_of(path);
@@ -481,13 +481,13 @@ fn local_book(path: &std::path::Path, cfg: &Config) -> Option<LocalBook> {
             }
             Err(e) => {
                 crate::util::tui_session_release(); // 132l：先还终端，错误打在主屏
-                eprintln!("  err epub 解析失败：{e}");
+                eprintln!("  {RED}err{RST} epub 解析失败：{e}");
                 None
             }
         },
         _ => {
             crate::util::tui_session_release(); // 132l：先还终端，错误打在主屏
-            eprintln!("  err 不支持的文件类型 {ext}（支持 txt/epub）");
+            eprintln!("  {RED}err{RST} 不支持的文件类型 {ext}（支持 txt/epub）");
             None
         }
     }
@@ -495,7 +495,7 @@ fn local_book(path: &std::path::Path, cfg: &Config) -> Option<LocalBook> {
 
 pub async fn run(book_id: &str, range: Option<&str>, cfg: &Config, title_hint: Option<&str>) {
     if !std::io::stdout().is_terminal() {
-        eprintln!("  err read 需要交互式终端；可先 download 下载后用其他工具阅读");
+        eprintln!("  {RED}err{RST} read 需要交互式终端；可先 download 下载后用其他工具阅读");
         return;
     }
     let api = Client::from_config(cfg, false);
@@ -513,7 +513,7 @@ pub async fn run(book_id: &str, range: Option<&str>, cfg: &Config, title_hint: O
         Err(e) => {
             crate::util::tui_session_release(); // 132l：先还终端，错误打在主屏
             util::clear_progress();
-            eprintln!("  err {}", e);
+            eprintln!("  {RED}err{RST} {}", e);
             return;
         }
     };
@@ -525,7 +525,7 @@ pub async fn run(book_id: &str, range: Option<&str>, cfg: &Config, title_hint: O
         .collect();
     if chs.is_empty() {
         crate::util::tui_session_release(); // 132l：先还终端，错误打在主屏
-        eprintln!("  err 空范围");
+        eprintln!("  {RED}err{RST} 空范围");
         return;
     }
     let title = resolve_title(
@@ -555,7 +555,7 @@ pub async fn run(book_id: &str, range: Option<&str>, cfg: &Config, title_hint: O
     rd.sel = rd.cur;
     rd.need_load = true;
     if let Err(e) = event_loop(&mut rd, &api).await {
-        eprintln!("  err {}", e);
+        eprintln!("  {RED}err{RST} {}", e);
         return;
     }
     let pos = ReadPos {

@@ -7,7 +7,7 @@ use super::account;
 use crate::config;
 use crate::types;
 use crate::types::Config;
-use crate::util::{CYAN, DIM, RED, RST};
+use crate::util::{CYAN, DIM, GREEN, RED, RST};
 use crate::ShelfCmd;
 
 /// `fq shelf <sub>` 分发；裸 shelf 报错要求子命令（不打迁移提示，46）。
@@ -68,8 +68,8 @@ async fn list(
 async fn add(book: &str) {
     if let Some((id, title)) = book.split_once(':') {
         return match config::add_bookmark(id, title) {
-            Ok(_) => println!("  ok 已添加"),
-            Err(e) => eprintln!("  err {e}"),
+            Ok(_) => println!("  {GREEN}ok{RST} 已添加"),
+            Err(e) => eprintln!("  {RED}err{RST} {e}"),
         };
     }
     cloud_op("add", book, None).await;
@@ -79,11 +79,11 @@ async fn add(book: &str) {
 async fn cloud_op(op: &str, book_id: &str, group: Option<&str>) {
     // 100：shelf 书架操作是单本档——组引用与路径引用拒收
     if crate::util::shelf_group_prefix(book_id).is_some() {
-        eprintln!("  err shelf {op} 不支持组（@shelf/组名）");
+        eprintln!("  {RED}err{RST} shelf {op} 不支持组（@shelf/组名）");
         return;
     }
     if book_id.contains('/') {
-        eprintln!("  err 无法识别的路径 {book_id}");
+        eprintln!("  {RED}err{RST} 无法识别的路径 {book_id}");
         return;
     }
     let Some(cookie) = account::need_cookie() else {
@@ -108,8 +108,8 @@ fn local_list() {
 /// 删除本地书架条目（编号从 1 起）。
 fn local_delete(index: usize) {
     match config::remove_bookmark(index) {
-        Ok(_) => println!("  ok 已删除 #{index}"),
-        Err(e) => eprintln!("  err {e}"),
+        Ok(_) => println!("  {GREEN}ok{RST} 已删除 #{index}"),
+        Err(e) => eprintln!("  {RED}err{RST} {e}"),
     }
 }
 
@@ -117,7 +117,7 @@ fn local_delete(index: usize) {
 async fn local_download(index: usize, cfg: &Config) {
     let books = config::load_bookmarks();
     if index == 0 || index > books.len() {
-        eprintln!("  err 无效编号");
+        eprintln!("  {RED}err{RST} 无效编号");
         return;
     }
     let (id, title) = &books[index - 1];

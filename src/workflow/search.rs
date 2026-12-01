@@ -1,7 +1,7 @@
 use crate::api::Client;
 use crate::config;
 use crate::types::{Book, Config, DownloadParams};
-use crate::util::{self, CYAN, DIM, MAGENTA, RST, YELLOW};
+use crate::util::{self, CYAN, DIM, MAGENTA, RED, RST, YELLOW};
 use std::collections::{HashMap, HashSet};
 use std::io::Write;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -42,7 +42,7 @@ pub async fn run(
         Ok(b) => b,
         Err(e) => {
             util::clear_progress();
-            eprintln!("  err {}", e);
+            eprintln!("  {RED}err{RST} {}", e);
             return;
         }
     };
@@ -65,7 +65,7 @@ pub async fn run(
         return;
     };
     if n < 1 || n > books.len() {
-        eprintln!("  err 无效序号 (1-{})", books.len());
+        eprintln!("  {RED}err{RST} 无效序号 (1-{})", books.len());
         return;
     }
     let book = &books[n - 1];
@@ -255,13 +255,13 @@ pub async fn pick(
         Ok(b) => b,
         Err(e) => {
             util::clear_progress();
-            eprintln!("  err {}", e);
+            eprintln!("  {RED}err{RST} {}", e);
             return None;
         }
     };
     util::clear_progress();
     if books.is_empty() {
-        eprintln!("  err 无结果: {keyword}");
+        eprintln!("  {RED}err{RST} 无结果: {keyword}");
         return None;
     }
     // 132d：先定选择方式——pick+TTY 走 navui TUI（带 overview 预览），
@@ -269,7 +269,7 @@ pub async fn pick(
     let choice = match pick_choice(nth, &cfg.search_mode, books.len()) {
         Ok(c) => c,
         Err(e) => {
-            eprintln!("  err {e}");
+            eprintln!("  {RED}err{RST} {e}");
             return None;
         }
     };
@@ -314,7 +314,7 @@ pub async fn pick(
                 println!("  {CYAN}{} 本{RST} · 非交互式终端", books.len());
                 println!();
                 print_list(&books);
-                eprintln!("  err 多个结果且非交互 · 用 -n <n> 指定序号，或 fq config set search.mode first");
+                eprintln!("  {RED}err{RST} 多个结果且非交互 · 用 -n <n> 指定序号，或 fq config set search.mode first");
                 return None;
             } else {
                 eprint!("\n  {DIM}输入序号 (1-{}, 0=取消): {RST}", books.len());

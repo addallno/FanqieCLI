@@ -2,7 +2,7 @@ use crate::api::Client;
 use crate::epub;
 use crate::types::{sanitize_filename, Chapter};
 use crate::util;
-use crate::util::{GREEN, RST};
+use crate::util::{GREEN, RED, RST};
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -170,7 +170,7 @@ impl Downloader {
         let gen = epub::write_book(&title, &items, &epub_path);
         util::clear_progress();
         if let Err(e) = gen {
-            eprintln!("  err EPUB 创建失败: {}", e);
+            eprintln!("  {RED}err{RST} EPUB 创建失败: {}", e);
             return;
         }
         println!("{GREEN}ok{RST} {ok} 章 → {}", epub_path.display());
