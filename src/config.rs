@@ -132,6 +132,7 @@ impl Config {
                         "view_mode" => cfg.ui_view_mode = v.into(),
                         "gutter" => cfg.ui_gutter = v.parse().unwrap_or(1),
                         "scroll_edge" => cfg.ui_scroll_edge = v.parse().unwrap_or(25),
+                        "nav_width" => cfg.ui_nav_width = v.parse().unwrap_or(0),
                         "tail_blank" => cfg.ui_tail_blank = v.parse().unwrap_or(1),
                         "anim_frames" => cfg.ui_anim_frames = v.parse().unwrap_or(3),
                         "editor" => cfg.ui_editor = v.into(),
@@ -271,6 +272,8 @@ view_mode = normal
 gutter = 1
 # 上下滚动边缘区（距上端百分比：25=1/4 屏、33≈1/3 屏；下端对称）
 scroll_edge = 25
+# 目录栏宽度：0=随终端宽高比自动分档（默认）；>0 固定列数
+nav_width = 0
 # 翻页末尾保留空行数（1 或 0）
 tail_blank = 1
 # 过渡动画帧数（0=关闭动画；越大越平滑）
@@ -563,6 +566,9 @@ pub const KEYS: &[KeyEntry] = &[
     ("ui.scroll_edge", "scroll_edge", "ui", Kind::Int, |c| {
         c.ui_scroll_edge.to_string()
     }),
+    ("ui.nav_width", "nav_width", "ui", Kind::Int, |c| {
+        c.ui_nav_width.to_string()
+    }),
     ("ui.tail_blank", "tail_blank", "ui", Kind::Int, |c| {
         c.ui_tail_blank.to_string()
     }),
@@ -652,6 +658,7 @@ const CONFIG_HELP: &[(&str, &str, &str)] = &[
     ("ui.view_mode", "视图默认模式", "normal=分栏 / zen=全屏四边框；view TUI 内 z 临时切换当次"),
     ("ui.gutter", "正文内边距", "正文/zen/help 距框空格数 1-2，该键默认 1，左右对称"),
     ("ui.scroll_edge", "滚动边缘区", "上下滚动触发光标停驻区距上端百分比：25=1/4 屏，默认、33≈1/3 屏"),
+    ("ui.nav_width", "目录栏宽度", "0=随终端宽高比自动分档（默认）；>0 固定列数"),
     ("ui.tail_blank", "页尾空行", "翻页末尾保留空行数：1 或 0，默认 1"),
     ("ui.anim_frames", "动画帧数", "翻页/滚动过渡帧数：3、0=关闭动画，默认 3"),
     ("ui.status_book_style", "底框书名样式", "复合 token 逗号分隔：颜色 #RRGGBB/命名色 + reverse 反色高亮 + bold/dim；如 #5f87ff,reverse 默认 / cyan,normal"),

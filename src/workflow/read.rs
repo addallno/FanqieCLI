@@ -32,14 +32,12 @@ const HELP: &str =
 #[allow(dead_code)] // 批C③ 将使用
 const HELP_NAV: &str = "j/k 选择 · Enter 跳转 · Tab/Esc 回正文 · q 退出";
 /// 左目录面板宽度（132i m0502：随屏宽档位自适应，非定宽；80 列=28 与旧定宽一致）
+/// 134d：目录栏宽度=util::nav_width（宽高比缩放）+ ui.nav_width 固定覆盖（进程内读一次）。
 fn nav_w(width: u16) -> u16 {
-    match width {
-        ..=63 => 16,
-        64..=79 => 22,
-        80..=119 => 28,
-        120..=159 => 34,
-        _ => 40,
-    }
+    static NAV_OV: std::sync::OnceLock<u16> = std::sync::OnceLock::new();
+    let h = crossterm::terminal::size().map(|(_, h)| h).unwrap_or(24);
+    let ov = NAV_OV.get_or_init(|| crate::Config::load().ui_nav_width);
+    crate::util::nav_width(width, h, *ov)
 }
 
 /// 段落种类（91）：文本段可高亮，图片段不高亮（space 查看）。
@@ -2272,11 +2270,17 @@ mod tests {
 
     #[test]
     fn nav_w_scales_with_screen() {
-        assert_eq!(nav_w(48), 16, "窄屏收窄");
-        assert_eq!(nav_w(80), 28, "80 列与旧定宽一致");
-        assert_eq!(nav_w(120), 34);
-        assert_eq!(nav_w(200), 40, "超宽封顶");
-        assert!(nav_w(40) < nav_w(80) && nav_w(80) < nav_w(160), "单调");
+        // 134d：改测纯函数 util::nav_width（nav_w 另含终端尺寸与 override，环境相关）
+        use crate::util::nav_width;
+        assert_eq!(nav_width(48, 40, 0), 21, "窄屏竖高 ×1.3");
+        assert_eq!(nav_width(80, 24, 0), 28, "标准比例与旧定宽一致");
+        assert_eq!(nav_width(120, 40, 0), 34, "120 列标准比例");
+        assert_eq!(nav_width(200, 30, 0), 28, "宽扁 ×0.7");
+        assert!(
+            nav_width(48, 40, 0) < nav_width(80, 24, 0),
+            "单调（同比例）"
+        );
+        assert_eq!(nav_width(80, 24, 30), 30, "override 固定");
     }
 
     /// 103 步骤2：content_width 对称吃 gutter（框线 2 + 左右各 g；normal 另扣 nav_w 目录栏）。

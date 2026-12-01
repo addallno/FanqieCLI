@@ -127,6 +127,8 @@ pub struct Config {
     pub ui_gutter: usize,
     /// 上下滚动边缘区（103，距上端百分比：25=1/4 屏、33≈1/3；下端对称）
     pub ui_scroll_edge: u32,
+    /// 134d（m265）：目录栏宽度 0=随宽高比自动分档（默认），>0=固定列数
+    pub ui_nav_width: u16,
     /// 翻页末尾保留空行数（103，1 或 0）
     pub ui_tail_blank: usize,
     /// 过渡动画帧数（103，0=关闭）
@@ -233,6 +235,7 @@ impl Default for Config {
             ui_theme: "default".into(),
             ui_gutter: 1,
             ui_scroll_edge: 25,
+            ui_nav_width: 0,
             ui_tail_blank: 1,
             ui_anim_frames: 3,
             ui_status_book_style: "#5f87ff,reverse".into(),

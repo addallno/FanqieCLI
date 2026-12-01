@@ -179,6 +179,7 @@ fn loop_with<S: NavSource>(
     th: &crate::theme::ThemeColors,
 ) -> Option<Item> {
     use crossterm::event::{self, Event, KeyEventKind};
+    let nav_ov = crate::Config::load().ui_nav_width; // 134d：进程内一次
     let mut path = path0;
     let mut term =
         ratatui::Terminal::new(ratatui::backend::CrosstermBackend::new(std::io::stdout())).ok()?;
@@ -202,7 +203,11 @@ fn loop_with<S: NavSource>(
         // 132m④：帧包同步输出（util::sync_begin → Drop 发 End，防裂行）
         let _sg = crate::util::sync_begin();
         if term
-            .draw(|f| draw(f, &entries, cursor, offset, &path, src, th, show_help))
+            .draw(|f| {
+                draw(
+                    f, &entries, cursor, offset, &path, src, th, show_help, nav_ov,
+                )
+            })
             .is_err()
         {
             return None;
@@ -292,6 +297,7 @@ fn draw<S: NavSource>(
     src: &S,
     th: &crate::theme::ThemeColors,
     show_help: bool,
+    nav_ov: u16, // 134d：ui.nav_width（0=宽高比自动）
 ) {
     let area = f.area();
     // 132j：顶行面包屑已移入两栏 Block 标题，中部占满（底 0/1 帮助行）
@@ -310,10 +316,10 @@ fn draw<S: NavSource>(
             rows[1],
         );
     }
-    // 中部左右：宽 ≥50 两栏（左 42%），否则单栏列表
+    // 中部左右：宽 ≥50 两栏（134d：util::nav_width 宽高比缩放），否则单栏列表
     let mid = rows[0];
     let (left, right) = if mid.width >= 50 {
-        let lw = (mid.width * 42 / 100).max(24);
+        let lw = crate::util::nav_width(mid.width, mid.height, nav_ov);
         let halves = Layout::default()
             .direction(Direction::Horizontal)
             .constraints([Constraint::Length(lw), Constraint::Min(8)])
