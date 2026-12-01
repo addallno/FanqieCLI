@@ -525,6 +525,8 @@ pub async fn run(book_id: &str, range: Option<&str>, cfg: &Config, title_hint: O
             .unwrap_or_default(),
         scroll: rd.scroll as usize,
     };
+    // 106 写方向（113 端点）：退出时上报云端；未登录/失败静默（pos 随后 move 进 read_save）
+    crate::workflow::account::report_cloud_progress(book_id, &pos.item_id, rd.cur).await;
     let _ = store::read_save(book_id, pos);
 }
 

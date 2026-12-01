@@ -307,6 +307,40 @@ async fn fetch_progress_web(cookie: &str) -> Result<Value, String> {
 /// 快照书名/章节 map（book_id → (书名, 章节)），multidetail 失败时的兜底。
 /// 106 读方向：云端阅读进度（web→core 回退，全程静默）→ (item_id, read_progress 万分比)。
 /// 未登录/失败/结构未知返回 None——调用方回退本地进度。
+/// 106 写方向（113 端点）：进度上报 payload——query 串与 JSON body 双带
+/// （web bundle `Object(_.N)({params, method:"POST"})` 疑似 axios query、
+/// 同文件 `data`=body 对照 → 两种都给，服务端读其一即生效）。
+/// 字段逆自 muye bundle syncBookProgress：read_progress/index=章序、
+/// read_timestamp=秒字符串、genre_type=MediaBookGenre.NOVEL=0。
+fn progress_payload(book_id: &str, item_id: &str, order: usize, ts: u64) -> (String, String) {
+    let q = format!(
+        "book_id={book_id}&item_id={item_id}&read_progress={order}&index={order}&read_timestamp={ts}&genre_type=0"
+    );
+    let body = format!(
+        "{{\"book_id\":\"{book_id}\",\"item_id\":\"{item_id}\",\"read_progress\":{order},\"index\":{order},\"read_timestamp\":\"{ts}\",\"genre_type\":0}}"
+    );
+    (q, body)
+}
+
+/// 上报当前阅读进度到 web 同源端点 `POST /api/reader/book/update_progress`。
+/// 未登录/失败**静默**（与 cloud_read_progress 读方向对称）——退出阅读时调用一次。
+pub async fn report_cloud_progress(book_id: &str, item_id: &str, order: usize) {
+    let Some(cookie) = crate::config::load_cookie() else {
+        return;
+    };
+    if cookie.trim().is_empty() || item_id.is_empty() || book_id.is_empty() {
+        return;
+    }
+    let ts = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let (q, body) = progress_payload(book_id, item_id, order, ts);
+    let url = format!("{FQ_WEB}/api/reader/book/update_progress?{q}");
+    // 静默：网络/鉴权失败不打扰退出流程
+    let _ = crate::api::http_post_cookie(&url, &cookie, body.as_bytes()).await;
+}
+
 pub async fn cloud_read_progress(book_id: &str) -> Option<(String, u64)> {
     let cookie = crate::config::load_cookie()?;
     if cookie.trim().is_empty() {
@@ -1759,6 +1793,23 @@ fn util_clear() {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn progress_payload_shapes() {
+        let (q, body) = super::progress_payload("7185478854738185271", "123456", 41, 1796086088);
+        // query：六字段齐全（axios params 疑似形态）
+        assert!(q.contains("book_id=7185478854738185271"));
+        assert!(q.contains("item_id=123456"));
+        assert!(q.contains("read_progress=41"));
+        assert!(q.contains("index=41"));
+        assert!(q.contains("read_timestamp=1796086088"));
+        assert!(q.contains("genre_type=0"));
+        // body：JSON 同字段（data 对照形态），read_timestamp 为字符串
+        assert!(body.contains("\"item_id\":\"123456\""));
+        assert!(body.contains("\"read_progress\":41"));
+        assert!(body.contains("\"read_timestamp\":\"1796086088\""));
+        assert!(body.contains("\"genre_type\":0"));
+        assert!(body.starts_with('{') && body.ends_with('}'));
+    }
 
     /// 126②：@shelf 路径解析纯逻辑（根/组/顶层书/组内书/搜索）。
     #[test]
