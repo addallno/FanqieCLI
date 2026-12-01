@@ -17,7 +17,9 @@ use crate::config;
 use crate::util::{BLUE, CYAN, DIM, GREEN, MAGENTA, RED, RST, YELLOW};
 use crate::Config;
 use serde_json::{json, Value};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 
 /// 番茄网页端点基址（同源 Cookie 鉴权）。
 const FQ_WEB: &str = "https://fanqienovel.com";
@@ -753,6 +755,11 @@ pub struct ShelfTree {
     groups: Vec<String>,
     /// 与 groups 平行的组内书
     books: Vec<Vec<(String, String)>>,
+    /// 133d：book_id → 预取 overview 文本（detail+进度+书评拼装）
+    net: Arc<Mutex<HashMap<String, String>>>,
+    inflight: Arc<Mutex<HashSet<String>>>,
+    /// 预取完成代——navui poll 检测变化重绘
+    gen: Arc<AtomicU64>,
 }
 
 impl ShelfTree {
@@ -790,7 +797,51 @@ impl ShelfTree {
             ungrouped,
             groups,
             books,
+            net: Arc::new(Mutex::new(HashMap::new())),
+            inflight: Arc::new(Mutex::new(HashSet::new())),
+            gen: Arc::new(AtomicU64::new(0)),
         }
+    }
+
+    /// 133d：发现书 id → 后台预取（detail/进度/书评），同 FileTree::touch 模式。
+    fn touch(&self, id: &str) {
+        if id.is_empty() {
+            return;
+        }
+        {
+            let net = self.net.lock().unwrap();
+            if net.contains_key(id) {
+                return;
+            }
+            let mut inf = self.inflight.lock().unwrap();
+            if !inf.insert(id.to_string()) {
+                return;
+            }
+        }
+        let net = self.net.clone();
+        let inflight = self.inflight.clone();
+        let gen = self.gen.clone();
+        let bid = id.to_string();
+        let Ok(h) = tokio::runtime::Handle::try_current() else {
+            inflight.lock().unwrap().remove(&bid); // 无 runtime：下次再试
+            return;
+        };
+        // 独立 OS 线程 + block_on（同 132c：navui 同步阻塞 worker 会饥饿）
+        std::thread::spawn(move || {
+            let txt = h.block_on(shelf_overview(&bid));
+            net.lock().unwrap().insert(bid.clone(), txt);
+            inflight.lock().unwrap().remove(&bid);
+            gen.fetch_add(1, Ordering::SeqCst);
+        });
+    }
+
+    fn net_text(&self, id: &str) -> String {
+        self.net
+            .lock()
+            .unwrap()
+            .get(id)
+            .cloned()
+            .unwrap_or_default()
     }
 
     /// 组内书（预览清单用）；未知组 → 空。
@@ -812,12 +863,123 @@ impl ShelfTree {
     }
 }
 
+/// 133d：shelf 书 overview 预取——detail（作者/热度/简介）+ 阅读进度 + 书评摘要。
+/// 失败段各自留空（断网/detail 失败=至少进度/书评可补），整体不报错。
+async fn shelf_overview(book_id: &str) -> String {
+    let mut out = String::new();
+    if let Some(d) = super::info::detail_json(book_id).await {
+        out = super::filetree::net_overview(&d);
+    }
+    // 进度：本地优先（退出时写、更新鲜），云端兜底；catalog 定位章号/章题
+    let local = crate::store::read_get(book_id);
+    let cloud = cloud_read_progress(book_id).await;
+    let want = local
+        .as_ref()
+        .map(|p| p.item_id.clone())
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            cloud
+                .as_ref()
+                .map(|(i, _)| i.clone())
+                .filter(|s| !s.is_empty())
+        });
+    let mut prog = String::new();
+    if let Some(item) = want {
+        let src = if local.is_some() { "本地" } else { "云端" };
+        let api = crate::api::Client::from_config(&crate::Config::load(), false);
+        if let Ok(chs) = api.fetch_catalog(book_id).await {
+            match chs.iter().position(|c| c.item_id == item) {
+                Some(p) => {
+                    prog = progress_line(Some(p), chs.len(), &chs[p].title, src);
+                }
+                None => {
+                    // 目录里找不到该 item：云端 read_progress 数值兜底
+                    if let Some((_, rp)) = &cloud {
+                        prog = format!("进度\n  第 {rp} 章（{src}）\n");
+                    }
+                }
+            }
+        }
+    }
+    if prog.is_empty() {
+        prog = "进度\n  未开始\n".to_string();
+    }
+    out.push_str(&prog);
+    // 书评前 2 条（静默失败）
+    if let Ok(v) = crate::fqapi::get_json(
+        &format!("/api/v1/books/{book_id}/reviews"),
+        "count=2&offset=0",
+    )
+    .await
+    {
+        out.push_str(&comments_text(&v));
+    }
+    out
+}
+
+/// 进度行（纯函数，单测）：cur=0-based 章位置 → 「第{cur+1}/{total}章 {title}（src）」。
+pub(crate) fn progress_line(cur: Option<usize>, total: usize, title: &str, src: &str) -> String {
+    match cur {
+        Some(p) => format!(
+            "进度\n  第 {}/{total} 章 {title}（{src}）\n",
+            p + 1,
+            title = title,
+            src = src,
+            total = total,
+        ),
+        None => "进度\n  未开始\n".to_string(),
+    }
+}
+
+/// 书评摘要（纯函数，单测）：data.data_list 前 2 条 → 「书评\n  user：content…\n」。
+pub(crate) fn comments_text(v: &Value) -> String {
+    let Some(items) = v.pointer("/data/data_list").and_then(|x| x.as_array()) else {
+        return String::new();
+    };
+    let mut out = String::new();
+    let mut n = 0;
+    for item in items {
+        let Some(c) = item.get("comment") else {
+            continue;
+        };
+        let user = c
+            .pointer("/common/user_info/base_info/user_name")
+            .or_else(|| c.pointer("/common/user_info/user_name"))
+            .and_then(|x| x.as_str())
+            .filter(|s| !s.is_empty())
+            .unwrap_or("匿名");
+        let content = c
+            .pointer("/common/content/text")
+            .or_else(|| c.get("content"))
+            .and_then(|x| x.as_str())
+            .unwrap_or("")
+            .replace('\n', " ");
+        if content.is_empty() {
+            continue;
+        }
+        let cnt = content.chars().count();
+        let clip: String = content.chars().take(80).collect();
+        let tail = if cnt > 80 { "…" } else { "" };
+        out.push_str(&format!("  {user}：{clip}{tail}\n"));
+        n += 1;
+        if n >= 2 {
+            break;
+        }
+    }
+    if n > 0 {
+        format!("书评\n{out}")
+    } else {
+        String::new()
+    }
+}
+
 impl crate::workflow::navui::NavSource for ShelfTree {
     fn entries(&self, path: &[String]) -> Result<Vec<crate::workflow::navui::Item>, String> {
         use crate::workflow::navui::Item;
         if path.is_empty() {
             let mut out = Vec::with_capacity(self.ungrouped.len() + self.groups.len());
             for (id, name) in &self.ungrouped {
+                self.touch(id);
                 out.push(Item::Leaf {
                     name: name.clone(),
                     value: id.clone(),
@@ -834,13 +996,17 @@ impl crate::workflow::navui::NavSource for ShelfTree {
             .iter()
             .position(|x| *x == g)
             .ok_or_else(|| format!("分组 {g} 不存在"))?;
-        Ok(self.books[i]
+        let out: Vec<Item> = self.books[i]
             .iter()
-            .map(|(id, name)| Item::Leaf {
-                name: name.clone(),
-                value: id.clone(),
+            .map(|(id, name)| {
+                self.touch(id);
+                Item::Leaf {
+                    name: name.clone(),
+                    value: id.clone(),
+                }
             })
-            .collect())
+            .collect();
+        Ok(out)
     }
 
     fn crumb(&self, path: &[String]) -> String {
@@ -880,9 +1046,32 @@ impl crate::workflow::navui::NavSource for ShelfTree {
                 } else {
                     g
                 };
-                format!("{name}\n\n id  {value}\n 组  {g}\n\n Enter 打开")
+                // 133d：选中书 → overview（联网 detail+进度+书评；未就绪=spinner）
+                let net = self.net_text(value);
+                let net = if net.is_empty() {
+                    format!("{} 联网预览加载中…", crate::util::spinner_tick())
+                } else {
+                    net
+                };
+                format!(
+                    "{} 书 · overview\n\n{name}\n{value}\n\n{net}\n组  {g}\n\nEnter 打开",
+                    super::filetree::IC_BOOK
+                )
             }
         }
+    }
+
+    /// 133b 同款：选中书而 overview 未就绪 = 加载态（navui 150ms tick 转 spinner）。
+    fn loading(&self, _path: &[String], sel: Option<&crate::workflow::navui::Item>) -> bool {
+        matches!(
+            sel,
+            Some(crate::workflow::navui::Item::Leaf { value, .. }) if self.net_text(value).is_empty()
+        )
+    }
+
+    /// 预取完成代：完成即 navui 重绘（同 FileTree）。
+    fn revision(&self) -> u64 {
+        self.gen.load(Ordering::SeqCst)
     }
 }
 
@@ -1985,6 +2174,72 @@ mod tests {
     fn shelf_snap_clear_invalidates() {
         // 仅验证逻辑路径；store 全局文件在测试环境会共享——clear 后不应 panic。
         crate::store::shelf_snap_clear();
-        // 不断言 None（并发测试可能他人 set）；只保证调用安全。
+        // 不断言 None（并发测试可能他人 set）;只保证调用安全。
+    }
+
+    // ---- 133d ----
+
+    #[test]
+    fn progress_line_formats_and_falls_back() {
+        let s = progress_line(Some(52), 65, "意外", "云端");
+        assert!(s.contains("第 53/65 章 意外（云端）"), "{s}");
+        assert!(s.starts_with("进度"));
+        let none = progress_line(None, 0, "", "");
+        assert_eq!(none, "进度\n  未开始\n");
+    }
+
+    #[test]
+    fn comments_text_takes_two_and_clips() {
+        let v = serde_json::json!({
+            "data": {"data_list": [
+                {"comment": {"common": {"user_info": {"base_info": {"user_name": "甲"}}, "content": {"text": "很好看"}}}},
+                {"comment": {"common": {"user_info": {"user_name": "乙"}}, "content": "长评\n第二行"}},
+                {"comment": {"content": "第三条不该出现"}},
+            ]}
+        });
+        let s = comments_text(&v);
+        assert!(s.starts_with("书评\n"), "{s}");
+        assert!(s.contains("甲：很好看"), "{s}");
+        assert!(s.contains("乙：长评 第二行"), "{s}");
+        assert!(!s.contains("第三条"), "{s}");
+        // 空结构 → 空串
+        assert_eq!(comments_text(&serde_json::json!({})), "");
+    }
+
+    #[test]
+    fn shelf_preview_shows_cached_overview() {
+        let t = ShelfTree::from_json(&serde_json::json!({
+            "books": [{"book_id": "42", "book_name": "测试书", "group": ""}]
+        }));
+        t.net.lock().unwrap().insert(
+            "42".into(),
+            "作者\n  某人\n热度\n  9.0分\n进度\n  第 3/10 章 某章（云端）\n".into(),
+        );
+        let item = crate::workflow::navui::Item::Leaf {
+            name: "测试书".into(),
+            value: "42".into(),
+        };
+        let s = crate::workflow::navui::NavSource::preview(&t, &[], Some(&item));
+        assert!(s.contains("测试书") && s.contains("42"), "{s}");
+        assert!(s.contains("作者") && s.contains("9.0分"), "{s}");
+        assert!(s.contains("第 3/10 章 某章（云端）"), "{s}");
+        assert!(s.contains("书 · overview"), "{s}");
+        // 未缓存 → spinner 加载态 + loading()=true
+        let item2 = crate::workflow::navui::Item::Leaf {
+            name: "别的".into(),
+            value: "43".into(),
+        };
+        let s2 = crate::workflow::navui::NavSource::preview(&t, &[], Some(&item2));
+        assert!(s2.contains("联网预览加载中"), "{s2}");
+        assert!(crate::workflow::navui::NavSource::loading(
+            &t,
+            &[],
+            Some(&item2)
+        ));
+        assert!(!crate::workflow::navui::NavSource::loading(
+            &t,
+            &[],
+            Some(&item)
+        ));
     }
 }
