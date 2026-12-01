@@ -77,6 +77,51 @@ pub fn toc_line(
     Line::from(Span::styled(title.to_string(), style))
 }
 
+/// 134f：label 内嵌 SGR（如 search 的 `{DIM}作者{RST}` 字面转义）→ 分段 Span。
+/// ratatui 文本不含控制字符——内嵌 ESC 会破坏 cell 输出（实测终端见裸 `[2m`）。
+/// 支持：0=回 base、1=BOLD、2=DIM、22=去粗/淡；其余参数忽略（色由 base 决定）。
+pub fn spans_with_sgr(text: &str, base: Style) -> Vec<Span<'static>> {
+    let mut out: Vec<Span> = Vec::new();
+    let mut style = base;
+    let mut plain = String::new();
+    let ch: Vec<char> = text.chars().collect();
+    let mut i = 0;
+    while i < ch.len() {
+        if ch[i] == '\x1b' && i + 1 < ch.len() && ch[i + 1] == '[' {
+            let mut j = i + 2;
+            while j < ch.len() && !ch[j].is_ascii_alphabetic() {
+                j += 1;
+            }
+            if j < ch.len() && ch[j] == 'm' {
+                if !plain.is_empty() {
+                    out.push(Span::styled(std::mem::take(&mut plain), style));
+                }
+                let params: String = ch[i + 2..j].iter().collect();
+                for p in params.split(';') {
+                    match p {
+                        "" | "0" => style = base,
+                        "1" => style = style.add_modifier(Modifier::BOLD),
+                        "2" => style = style.add_modifier(Modifier::DIM),
+                        "22" => style = style.remove_modifier(Modifier::BOLD | Modifier::DIM),
+                        _ => {}
+                    }
+                }
+                i = j + 1;
+                continue;
+            }
+        }
+        plain.push(ch[i]);
+        i += 1;
+    }
+    if !plain.is_empty() {
+        out.push(Span::styled(plain, style));
+    }
+    if out.is_empty() {
+        out.push(Span::styled(String::new(), base));
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -112,6 +157,20 @@ mod tests {
             nor_n.spans[0].style.fg,
             Some(ratatui::style::Color::DarkGray)
         );
+    }
+
+    #[test]
+    fn spans_with_sgr_splits_dim_segments() {
+        // 134f：内嵌 \x1b[2m/\x1b[0m → 三段（plain/DIM/plain），不残留字面 ESC
+        let base = util::fg_t(ratatui::style::Color::White);
+        let spans = spans_with_sgr("  书名  \x1b[2m作者\x1b[0m", base);
+        assert_eq!(spans.len(), 2, "尾部 reset 后无文本不产生空段");
+        assert_eq!(spans[0].content, "  书名  ");
+        assert!(spans[1].style.add_modifier.contains(Modifier::DIM));
+        assert_eq!(spans[1].content, "作者");
+        // 纯文本 → 单段
+        let plain = spans_with_sgr("无转义", base);
+        assert_eq!(plain.len(), 1);
     }
 
     #[test]

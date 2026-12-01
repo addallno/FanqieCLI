@@ -102,6 +102,15 @@ pub trait NavSource {
     /// 右栏预览（sel=None 时为整目录概览）。
     fn preview(&self, path: &[String], sel: Option<&Item>) -> String;
 
+    /// 134f：右框标题用纯条目名（默认=Item name；search 覆盖为纯书名，去作者装饰）。
+    fn item_title(&self, sel: Option<&Item>) -> String {
+        match sel {
+            Some(Item::Dir(g)) => g.clone(),
+            Some(Item::Leaf { name, .. }) => name.clone(),
+            None => "预览".to_string(),
+        }
+    }
+
     /// 134b：光标到底触发增量加载（默认无操作）；完成经 revision 自增触发重绘。
     fn load_more(&self) {}
 
@@ -329,12 +338,8 @@ fn draw<S: NavSource>(
     // 134e：左标题=当前路径（crumb 去尾 /）
     let crumb = src.crumb(path);
     let crumb = crumb.trim_end_matches('/');
-    let sel_title = match entries.get(cursor) {
-        Some(Item::Dir(g)) => g.clone(),
-        Some(Item::Leaf { name, .. }) => name.clone(),
-        None => "预览".to_string(),
-    };
-    // 左栏列表（134e：reader draw_toc 同款——手工滚动 Paragraph + toc_line 三态，去 List/ListState）
+    let sel_title = src.item_title(entries.get(cursor)); // 134f：纯条目名（去作者装饰）
+                                                         // 左栏列表（134e：reader draw_toc 同款——手工滚动 Paragraph + toc_line 三态，去 List/ListState）
     let inner_h = left.height.saturating_sub(2) as usize;
     let lines: Vec<Line> = entries
         .iter()
@@ -354,7 +359,20 @@ fn draw<S: NavSource>(
                 Item::Dir(_) => Style::default().fg(th.toc),
                 Item::Leaf { .. } => Style::default().fg(th.content),
             };
-            crate::workflow::panel::toc_line(&title, state, base, th)
+            // 134f：label 内嵌 SGR（search 作者 DIM）分段——先拆再按状态上色，
+            // 选中行整行统一反选（reader 同款，内嵌 modifier 不穿透）
+            let spans = crate::workflow::panel::spans_with_sgr(&title, base);
+            match state {
+                crate::workflow::panel::RowState::Selected => Line::from(
+                    spans
+                        .into_iter()
+                        .map(|sp| {
+                            Span::styled(sp.content.to_string(), crate::util::rev(th.selected))
+                        })
+                        .collect::<Vec<_>>(),
+                ),
+                _ => Line::from(spans),
+            }
         })
         .collect();
     f.render_widget(

@@ -277,6 +277,19 @@ impl crate::workflow::navui::NavSource for SearchResults {
         format!("@search:{}", self.keyword) // 134b（m265）：目录显示为 @search:key
     }
 
+    /// 134f：右框标题=纯书名（entries label 带 `  DIM作者`，不能直接做标题）。
+    fn item_title(&self, sel: Option<&crate::workflow::navui::Item>) -> String {
+        match sel {
+            Some(crate::workflow::navui::Item::Leaf { value, .. }) => self
+                .all()
+                .iter()
+                .find(|b| b.book_id == *value)
+                .map(|b| b.title.clone())
+                .unwrap_or_default(),
+            _ => String::new(),
+        }
+    }
+
     fn preview(&self, _path: &[String], sel: Option<&crate::workflow::navui::Item>) -> String {
         let Some(crate::workflow::navui::Item::Leaf { value, .. }) = sel else {
             return String::new();
