@@ -5,6 +5,7 @@ pub mod download;
 pub mod filetree;
 pub mod info;
 pub mod navui;
+pub mod panel;
 pub mod read;
 pub mod search;
 pub mod shelf;

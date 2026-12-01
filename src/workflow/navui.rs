@@ -7,7 +7,7 @@ use crate::util::{RED, RST};
 use ratatui::layout::{Constraint, Direction, Layout};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, Borders, List, ListItem, ListState, Paragraph};
+use ratatui::widgets::Paragraph;
 use ratatui::Frame;
 use std::io::IsTerminal;
 
@@ -179,7 +179,6 @@ fn loop_with<S: NavSource>(
     th: &crate::theme::ThemeColors,
 ) -> Option<Item> {
     use crossterm::event::{self, Event, KeyEventKind};
-    let nav_ov = crate::Config::load().ui_nav_width; // 134d：进程内一次
     let mut path = path0;
     let mut term =
         ratatui::Terminal::new(ratatui::backend::CrosstermBackend::new(std::io::stdout())).ok()?;
@@ -203,11 +202,7 @@ fn loop_with<S: NavSource>(
         // 132m④：帧包同步输出（util::sync_begin → Drop 发 End，防裂行）
         let _sg = crate::util::sync_begin();
         if term
-            .draw(|f| {
-                draw(
-                    f, &entries, cursor, offset, &path, src, th, show_help, nav_ov,
-                )
-            })
+            .draw(|f| draw(f, &entries, cursor, offset, &path, src, th, show_help))
             .is_err()
         {
             return None;
@@ -297,7 +292,6 @@ fn draw<S: NavSource>(
     src: &S,
     th: &crate::theme::ThemeColors,
     show_help: bool,
-    nav_ov: u16, // 134d：ui.nav_width（0=宽高比自动）
 ) {
     let area = f.area();
     // 132j：顶行面包屑已移入两栏 Block 标题，中部占满（底 0/1 帮助行）
@@ -319,63 +313,51 @@ fn draw<S: NavSource>(
     // 中部左右：宽 ≥50 两栏（134d：util::nav_width 宽高比缩放），否则单栏列表
     let mid = rows[0];
     let (left, right) = if mid.width >= 50 {
-        let lw = crate::util::nav_width(mid.width, mid.height, nav_ov);
-        let halves = Layout::default()
-            .direction(Direction::Horizontal)
-            .constraints([Constraint::Length(lw), Constraint::Min(8)])
-            .split(mid);
-        (halves[0], Some(halves[1]))
+        // 134e：两栏几何走共享 panel（reader normal 同款）
+        let (l, r) = crate::workflow::panel::split_h(mid);
+        (l, Some(r))
     } else {
         (mid, None)
     };
-    // 左栏列表
-    let items: Vec<ListItem> = entries
-        .iter()
-        .map(|e| match e {
-            Item::Dir(_) => ListItem::new(src.label(e)).style(Style::default().fg(th.toc)),
-            Item::Leaf { .. } => ListItem::new(src.label(e)).style(Style::default().fg(th.content)),
-        })
-        .collect();
-    // 132j：左标题=当前路径（crumb 去尾 /）；132h：选中行反选（与 reader 目录同款 rev(selected)）
+    // 134e：左标题=当前路径（crumb 去尾 /）
     let crumb = src.crumb(path);
     let crumb = crumb.trim_end_matches('/');
     let sel_title = match entries.get(cursor) {
-        Some(Item::Dir(g)) => format!(" {g} "),
-        Some(Item::Leaf { name, .. }) => format!(" {name} "),
-        None => " 预览 ".to_string(),
+        Some(Item::Dir(g)) => g.clone(),
+        Some(Item::Leaf { name, .. }) => name.clone(),
+        None => "预览".to_string(),
     };
-    let list = List::new(items)
-        .block(
-            Block::default()
-                .borders(Borders::ALL)
-                .border_style(
-                    Style::default()
-                        .fg(th.border)
-                        .add_modifier(ratatui::style::Modifier::BOLD),
-                )
-                .title(format!(" {crumb} "))
-                .title_style(crate::util::rev(th.title)), // 133b：与 reader 目录焦点标题同款反选
-        )
-        .highlight_style(crate::util::rev(th.selected))
-        .highlight_symbol("▸ ");
-    let mut st = ListState::default().with_offset(offset);
-    if !entries.is_empty() {
-        st.select(Some(cursor.min(entries.len() - 1)));
-    }
-    f.render_stateful_widget(list, left, &mut st);
-    // 右栏预览
+    // 左栏列表（134e：reader draw_toc 同款——手工滚动 Paragraph + toc_line 三态，去 List/ListState）
+    let inner_h = left.height.saturating_sub(2) as usize;
+    let lines: Vec<Line> = entries
+        .iter()
+        .enumerate()
+        .skip(offset)
+        .take(inner_h.max(1))
+        .map(|(i, e)| {
+            let mark = if i == cursor { "▸ " } else { "  " };
+            let title = format!("{}{}", mark, src.label(e));
+            let state = if i == cursor {
+                crate::workflow::panel::RowState::Selected
+            } else {
+                crate::workflow::panel::RowState::Normal
+            };
+            // navui 特有 base 色阶：Dir=toc / Leaf=content（左栏恒焦点）
+            let base = match e {
+                Item::Dir(_) => Style::default().fg(th.toc),
+                Item::Leaf { .. } => Style::default().fg(th.content),
+            };
+            crate::workflow::panel::toc_line(&title, state, base, th)
+        })
+        .collect();
+    f.render_widget(
+        Paragraph::new(lines).block(crate::workflow::panel::panel_block(crumb, true, th)),
+        left,
+    );
+    // 右栏预览（134e：非焦点态 DIM 框——reader Tab 语义：交互在左栏）
     if let Some(rp) = right {
-        let pv = Paragraph::new(preview_lines(&src.preview(path, entries.get(cursor)), th)).block(
-            Block::default()
-                .borders(Borders::ALL)
-                .border_style(
-                    Style::default()
-                        .fg(th.border)
-                        .add_modifier(ratatui::style::Modifier::BOLD),
-                )
-                .title(sel_title)
-                .title_style(crate::util::rev(th.title)),
-        );
+        let pv = Paragraph::new(preview_lines(&src.preview(path, entries.get(cursor)), th))
+            .block(crate::workflow::panel::panel_block(&sel_title, false, th));
         f.render_widget(pv, rp);
     }
 }
@@ -473,6 +455,44 @@ mod tests {
             }
         }
         assert!(hit.0 && hit.1 && hit.2, "目标 cell 均命中 {hit:?}");
+    }
+
+    #[test]
+    fn draw_focus_duality_matches_reader() {
+        // 134e：TestBackend 断言焦点二态——左框 BOLD+rev 标题、右框 DarkGray 非焦点（reader 同款）
+        use ratatui::backend::TestBackend;
+        use ratatui::style::{Color, Modifier};
+        use ratatui::Terminal;
+        let backend = TestBackend::new(80, 24);
+        let mut term = Terminal::new(backend).unwrap();
+        let th = crate::theme::preset_colors("default");
+        let src = Fake;
+        let entries = src.entries(&[]).unwrap();
+        term.draw(|f| draw(f, &entries, 0, 0, &[], &src, &th, false))
+            .unwrap();
+        let buf = term.backend().buffer();
+        // 左框角 (0,0)=┌ 焦点：BOLD
+        let lc = &buf[(0u16, 0u16)];
+        assert_eq!(lc.symbol(), "┌");
+        assert!(
+            lc.style().add_modifier.contains(Modifier::BOLD),
+            "左框焦点 BOLD"
+        );
+        // 左标题 crumb（x=2）应有 rev bg
+        let title = &buf[(2u16, 0u16)];
+        assert!(title.style().bg.is_some(), "左标题 rev bg");
+        // 右框角 x=nav_width(80,24,0)=28（0-based）非焦点：非 BOLD + DarkGray
+        let rx = crate::util::nav_width(80, 24, 0);
+        let rc = &buf[(rx, 0u16)];
+        assert_eq!(rc.symbol(), "┌", "右框角");
+        assert!(
+            !rc.style().add_modifier.contains(Modifier::BOLD),
+            "右框非焦点非 BOLD"
+        );
+        assert_eq!(rc.style().fg, Some(Color::DarkGray), "右框灰边");
+        // 选中行 y=1：「▸ 组A」bg=selected（反选）
+        let row = &buf[(2u16, 1u16)];
+        assert!(row.style().bg.is_some(), "选中行反选 bg");
     }
 
     use super::*;

@@ -32,12 +32,10 @@ const HELP: &str =
 #[allow(dead_code)] // 批C③ 将使用
 const HELP_NAV: &str = "j/k 选择 · Enter 跳转 · Tab/Esc 回正文 · q 退出";
 /// 左目录面板宽度（132i m0502：随屏宽档位自适应，非定宽；80 列=28 与旧定宽一致）
-/// 134d：目录栏宽度=util::nav_width（宽高比缩放）+ ui.nav_width 固定覆盖（进程内读一次）。
+/// 134d/134e：目录栏宽度=util::nav_width（宽高比缩放）+ ui.nav_width 覆盖（panel 共享进程内读）。
 fn nav_w(width: u16) -> u16 {
-    static NAV_OV: std::sync::OnceLock<u16> = std::sync::OnceLock::new();
     let h = crossterm::terminal::size().map(|(_, h)| h).unwrap_or(24);
-    let ov = NAV_OV.get_or_init(|| crate::Config::load().ui_nav_width);
-    crate::util::nav_width(width, h, *ov)
+    crate::util::nav_width(width, h, super::panel::nav_override())
 }
 
 /// 段落种类（91）：文本段可高亮，图片段不高亮（space 查看）。
@@ -670,11 +668,7 @@ fn content_rect(area: Rect, rd: &Reader) -> Rect {
             height: inner.height.saturating_sub(2).max(1),
         }
     } else {
-        let main = Layout::default()
-            .direction(Direction::Horizontal)
-            .constraints([Constraint::Length(nav_w(area.width)), Constraint::Min(0)])
-            .split(area);
-        let area = main[1];
+        let (_, area) = super::panel::split_h(area); // 134e：共享两栏几何
         let mut inner = area;
         inner.x += 1 + rd.gutter;
         inner.y += 1;
@@ -1645,15 +1639,9 @@ fn draw_img_focus(f: &mut Frame, url: &str, theme: &crate::theme::ThemeColors) {
 /// 普通模式：上=分栏（左目录+右正文），下=3 行帮助栏。
 fn draw_normal(f: &mut Frame, rd: &Reader) {
     // 85：非 zen 去底部 3 行帮助栏，两栏铺满（132i 目录宽随屏宽分档）
-    let main = Layout::default()
-        .direction(Direction::Horizontal)
-        .constraints([
-            Constraint::Length(nav_w(f.area().width)),
-            Constraint::Min(0),
-        ])
-        .split(f.area());
-    draw_toc(f, rd, main[0]);
-    draw_content(f, rd, main[1]);
+    let (left, right) = super::panel::split_h(f.area()); // 134e：共享两栏几何
+    draw_toc(f, rd, left);
+    draw_content(f, rd, right);
 }
 
 /// zen 模式：全屏四边框（m2998）——title=章题（107⑨：书名挪底框状态行）、
@@ -1861,21 +1849,8 @@ fn toc_start(sel: usize, view: usize, scroll_edge: u32) -> usize {
 
 fn draw_toc(f: &mut Frame, rd: &Reader, area: Rect) {
     let focused = rd.focus == Focus::Nav;
-    // 焦点：粗体青边 + 标题反白底块；非焦点：灰边（m2816 视觉表达打磨）
-    let border = if focused {
-        util::fg_t(rd.theme.border).add_modifier(ratatui::style::Modifier::BOLD)
-    } else {
-        util::fg(DIM)
-    };
-    let title_style = if focused {
-        util::rev(rd.theme.title)
-    } else {
-        util::fg(DIM)
-    };
-    let block = Block::default()
-        .borders(Borders::ALL)
-        .border_style(border)
-        .title(Span::styled(" 目录 ", title_style));
+    // 134e：焦点二态框走共享 panel 层（与 navui 同款字节工艺）
+    let block = super::panel::panel_block("目录", focused, &rd.theme);
     let inner_h = area.height.saturating_sub(2) as usize;
     // 视窗（103⑯）：yazi 式边缘带——与正文 ensure_cursor_visible 同一 scroll_edge 语义
     let start = toc_start(rd.sel, inner_h, rd.scroll_edge);
@@ -1895,16 +1870,20 @@ fn draw_toc(f: &mut Frame, rd: &Reader, area: Rect) {
                 "  "
             };
             let title = format!("{}{}", mark, c.title);
-            if i == rd.sel {
-                Line::from(Span::styled(title, util::rev(rd.theme.selected)))
+            // 134e：行三态走共享 toc_line（选中反选/阅读位青/普通 content 或 DIM）
+            let state = if i == rd.sel {
+                super::panel::RowState::Selected
             } else if i == rd.cur {
-                Line::from(Span::styled(title, util::fg_t(rd.theme.title)))
-            } else if focused {
-                // 焦点面板普通行提亮：与非焦点面板（全 DIM）拉开色阶
-                Line::from(Span::styled(title, util::fg_t(rd.theme.content)))
+                super::panel::RowState::Current
             } else {
-                Line::from(Span::styled(title, util::fg(DIM)))
-            }
+                super::panel::RowState::Normal
+            };
+            let base = if focused {
+                util::fg_t(rd.theme.content)
+            } else {
+                util::fg(DIM)
+            };
+            super::panel::toc_line(&title, state, base, &rd.theme)
         })
         .collect();
     f.render_widget(Paragraph::new(lines).block(block), area);
@@ -1921,16 +1900,7 @@ fn dim_line(mut l: Line<'static>) -> Line<'static> {
 /// 右正文面板：边框按焦点高亮，顶行书名·章节·进度。
 fn draw_content(f: &mut Frame, rd: &Reader, area: Rect) {
     let focused = rd.focus == Focus::Content;
-    let border = if focused {
-        util::fg_t(rd.theme.border).add_modifier(ratatui::style::Modifier::BOLD)
-    } else {
-        util::fg(DIM)
-    };
-    let title_style = if focused {
-        util::rev(rd.theme.title)
-    } else {
-        util::fg(DIM)
-    };
+    // 134e：焦点二态框走共享 panel 层
     // 107⑨：框标题=章题（书名挪底框状态行）；状态行进底框，原顶行位置渲染正文
     let ch_title = rd
         .chs
@@ -1953,11 +1923,7 @@ fn draw_content(f: &mut Frame, rd: &Reader, area: Rect) {
             dim_line(l)
         }
     };
-    let block = Block::default()
-        .borders(Borders::ALL)
-        .border_style(border)
-        .title(Span::styled(format!(" {} ", ch_title), title_style))
-        .title_bottom(status_line);
+    let block = super::panel::panel_block(&ch_title, focused, &rd.theme).title_bottom(status_line);
     // 非焦点面板整体降权（正文行全 DIM），切换时色阶反转即时可见
     let body_style = if focused {
         util::fg_t(rd.theme.content)
@@ -3235,8 +3201,10 @@ mod tests {
         term.draw(|f| draw(f, rd)).unwrap();
         let buf = term.backend().buffer().clone();
         let mut out = Vec::new();
+        // 134e：扫描列与 draw 同源——split_h 左栏宽（80×16 ratio=5 触发宽扁缩窄，不再固定 29）
+        let nav = crate::util::nav_width(80, 16, super::super::panel::nav_override());
         for y in 0..16u16 {
-            let row: String = (29..78u16)
+            let row: String = ((nav + 1)..79u16)
                 .map(|x| buf[(x, y)].symbol().to_string())
                 .collect();
             let row: String = row.chars().filter(|c| !c.is_whitespace()).collect();
