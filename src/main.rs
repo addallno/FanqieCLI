@@ -20,7 +20,7 @@ use types::Config;
 /// fq config 子命令，省并式：list 并入 get --all
 #[derive(Subcommand)]
 enum ConfigCmd {
-    /// 查看配置：单键详情，或 -a 列全部
+    /// 查看配置详情
     Get {
         /// 点号键，如 download.format
         key: Option<String>,
@@ -34,12 +34,12 @@ enum ConfigCmd {
         /// 新值
         value: String,
     },
-    /// 删除配置键，回退默认值
+    /// 删除配置键
     Unset {
         /// 点号键
         key: String,
     },
-    /// 生成默认配置文件，含逐键说明
+    /// 生成默认配置文件
     Init {
         #[arg(long, help = "覆盖已存在文件，含升级键说明模板")]
         force: bool,
@@ -71,7 +71,7 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Cmd {
-    /// 搜索小说
+    /// 搜索小说结果
     #[command(display_order = 10)]
     Search {
         #[arg(value_name = "key", help = "搜索 key")]
@@ -106,7 +106,7 @@ enum Cmd {
         #[command(subcommand)]
         cmd: InfoCmd,
     },
-    /// 获取：fetch book|audio|update|tts
+    /// 拉取书籍内容
     #[command(alias = "f")]
     #[command(display_order = 19)]
     #[command(subcommand_help_heading = "Subcommand(s)")]
@@ -114,7 +114,7 @@ enum Cmd {
         #[command(subcommand)]
         cmd: FetchCmd,
     },
-    /// 书架管理
+    /// 管理书架
     #[command(alias = "s")]
     #[command(display_order = 30)]
     #[command(subcommand_help_heading = "Subcommand(s)")]
@@ -122,7 +122,7 @@ enum Cmd {
         #[command(subcommand)]
         cmd: Option<ShelfCmd>,
     },
-    /// 登录态管理
+    /// 管理登录态
     #[command(display_order = 32)]
     Login {
         /// Cookie 字符串
@@ -152,7 +152,7 @@ enum Cmd {
         #[arg(long, help = "config init 时覆盖已存在文件")]
         force: bool,
     },
-    /// 透传调用 fqapi 端点
+    /// 调用 fqapi 端点
     #[command(display_order = 41)]
     Api {
         #[arg(value_name = "path", help = "端点路径")]
@@ -188,7 +188,7 @@ enum Cmd {
         #[command(flatten)]
         pick: PickArgs,
     },
-    /// 对外 HTTP 服务
+    /// 启动 HTTP 服务
     #[command(display_order = 40)]
     Serve {
         #[arg(long, default_value = "18921", help = "监听端口")]
@@ -204,7 +204,7 @@ enum Cmd {
     Custom(Vec<String>),
 }
 
-/// fetch 子命令组：拉取小说正文、音频、增量更新与文本转语音。
+/// 拉取书籍数据
 #[derive(Subcommand)]
 enum FetchCmd {
     /// 拉取小说正文
@@ -278,7 +278,7 @@ enum FetchCmd {
         #[command(flatten)]
         pick: PickArgs,
     },
-    /// 拉取增量更新
+    /// 拉取书籍增量更新
     #[command(alias = "u")]
     Update {
         #[arg(value_name = "id|key|path", help = "id、key、已下载目录或 @shelf/组名")]
@@ -301,7 +301,7 @@ enum FetchCmd {
         #[arg(short = 'i', long, default_value = "0", help = "请求间隔毫秒")]
         interval: u64,
     },
-    /// 文本转语音：文件、目录、内联文字，或 - 读标准输入
+    /// 转换文本为语音
     #[command(alias = "t")]
     Tts {
         /// 文件、目录、内联文字，或 - 读标准输入
@@ -330,11 +330,11 @@ struct PickArgs {
     nth: Option<usize>,
 }
 
-/// `fq info` 子命令：书籍 section + 发现流 + 个人数据。
+/// 查看书籍信息与发现流
 /// 真子命令结构，flag 按子命令归属，通用 flag 仅 --timeout/-v。
 #[derive(Subcommand)]
 enum InfoCmd {
-    /// 概览：标题/热度/简介 + 前 N 章 + 前 N 条书评
+    /// 查看书籍概览
     Overview {
         /// id 或 key
         #[arg(value_name = "id|key|path", help = "id、key、目录或 @shelf/组名")]
@@ -348,7 +348,7 @@ enum InfoCmd {
         #[command(flatten)]
         pick: PickArgs,
     },
-    /// 目录，含 item_id
+    /// 获取书籍目录
     Chapters {
         #[arg(value_name = "id|key", help = "id 或 key")]
         book_id: String,
@@ -359,7 +359,7 @@ enum InfoCmd {
         #[command(flatten)]
         pick: PickArgs,
     },
-    /// 完整简介
+    /// 查看完整简介
     Intro {
         #[arg(value_name = "id|key", help = "id 或 key")]
         book_id: String,
@@ -368,7 +368,7 @@ enum InfoCmd {
         #[command(flatten)]
         pick: PickArgs,
     },
-    /// 作者资料与书单
+    /// 查看作者资料
     Author {
         #[arg(value_name = "id|key", help = "id 或 key")]
         book_id: String,
@@ -377,7 +377,7 @@ enum InfoCmd {
         #[command(flatten)]
         pick: PickArgs,
     },
-    /// 书评
+    /// 查看书评
     Comments {
         #[arg(value_name = "id|key", help = "id 或 key")]
         book_id: String,
@@ -386,7 +386,7 @@ enum InfoCmd {
         #[command(flatten)]
         pick: PickArgs,
     },
-    /// 封面图 URL
+    /// 获取封面图地址
     Cover {
         #[arg(value_name = "id|key", help = "id 或 key")]
         book_id: String,
@@ -395,7 +395,7 @@ enum InfoCmd {
         #[command(flatten)]
         pick: PickArgs,
     },
-    /// 相关推荐
+    /// 查看相关推荐
     Relative {
         #[arg(value_name = "id|key", help = "id 或 key")]
         book_id: String,
@@ -404,7 +404,7 @@ enum InfoCmd {
         #[command(flatten)]
         pick: PickArgs,
     },
-    /// 本书可用 AI 音色
+    /// 查看可用音色
     Audio {
         #[arg(value_name = "id|key", help = "id 或 key")]
         book_id: String,
@@ -413,7 +413,7 @@ enum InfoCmd {
         #[command(flatten)]
         pick: PickArgs,
     },
-    /// 首页推荐
+    /// 查看首页推荐
     Recommend {
         #[arg(long, default_value = "2", help = "区块类型")]
         tab_type: u32,
@@ -424,51 +424,51 @@ enum InfoCmd {
         #[arg(long, help = "输出原始 JSON")]
         json: bool,
     },
-    /// 分类列表
+    /// 获取分类列表
     Category {
         #[arg(long, default_value = "1", help = "1 男频 / 2 女频 / 3 出版 / 4 听书")]
         tab: u32,
         #[arg(long, help = "输出原始 JSON")]
         json: bool,
     },
-    /// 云端文件夹
+    /// 获取云端文件夹
     Folders {
         #[arg(long, value_name = "key", help = "key 过滤")]
         search: Option<String>,
         #[arg(long, help = "输出原始 JSON")]
         json: bool,
     },
-    /// 阅读历史
+    /// 查看阅读历史
     History {
         #[arg(long, value_name = "key", help = "key 过滤")]
         search: Option<String>,
         #[arg(long, help = "输出原始 JSON")]
         json: bool,
     },
-    /// 阅读进度
+    /// 查看阅读进度
     Progress {
         #[arg(long, value_name = "key", help = "key 过滤")]
         search: Option<String>,
         #[arg(long, help = "输出原始 JSON")]
         json: bool,
     },
-    /// 账号信息
+    /// 查看账号信息
     User {
         #[arg(long, help = "输出原始 JSON")]
         json: bool,
     },
-    /// 划线笔记
+    /// 查看划线笔记
     Highlights {
         #[arg(long, help = "输出原始 JSON")]
         json: bool,
     },
 }
 
-/// fq shelf 子命令：裸 shelf 报错要求子命令，list 为书架入口。
+/// 管理书架条目
 /// 预留：查看类可加 --dump flag 打印原始结构，暂未实现。
 #[derive(Subcommand)]
 enum ShelfCmd {
-    /// 书架列表：未登录显示本地，已登录显示云端，--local 强制本地
+    /// 获取书架列表
     List {
         /// 组名：指定则显示该组内书目，无参显示第一层，含未分组书与分组条目
         group: Option<String>,
@@ -481,24 +481,24 @@ enum ShelfCmd {
         #[arg(long, help = "输出原始 JSON")]
         json: bool,
     },
-    /// 加书：本地 <id>:<标题> 含冒号，云端纯 <id>
+    /// 把书籍添加到书架中
     Add {
         #[arg(help = "<id>:<标题> 本地 · <id> 云端")]
         book: String,
     },
-    /// 从云端书架移出
+    /// 把书籍移出云端书架
     Remove {
         #[arg(value_name = "id", help = "id")]
         book_id: String,
     },
-    /// 移动云端书到分组，组不存在时自动建组
+    /// 移动书籍到分组
     Move {
         #[arg(value_name = "id", help = "id")]
         book_id: String,
         #[arg(help = "目标分组名")]
         group: String,
     },
-    /// 检查是否在云端书架
+    /// 检查书籍是否在书架
     Check {
         #[arg(value_name = "id", help = "id")]
         book_id: String,
@@ -508,12 +508,12 @@ enum ShelfCmd {
         #[arg(help = "条目编号")]
         index: usize,
     },
-    /// 下载本地书架某本
+    /// 下载书架中的书籍
     Download {
         #[arg(help = "条目编号")]
         index: usize,
     },
-    /// 逐本更新本地书架
+    /// 更新本地书架书籍
     Update,
 }
 
@@ -950,8 +950,7 @@ fn render_commands(cmd: &clap::Command) {
 fn render_sub_help(path: &[String], examples: bool) {
     // help 子命令自身：clap 内置 help 不在 find_subcommand 注册表，手写渲染。
     if path.len() == 1 && path[0] == "help" {
-        crate::emit_line("查看帮助");
-        crate::emit_line("");
+        // m275：顶部不重复父级简短描述
         crate::emit_line(&format!("{TITLE}Usage:{RST} fq help [subcommands]"));
         crate::emit_line("");
         crate::emit_line(&format!("{TITLE}Arguments:{RST}"));
@@ -974,7 +973,9 @@ fn render_sub_help(path: &[String], examples: bool) {
     for t in path {
         cmd = cmd.find_subcommand(t).expect("path validated").clone();
     }
-    // 114⑥：有 long_about 全量渲染（键名格式/输入类型等长段），否则 about 首行
+    // 114⑥：有 long_about 全量渲染（键名格式/输入类型等长段），否则 about 首行。
+    // m275：首行=父级对该命令的简短描述（上级已有），详细 help 顶部不再重复；
+    // long_about 其余段落=行为逻辑详细说明，保留。
     let text = match cmd.get_long_about() {
         Some(l) => l.to_string(),
         None => cmd
@@ -987,10 +988,15 @@ fn render_sub_help(path: &[String], examples: bool) {
             .trim()
             .to_string(),
     };
-    for l in text.lines() {
-        crate::emit_line(l);
+    let body: Vec<&str> = text.lines().skip(1).collect();
+    let body = body.join("\n");
+    let body = body.trim_start_matches('\n');
+    if !body.is_empty() {
+        for l in body.lines() {
+            crate::emit_line(l);
+        }
+        crate::emit_line("");
     }
-    crate::emit_line("");
     let usage = crate::helpfile::usage_of(&cmd, &path.join(" "));
     crate::emit_line(&format!("{TITLE}Usage:{RST} {usage}"));
     crate::emit_line("");
