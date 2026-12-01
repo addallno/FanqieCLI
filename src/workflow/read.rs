@@ -541,9 +541,12 @@ pub async fn run(book_id: &str, range: Option<&str>, cfg: &Config, title_hint: O
 /// 终端 setup → 事件循环 → teardown（进度由调用方保存）。
 async fn event_loop(rd: &mut Reader, api: &Client) -> Result<(), String> {
     // 132l：acquire=复用 navui 交接的会话（无则新建 raw+alt+静默）；结束统一 release。
+    // 133c：acquire 前判断是否 navui 交接（会话已持有）——交接冷启动 reader
+    // 首帧 diff 只输出非空 cell，navui 旧帧残留=混叠崩坏 → 首帧前 clear。
+    let handoff = crate::util::tui_session_held();
     crate::util::tui_session_acquire()?;
     let mut out = std::io::stdout();
-    let res = loop_with(rd, api, &mut out).await;
+    let res = loop_with(rd, api, &mut out, handoff).await;
     crate::util::tui_session_release();
     res
 }
@@ -758,7 +761,18 @@ fn animate_page_flip(
 }
 
 /// 同步事件循环：draw → 取事件 → 处理；切章时 block_in_place 加载正文。
-async fn loop_with(rd: &mut Reader, api: &Client, out: &mut Stdout) -> Result<(), String> {
+async fn loop_with(
+    rd: &mut Reader,
+    api: &Client,
+    out: &mut Stdout,
+    handoff: bool,
+) -> Result<(), String> {
+    // 133c：交接一次性清屏标记（只首轮 need_load；切章保留旧帧+loading=132m⑧）
+    let mut do_clear = handoff;
+    {
+        use std::io::Write;
+        let _ = out.flush();
+    }
     let mut term = Terminal::new(CrosstermBackend::new(&mut *out)).map_err(|e| e.to_string())?;
     let mut width: u16 = term.size().map(|s| s.width).unwrap_or(80);
     let mut height: u16 = term.size().map(|s| s.height).unwrap_or(24);
@@ -771,7 +785,16 @@ async fn loop_with(rd: &mut Reader, api: &Client, out: &mut Stdout) -> Result<()
             // 132m⑧：loading 标记先亮——无条件先画一帧（冷启动=空正文骨架、
             // 切章=旧正文+顶框「加载中」，取代旧帧静默停留）。
             rd.loading = true;
-            draw_frame(&mut term, rd)?;
+            if do_clear {
+                // 133c：交接首轮——clear 与骨架帧包同一同步段（原子：清 navui 残留+骨架一次显示）
+                do_clear = false;
+                let _cg = crate::util::sync_begin();
+                let _ = term.clear();
+                draw_frame(&mut term, rd)?; // 内层 sync 深度合并
+                drop(_cg);
+            } else {
+                draw_frame(&mut term, rd)?;
+            }
             reload(rd, api, width).await?;
             rd.loading = false;
             rd.need_load = false;

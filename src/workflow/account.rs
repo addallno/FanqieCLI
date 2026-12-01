@@ -346,7 +346,10 @@ pub async fn cloud_read_progress(book_id: &str) -> Option<(String, u64)> {
     if cookie.trim().is_empty() {
         return None;
     }
-    let v = match fetch_progress_web(&cookie).await {
+    // 133e 根因修复：fetch_progress_web 返回的是重造 {"items":[…]}（无 item_id/data），
+    // 对它取 data 恒 None 且 Ok 不触发 fallback → 云端进度永远读不到。
+    // 改为直取原始进度端点（失败回退 core 端点），结构=原始 data 数组。
+    let v = match page_json(&format!("{FQ_WEB}/api/reader/book/progress"), &cookie).await {
         Ok(v) => v,
         Err(_) => fetch_section(&cookie, "progress").await.ok()?,
     };
