@@ -101,6 +101,8 @@ struct Reader {
     tail_blank: u16,
     /// 132m⑧ 切章/冷启动加载中——顶框章题追加标记（旧帧先行，reload 覆盖）
     loading: bool,
+    /// 132a⑧ 源文件/目录名——书名识别不到时底框回显它（用户拍板 show file name）
+    src_file: String,
     /// 过渡动画帧数（103 ui.anim_frames，0=关）
     anim_frames: u16,
     /// 跨上章后落章尾（103⑥，reload 完成后消费）
@@ -190,6 +192,7 @@ impl Reader {
             scroll_edge: 25,
             tail_blank: 1,
             loading: false,
+            src_file: String::new(),
             anim_frames: 3,
             pending_end: false,
             full_redraw: false,
@@ -302,6 +305,11 @@ pub async fn run_local(path: &std::path::Path, range: Option<&str>, cfg: &Config
     let mut rd = Reader::new(title, chs);
     rd.local = dir;
     rd.local_mem = mem;
+    // 132a⑧：源名兜底（书目录/单文件/epub 文件名），书名识别不到时底框回显
+    rd.src_file = path
+        .file_name()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_default();
     apply_startup_modes(&mut rd, cfg);
     rd.theme = crate::theme::resolve(&cfg.ui_theme, &cfg.theme_override());
     rd.gutter = cfg.ui_gutter.min(4) as u16;
@@ -1670,9 +1678,14 @@ fn frame_status_fit(rd: &Reader, width: u16) -> (String, String, String) {
     let ch_n = rd.cur + 1;
     let ch_t = rd.chs.len();
     let mut book = rd.title.trim().to_string();
-    // 132a⑧（m0409）：识别不到书名 → `---------` 占位（与 dash 同族）
+    // 132a⑧（m0409，m0685 拍板 show file name）：识别不到书名 →
+    // 回显源文件/目录名；连源名都没有（理论极端）才退 `---------` 占位。
     if book.is_empty() {
-        book = "---------".into();
+        book = if rd.src_file.is_empty() {
+            "---------".into()
+        } else {
+            rd.src_file.clone()
+        };
     }
     let w = |s: &str| Span::raw(s.to_string()).width() as u16;
     let wb = w(&book);
@@ -2669,8 +2682,12 @@ mod tests {
         rd.lines = (0..5).map(|i| Line::from(format!("L{i}"))).collect();
         rebuild_paras(&mut rd);
         let (book, _, p) = frame_status_fit(&rd, 60);
-        assert_eq!(book, "---------", "132a⑧ 空书名 dash 占位");
+        assert_eq!(book, "---------", "132a⑧ 无源名才 dash 占位");
         assert!(p.contains("1/1章"), "进度不受影响: {p}");
+        // m0685 拍板 show file name：有源名回显文件名
+        rd.src_file = "我爱学习.txt".into();
+        let (book2, _, _) = frame_status_fit(&rd, 60);
+        assert_eq!(book2, "我爱学习.txt", "132a⑧ 空书名回显文件名");
     }
 
     #[test]
