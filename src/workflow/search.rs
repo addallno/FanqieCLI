@@ -4,7 +4,7 @@ use crate::types::{Book, Config, DownloadParams};
 use crate::util::{self, CYAN, DIM, MAGENTA, RED, RST, YELLOW};
 use std::collections::{HashMap, HashSet};
 use std::io::Write;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
@@ -50,6 +50,41 @@ pub async fn run(
     if books.is_empty() {
         println!("  无结果");
         eprintln!("  {DIM}换关键词 · search <kw> -p {} 下一页{RST}", page + 1);
+        return;
+    }
+    // 134b（m265）：search.tui 默认开——多结果且无 -n → TUI（@search:key 目录 +
+    // 向下翻增量加载 + 右栏 overview）；关闭/非 TTY/单结果 → 原编号列表
+    use std::io::IsTerminal;
+    let use_tui = cfg.search_tui
+        && auto.is_none()
+        && books.len() > 1
+        && std::io::stdin().is_terminal()
+        && std::io::stdout().is_terminal();
+    if use_tui {
+        let th = crate::theme::resolve(&cfg.ui_theme, &cfg.theme_override());
+        let src = SearchResults::new(keyword, books.clone(), page);
+        match crate::workflow::navui::run(&src, &[], &th) {
+            Some(crate::workflow::navui::Item::Leaf { value, .. }) => {
+                let all = src.all();
+                if let Some(b) = all.iter().find(|b| b.book_id == value) {
+                    println!(
+                        "  {CYAN}「{title}」{RST}  {YELLOW}{author}{RST} · {category} · {MAGENTA}{score}{RST} · {status}",
+                        title = b.title, author = b.author, category = b.category,
+                        score = b.score, status = b.status_text(),
+                    );
+                    eprintln!(
+                        "\n  {DIM}download {} 下载 · info {} 看目录 · view {} 阅读{RST}",
+                        b.book_id, b.book_id, b.book_id
+                    );
+                }
+            }
+            Some(_) => {
+                eprintln!("  {DIM}取消{RST}");
+            } // 搜索结果无目录，防御
+            None => {
+                eprintln!("  {DIM}取消{RST}");
+            }
+        }
         return;
     }
     let elapsed = start.elapsed().as_secs_f64();
@@ -111,20 +146,79 @@ pub(crate) enum PickChoice {
 pub struct SearchResults {
     keyword: String,
     books: Vec<Book>,
+    /// 134b：增量页（第 2 页起，load_more 后台追加）
+    extra: Arc<Mutex<Vec<Book>>>,
+    /// 已加载到的页码（1=首页）
+    page: Arc<AtomicUsize>,
+    exhausted: Arc<AtomicBool>,
+    inflight_more: Arc<AtomicBool>,
     net: Arc<Mutex<HashMap<String, String>>>,
     inflight: Arc<Mutex<HashSet<String>>>,
     gen: Arc<AtomicU64>,
 }
 
 impl SearchResults {
-    pub fn new(keyword: &str, books: Vec<Book>) -> Self {
+    pub fn new(keyword: &str, books: Vec<Book>, start_page: usize) -> Self {
         Self {
             keyword: keyword.to_string(),
             books,
+            extra: Arc::new(Mutex::new(Vec::new())),
+            page: Arc::new(AtomicUsize::new(start_page.max(1))),
+            exhausted: Arc::new(AtomicBool::new(false)),
+            inflight_more: Arc::new(AtomicBool::new(false)),
             net: Arc::new(Mutex::new(HashMap::new())),
             inflight: Arc::new(Mutex::new(HashSet::new())),
             gen: Arc::new(AtomicU64::new(0)),
         }
+    }
+
+    /// 全量已加载书（首页 + 增量页）。
+    fn all(&self) -> Vec<Book> {
+        let mut v = self.books.clone();
+        v.extend(self.extra.lock().unwrap().iter().cloned());
+        v
+    }
+
+    /// 134b：光标到底触发拉下一页（navui 每帧调用；inflight/exhausted 秒回）。
+    /// 空页或失败 → exhausted；成功 → extra 追加 + gen 自增（revision 重绘）。
+    fn load_more(&self) {
+        if self.exhausted.load(Ordering::SeqCst) || self.inflight_more.swap(true, Ordering::SeqCst)
+        {
+            return;
+        }
+        let page = self.page.load(Ordering::SeqCst) + 1;
+        let kw = self.keyword.clone();
+        let extra = self.extra.clone();
+        let gen = self.gen.clone();
+        let page_cell = self.page.clone();
+        let exhausted = self.exhausted.clone();
+        let inflight = self.inflight_more.clone();
+        let handle = tokio::runtime::Handle::try_current();
+        std::thread::spawn(move || {
+            let got = match handle {
+                Ok(h) => h
+                    .block_on(async {
+                        let api = Client::from_config(&crate::Config::load(), false);
+                        api.search(&kw, page).await
+                    })
+                    .ok(),
+                Err(_) => None,
+            };
+            match got {
+                Some(b) if b.is_empty() => {
+                    exhausted.store(true, Ordering::SeqCst);
+                }
+                Some(b) => {
+                    extra.lock().unwrap().extend(b);
+                    page_cell.store(page, Ordering::SeqCst);
+                    gen.fetch_add(1, Ordering::SeqCst);
+                }
+                None => {
+                    exhausted.store(true, Ordering::SeqCst); // 失败按到底，不无限重试
+                }
+            }
+            inflight.store(false, Ordering::SeqCst);
+        });
     }
 
     /// 发现书 id：缓存命中跳过，否则后台预取（同 filetree::FileTree::touch）。
@@ -170,7 +264,7 @@ impl SearchResults {
 impl crate::workflow::navui::NavSource for SearchResults {
     fn entries(&self, _path: &[String]) -> Result<Vec<crate::workflow::navui::Item>, String> {
         Ok(self
-            .books
+            .all()
             .iter()
             .map(|b| crate::workflow::navui::Item::Leaf {
                 name: format!("{}  {DIM}{}{RST}", b.title, b.author),
@@ -180,14 +274,15 @@ impl crate::workflow::navui::NavSource for SearchResults {
     }
 
     fn crumb(&self, _path: &[String]) -> String {
-        format!("搜索 {} ", self.keyword)
+        format!("@search:{}", self.keyword) // 134b（m265）：目录显示为 @search:key
     }
 
     fn preview(&self, _path: &[String], sel: Option<&crate::workflow::navui::Item>) -> String {
         let Some(crate::workflow::navui::Item::Leaf { value, .. }) = sel else {
             return String::new();
         };
-        let Some(b) = self.books.iter().find(|b| b.book_id == *value) else {
+        let books = self.all();
+        let Some(b) = books.iter().find(|b| b.book_id == *value) else {
             return String::new();
         };
         self.touch(&b.book_id);
@@ -212,12 +307,18 @@ impl crate::workflow::navui::NavSource for SearchResults {
 
     /// 133b：net 未就绪 = 加载态（navui 150ms tick 重绘 spinner）。
     fn loading(&self, _path: &[String], sel: Option<&crate::workflow::navui::Item>) -> bool {
+        let books = self.all();
         matches!(sel, Some(crate::workflow::navui::Item::Leaf { value, .. })
-            if self.books.iter().any(|b| b.book_id == *value) && self.net_text(value).is_empty())
+            if books.iter().any(|b| b.book_id == *value) && self.net_text(value).is_empty())
     }
 
     fn revision(&self) -> u64 {
         self.gen.load(Ordering::SeqCst)
+    }
+
+    /// 134b：navui 光标到底触发 → inherent load_more（分页追加）。
+    fn load_more(&self) {
+        SearchResults::load_more(self);
     }
 }
 
@@ -266,11 +367,16 @@ pub async fn pick(
     }
     // 132d：先定选择方式——pick+TTY 走 navui TUI（带 overview 预览），
     // CLI 序号输入仅作非 tty 兜底；126① 静默规则挪到 At 分支（TUI 自带列表不再打印）
-    let choice = match pick_choice(nth, &cfg.search_mode, books.len()) {
-        Ok(c) => c,
-        Err(e) => {
-            eprintln!("  {RED}err{RST} {e}");
-            return None;
+    // 134b（m265）：search.tui 默认开——多结果且未 -n 直接 TUI（覆盖 first/pick）
+    let choice = if cfg.search_tui && nth.is_none() && books.len() > 1 {
+        crate::workflow::search::PickChoice::Prompt
+    } else {
+        match pick_choice(nth, &cfg.search_mode, books.len()) {
+            Ok(c) => c,
+            Err(e) => {
+                eprintln!("  {RED}err{RST} {e}");
+                return None;
+            }
         }
     };
     let idx = match choice {
@@ -295,13 +401,17 @@ pub async fn pick(
             let tty = std::io::stdin().is_terminal() && std::io::stdout().is_terminal();
             if tty {
                 let th = crate::theme::resolve(&cfg.ui_theme, &cfg.theme_override());
-                let src = SearchResults::new(keyword, books.clone());
+                let src = SearchResults::new(keyword, books.clone(), 1);
                 match crate::workflow::navui::run(&src, &[], &th) {
                     Some(crate::workflow::navui::Item::Leaf { value, .. }) => {
-                        match books.iter().position(|b| b.book_id == value) {
-                            Some(i) => i,
-                            None => return None,
-                        }
+                        // 134b：书可能来自增量页——按 book_id 直取（不依赖首页索引）
+                        let title = src
+                            .all()
+                            .iter()
+                            .find(|b| b.book_id == value)
+                            .map(|b| b.title.clone())
+                            .unwrap_or_default();
+                        return Some((value, title));
                     }
                     _ => {
                         eprintln!("  {DIM}取消{RST}");
@@ -314,7 +424,7 @@ pub async fn pick(
                 println!("  {CYAN}{} 本{RST} · 非交互式终端", books.len());
                 println!();
                 print_list(&books);
-                eprintln!("  {RED}err{RST} 多个结果且非交互 · 用 -n <n> 指定序号，或 fq config set search.mode first");
+                eprintln!("  {RED}err{RST} 多个结果且非交互 · 用 -n <n> 指定序号，或 fq config set search.tui false");
                 return None;
             } else {
                 eprint!("\n  {DIM}输入序号 (1-{}, 0=取消): {RST}", books.len());
@@ -352,7 +462,7 @@ mod tests {
             abstract_: String::new(),
             status: 1,
         };
-        let src = SearchResults::new("诡秘", vec![b]);
+        let src = SearchResults::new("诡秘", vec![b], 1);
         let item = crate::workflow::navui::Item::Leaf {
             name: "秘诡法典".into(),
             value: "123".into(),
@@ -364,6 +474,16 @@ mod tests {
         assert!(t.contains("Enter 选择"), "尾: {t:?}");
         // None → 空
         assert_eq!(src.preview(&[], None), "");
+    }
+
+    #[test]
+    fn search_tui_default_on_and_crumb_format() {
+        // 134b：search.tui 默认开；crumb=@search:key
+        use crate::workflow::navui::NavSource;
+        let cfg = crate::Config::load();
+        assert!(cfg.search_tui, "search.tui 默认 true");
+        let src = SearchResults::new("诡秘", vec![], 1);
+        assert_eq!(src.crumb(&[]), "@search:诡秘");
     }
 
     #[test]

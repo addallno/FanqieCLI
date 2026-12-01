@@ -102,6 +102,9 @@ pub trait NavSource {
     /// 右栏预览（sel=None 时为整目录概览）。
     fn preview(&self, path: &[String], sel: Option<&Item>) -> String;
 
+    /// 134b：光标到底触发增量加载（默认无操作）；完成经 revision 自增触发重绘。
+    fn load_more(&self) {}
+
     /// 数据版本（132c）：预取缓存更新后自增——loop_with poll 超时检测到变化即重绘。
     /// 133b：预览是否处于联网加载态——true 时 navui 按 150ms tick 重绘（spinner 动画）。
     fn loading(&self, _path: &[String], _sel: Option<&Item>) -> bool {
@@ -194,6 +197,10 @@ fn loop_with<S: NavSource>(
                 return None;
             }
         };
+        // 134b：光标到底 → 增量加载下一页（exhausted/inflight 由实现秒回）
+        if !entries.is_empty() && cursor + 1 >= entries.len() {
+            src.load_more();
+        }
         if entries.is_empty() {
             cursor = 0;
         } else if cursor >= entries.len() {

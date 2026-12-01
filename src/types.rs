@@ -117,6 +117,8 @@ pub struct Config {
     /// UI：阅读翻页模式（90/91）：right-left=左右渲染（默认）/ up-down=上下渲染
     /// key 搜索选书模式（99）：first=多结果默认取第 1 个（默认）/ pick=列出后输序号
     pub search_mode: String,
+    /// 134b（m265）：关键词搜索多结果默认走 TUI（@search:key 目录+增量加载+右栏 overview）
+    pub search_tui: bool,
     /// 134a（m277）：进度来源优先级 auto=谁更靠前用谁（默认）/ local=本地优先 / cloud=云端优先
     pub progress_source: String,
     /// UI：阅读视图默认模式（89）：normal=分栏（默认）/ zen=全屏四边框（TUI 内 z 临时切换）
@@ -230,6 +232,7 @@ impl Default for Config {
             ui_color: true,
             ui_help_examples: false,
             search_mode: "pick".into(),
+            search_tui: true,
             progress_source: "auto".into(),
             ui_view_mode: "normal".into(),
             ui_theme: "default".into(),

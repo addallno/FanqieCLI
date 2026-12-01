@@ -128,6 +128,7 @@ impl Config {
                         "ui_help_examples" => cfg.ui_help_examples = v != "false",
                         "status_book_style" => cfg.ui_status_book_style = v.into(),
                         "mode" => cfg.search_mode = v.into(),
+                        "tui" => cfg.search_tui = v != "false",
                         "source" => cfg.progress_source = v.into(),
                         "view_mode" => cfg.ui_view_mode = v.into(),
                         "gutter" => cfg.ui_gutter = v.parse().unwrap_or(1),
@@ -253,6 +254,9 @@ info_author_count = 20
 # key 搜索选书模式：first=多结果默认取第 1 个（默认）/ pick=列出结果后输入序号
 # 单次 -n <n> flag 优先级最高
 mode = first
+# true=关键词搜索多结果走 TUI 目录（@search:key，向下翻增量加载+右栏 overview）
+# false=回 search.mode 序号逻辑；-n 指定始终直选
+tui = true
 
 [progress]
 # 阅读进度来源优先级：auto=谁更靠前用谁（默认）/ local=本地优先 / cloud=云端优先
@@ -554,6 +558,9 @@ pub const KEYS: &[KeyEntry] = &[
     ("search.mode", "mode", "search", Kind::Str, |c| {
         c.search_mode.clone()
     }),
+    ("search.tui", "tui", "search", Kind::Bool, |c| {
+        c.search_tui.to_string()
+    }),
     ("progress.source", "source", "progress", Kind::Str, |c| {
         c.progress_source.clone()
     }),
@@ -649,6 +656,11 @@ const CONFIG_HELP: &[(&str, &str, &str)] = &[
         "search.mode",
         "key 搜索选书模式",
         "first=多结果默认取第 1 个 / pick=列出后输入序号，-n 优先",
+    ),
+    (
+        "search.tui",
+        "搜索结果 TUI 开关",
+        "true=多结果走 TUI 目录（默认）/ false=回 search.mode 序号逻辑",
     ),
     (
         "progress.source",
