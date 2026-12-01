@@ -99,6 +99,8 @@ struct Reader {
     scroll_edge: u32,
     /// 页尾空行数（103 ui.tail_blank）
     tail_blank: u16,
+    /// 132m⑧ 切章/冷启动加载中——顶框章题追加标记（旧帧先行，reload 覆盖）
+    loading: bool,
     /// 过渡动画帧数（103 ui.anim_frames，0=关）
     anim_frames: u16,
     /// 跨上章后落章尾（103⑥，reload 完成后消费）
@@ -184,6 +186,7 @@ impl Reader {
             gutter: 1,
             scroll_edge: 25,
             tail_blank: 1,
+            loading: false,
             anim_frames: 3,
             pending_end: false,
             full_redraw: false,
@@ -285,6 +288,7 @@ pub async fn run_local(path: &std::path::Path, range: Option<&str>, cfg: &Config
         .cloned()
         .collect();
     if chs.is_empty() {
+        crate::util::tui_session_release(); // 132l：先还终端，错误打在主屏
         eprintln!("  err 空范围");
         return;
     }
@@ -407,10 +411,12 @@ fn local_book(
             Some((parent.to_path_buf(), chs, title, file_name))
         }
         "epub" => {
+            crate::util::tui_session_release(); // 132l：先还终端，错误打在主屏
             eprintln!("  err epub 阅读开发中（132a-2 解析步；当前支持 txt）");
             None
         }
         _ => {
+            crate::util::tui_session_release(); // 132l：先还终端，错误打在主屏
             eprintln!("  err 不支持的文件类型 {ext}（支持 txt/epub）");
             None
         }
@@ -423,10 +429,19 @@ pub async fn run(book_id: &str, range: Option<&str>, cfg: &Config, title_hint: O
         return;
     }
     let api = Client::from_config(cfg, false);
+    // 132l：navui 交接的会话仍在 alt screen——底行给「获取目录…」过渡反馈
+    // （progress 被 TUI_ACTIVE 静默），reader 首帧整屏覆盖，无主屏闪现。
+    if crate::util::tui_session_held() {
+        let h = crossterm::terminal::size().map(|(_, h)| h).unwrap_or(24);
+        eprint!("\x1b[{h};1H\x1b[2K\x1b[2m  获取目录…\x1b[0m");
+        use std::io::Write;
+        let _ = std::io::stderr().flush();
+    }
     util::progress("获取目录");
     let all = match api.fetch_catalog(book_id).await {
         Ok(c) => c,
         Err(e) => {
+            crate::util::tui_session_release(); // 132l：先还终端，错误打在主屏
             util::clear_progress();
             eprintln!("  err {}", e);
             return;
@@ -439,6 +454,7 @@ pub async fn run(book_id: &str, range: Option<&str>, cfg: &Config, title_hint: O
         .cloned()
         .collect();
     if chs.is_empty() {
+        crate::util::tui_session_release(); // 132l：先还终端，错误打在主屏
         eprintln!("  err 空范围");
         return;
     }
@@ -480,13 +496,11 @@ pub async fn run(book_id: &str, range: Option<&str>, cfg: &Config, title_hint: O
 
 /// 终端 setup → 事件循环 → teardown（进度由调用方保存）。
 async fn event_loop(rd: &mut Reader, api: &Client) -> Result<(), String> {
-    let _tui = crate::util::TuiGuard::enter(); // 132m①：alt screen 期静默 stderr 进度/日志
-    enable_raw_mode().map_err(|e| e.to_string())?;
+    // 132l：acquire=复用 navui 交接的会话（无则新建 raw+alt+静默）；结束统一 release。
+    crate::util::tui_session_acquire()?;
     let mut out = std::io::stdout();
-    let _ = execute!(out, EnterAlternateScreen);
     let res = loop_with(rd, api, &mut out).await;
-    let _ = disable_raw_mode();
-    let _ = execute!(std::io::stdout(), LeaveAlternateScreen);
+    crate::util::tui_session_release();
     res
 }
 
@@ -503,45 +517,21 @@ fn scroll_lerp(old: u16, new: u16, k: u32, frames: u32) -> u16 {
     v.clamp(0, u16::MAX as i64) as u16
 }
 
-/// 翻页/滚动过渡帧循环（103⑮，克制）：anim_frames 帧 × 16ms，末帧落 new。
-/// 超过 2 屏的大跳（切章、G 等）直接单帧；anim_frames ≤1 由调用方跳过。
-/// 121（m0164）帧同步输出（DCS ?2026 synchronized output）：终端收完整帧
-/// 一次应用——消除 ratatui 行序 diff 造成的逐行刷新撕裂（水平滑动看起来
-/// 一行行刷、上下滚动上下不同步的多重割裂）；不支持的终端忽略该序列，安全降级。
-// 123（m0168）：同步段深度计数——xterm 系 2026 多为布尔开关，内层 ?2026l 会提前
-// 结束外层同步（clear+帧间显示中间态 → 切章闪一次）。只在最外层发一对 h/l，
-// 调用点零改动；嵌套调用（full 段内含动画帧 draw_frame）合并为单对。
-static SYNC_DEPTH: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-
-fn sync_begin(term: &mut Terminal<CrosstermBackend<&mut Stdout>>) {
-    use crossterm::QueueableCommand;
-    use std::io::Write;
-    if SYNC_DEPTH.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0 {
-        let _ = term
-            .backend_mut()
-            .queue(crossterm::terminal::BeginSynchronizedUpdate);
-        let _ = term.backend_mut().flush();
-    }
-}
-fn sync_end(term: &mut Terminal<CrosstermBackend<&mut Stdout>>) {
-    use crossterm::QueueableCommand;
-    use std::io::Write;
-    if SYNC_DEPTH.fetch_sub(1, std::sync::atomic::Ordering::SeqCst) == 1 {
-        let _ = term
-            .backend_mut()
-            .queue(crossterm::terminal::EndSynchronizedUpdate);
-        let _ = term.backend_mut().flush();
-    }
-}
+// 翻页/滚动过渡帧循环（103⑮，克制）：anim_frames 帧 × 16ms，末帧落 new；
+// 超过 2 屏的大跳（切章、G 等）直接单帧；anim_frames ≤1 由调用方跳过。
+// 121（m0164）帧同步输出（DCS ?2026 synchronized output）：终端收完整帧
+// 一次应用——消除 ratatui 行序 diff 造成的逐行刷新撕裂；不支持的终端忽略该序列。
+// 132m④⑦：深度计数+Begin/End 已抽 util（util::sync_begin → SyncGuard，Drop=End）——
+// RAII 防 `?` 提前 return 跳过 End 卡深度；navui 共用。
 
 /// 122① 整屏帧：draw（目录+框+正文一帧画完）包进同步输出对——原子显示。
 fn draw_frame(
     term: &mut Terminal<CrosstermBackend<&mut Stdout>>,
     rd: &mut Reader,
 ) -> Result<(), String> {
-    sync_begin(term);
+    let _sg = crate::util::sync_begin();
     term.draw(|f| draw(f, rd)).map_err(|e| e.to_string())?;
-    sync_end(term);
+    drop(_sg);
     Ok(())
 }
 
@@ -583,9 +573,9 @@ fn animate_scroll(
         }
     }
     rd.scroll = new;
-    sync_begin(term);
+    let _sg = crate::util::sync_begin();
     term.draw(|f| draw(f, rd)).map_err(|e| e.to_string())?;
-    sync_end(term);
+    drop(_sg);
     Ok(())
 }
 
@@ -685,7 +675,7 @@ fn animate_page_flip(
     for k in 1..frames {
         let frame_start = std::time::Instant::now();
         let off = flip_off(w, k, frames);
-        sync_begin(term);
+        let _sg = crate::util::sync_begin();
         term.draw(|f| {
             // 128 层级①数据层：底帧一次 clone_from（静态区与上帧一致 → diff 零输出）
             let buf = f.buffer_mut();
@@ -710,16 +700,16 @@ fn animate_page_flip(
             }
         })
         .map_err(|e| e.to_string())?;
-        sync_end(term);
+        drop(_sg);
         frame_sleep(frame_start);
         if input_pending() {
             break; // 130：有键排队——中断让位，末帧落 new
         }
     }
     rd.scroll = new;
-    sync_begin(term);
+    let _sg = crate::util::sync_begin();
     term.draw(|f| draw(f, rd)).map_err(|e| e.to_string())?;
-    sync_end(term);
+    drop(_sg);
     Ok(())
 }
 
@@ -734,10 +724,12 @@ async fn loop_with(rd: &mut Reader, api: &Client, out: &mut Stdout) -> Result<()
             // 124：正文未就绪先画骨架帧（目录+框+底框已就绪、正文区空）——
             // 冷启动 reload 同步下载正文可能数秒~数十秒，避免 alt screen 后
             // 长时间零输出（用户现场：底行空白/卡帧「尤其当冷启动时」）。
-            if rd.lines.is_empty() {
-                draw_frame(&mut term, rd)?;
-            }
+            // 132m⑧：loading 标记先亮——无条件先画一帧（冷启动=空正文骨架、
+            // 切章=旧正文+顶框「加载中」，取代旧帧静默停留）。
+            rd.loading = true;
+            draw_frame(&mut term, rd)?;
             reload(rd, api, width).await?;
+            rd.loading = false;
             rd.need_load = false;
             settle_pending(rd, height);
             // 107⑤：内容整章替换 → 强制全量重绘，清掉跨章前状态行残影
@@ -746,10 +738,13 @@ async fn loop_with(rd: &mut Reader, api: &Client, out: &mut Stdout) -> Result<()
         // 107⑤ 全量重绘先 clear；122① clear 与本帧包进同一同步输出段——
         // 目录+框+正文整屏原子显示，消除切章清屏闪烁（切章=目录高亮也变的整屏帧）。
         let full = std::mem::take(&mut rd.full_redraw);
-        if full {
-            sync_begin(&mut term);
+        let _full_sg = if full {
+            let g = crate::util::sync_begin();
             term.clear().map_err(|e| e.to_string())?;
-        }
+            Some(g)
+        } else {
+            None
+        };
         // 112③ 翻页/跨章 → 水平过渡（旧页移出+新页滑入）；滚动 → 103⑮ 垂直小步
         if let Some((old, dir)) = rd.flip_anim.take() {
             if rd.anim_frames > 1 && old != rd.scroll {
@@ -762,9 +757,7 @@ async fn loop_with(rd: &mut Reader, api: &Client, out: &mut Stdout) -> Result<()
         } else {
             draw_frame(&mut term, rd)?;
         }
-        if full {
-            sync_end(&mut term);
-        }
+        drop(_full_sg);
         shown = rd.scroll;
         let ev = event::read().map_err(|e| e.to_string())?;
         match ev {
@@ -776,7 +769,7 @@ async fn loop_with(rd: &mut Reader, api: &Client, out: &mut Stdout) -> Result<()
             Event::Key(k) if k.kind == KeyEventKind::Press => {
                 let act = on_key(k.code, rd, height);
                 if matches!(act, Action::OpenEditor) {
-                    open_editor(rd, &mut term)?;
+                    open_editor(rd)?;
                     continue;
                 }
                 if apply_action(act, rd, height) {
@@ -1372,10 +1365,7 @@ fn resolve_editor(cfg: &Config) -> Option<String> {
 
 /// 挂起 TUI → 外部编辑器只读打开当前章 → 恢复（87）。
 /// raw/备用屏的进出行用新 stdout 句柄（同 event_loop teardown 先例）。
-fn open_editor(
-    rd: &mut Reader,
-    term: &mut Terminal<CrosstermBackend<&mut Stdout>>,
-) -> Result<(), String> {
+fn open_editor(rd: &mut Reader) -> Result<(), String> {
     let Some(cmd) = rd.editor.clone() else {
         rd.msg = "未找到编辑器；可用 -e/--editor、config ui.editor 或 EDITOR 指定".into();
         return Ok(());
@@ -1391,7 +1381,8 @@ fn open_editor(
         .status();
     let _ = enable_raw_mode();
     let _ = execute!(std::io::stdout(), EnterAlternateScreen);
-    term.clear().map_err(|e| e.to_string())?;
+    // 132m⑥：清屏交给 loop 的 full 段（clear+整帧包同一同步段，消段外 clear 闪烁）
+    rd.full_redraw = true;
     match res {
         Ok(st) if st.success() => rd.msg = format!("已用 {bin} 打开 {}", path.display()),
         Ok(st) => rd.msg = format!("编辑器退出码 {}", st.code().unwrap_or(-1)),
@@ -1559,6 +1550,11 @@ fn draw_zen(f: &mut Frame, rd: &Reader) {
         .get(rd.cur)
         .map(|c| c.title.clone())
         .unwrap_or_default();
+    let ch_title = if rd.loading {
+        format!("{ch_title}  ⠹加载中…")
+    } else {
+        ch_title
+    };
     let block = Block::default()
         .borders(Borders::ALL)
         .border_style(util::fg_t(rd.theme.border).add_modifier(ratatui::style::Modifier::BOLD))
@@ -1821,6 +1817,12 @@ fn draw_content(f: &mut Frame, rd: &Reader, area: Rect) {
         .get(rd.cur)
         .map(|c| c.title.clone())
         .unwrap_or_default();
+    // 132m⑧：加载中标记（顶框章题尾，dim 色阶下仍可辨）
+    let ch_title = if rd.loading {
+        format!("{ch_title}  ⠹加载中…")
+    } else {
+        ch_title
+    };
     // 132p：底框状态行随焦点降权——非焦点（Tab 在目录）时整行叠 DIM，
     // 与正文 body_style 全 DIM 同步变暗；焦点回正文恢复原色（书名高亮/进度色保留）
     let status_line = {

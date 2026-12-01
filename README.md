@@ -41,18 +41,18 @@ fq --help                       # 全部命令
 
 ## 命令一览
 
-| 命令 | 别名 | 功能 |
-|------|------|------|
-| `search <关键词>` | | 搜索列表（`-D N` 顺带下载第 N 本） |
-| `info <section> [id]` | `i` | 书籍信息与个人数据（见下） |
-| `fetch book\|audio\|update\|tts …` | `f` | 获取组：正文 / 有声书 / 增量更新 / 文本转语音（原顶层四命令移入，`fq fetch <子> --help` 看用法） |
-| `view <id\|key>` | | TUI 阅读器：分栏目录+正文、段落光标高亮、翻页/切章/看图、zen 全屏、进度自动记忆（键位见「view TUI 快捷键」） |
-| `shelf <子命令>` | `s` | 书架管理（list/add/remove/move/download） |
-| `login [COOKIE]` | | 登录态（`--check`/`--clear`） |
-| `config <子命令>` | | 查看/修改配置（`get <键>`/`get --all`/`set`/`unset`/`init [--force]`） |
-| `serve` | | 本地 HTTP 服务（默认 127.0.0.1:18921） |
-| `api <路径>` | | 端点透传（`--list`/`-X`/`-q`/`--jq`） |
-| `version` | | 显示版本号 |
+| 命令 | 功能 |
+|------|------|
+| `search <关键词>` | 搜索列表（`-D N` 顺带下载第 N 本） |
+| `info <section> [id]` | 书籍信息与个人数据（见下） |
+| `fetch book\|audio\|update\|tts …` | 获取组：正文 / 有声书 / 增量更新 / 文本转语音（原顶层四命令移入，`fq fetch <子> --help` 看用法） |
+| `view <id\|key>` | TUI 阅读器：分栏目录+正文、段落光标高亮、翻页/切章/看图、zen 全屏、进度自动记忆（键位见「view TUI 快捷键」） |
+| `shelf <子命令>` | 书架管理（list/add/remove/move/download） |
+| `login [COOKIE]` | 登录态（`--check`/`--clear`） |
+| `config <子命令>` | 查看/修改配置（`get <键>`/`get --all`/`set`/`unset`/`init [--force]`） |
+| `serve` | 本地 HTTP 服务（默认 127.0.0.1:18921） |
+| `api <路径>` | 端点透传（`--list`/`-X`/`-q`/`--jq`） |
+| `version` | 显示版本号 |
 
 ## view TUI 快捷键
 

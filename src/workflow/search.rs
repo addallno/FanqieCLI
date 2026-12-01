@@ -303,7 +303,12 @@ pub async fn pick(
                     }
                 }
             } else if !std::io::stdin().is_terminal() {
-                eprintln!("  err 多个结果且非交互 · search.mode=first 或 -n <n> 可跳过选择");
+                // 132e：非 tty 回退 stdout——编号列表打到 stdout（可 pipe/留档），
+                // 再提示 -n / search.mode=first 重跑
+                println!("  {CYAN}{} 本{RST} · 非交互式终端", books.len());
+                println!();
+                print_list(&books);
+                eprintln!("  err 多个结果且非交互 · 用 -n <n> 指定序号，或 fq config set search.mode first");
                 return None;
             } else {
                 eprint!("\n  {DIM}输入序号 (1-{}, 0=取消): {RST}", books.len());

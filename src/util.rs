@@ -310,20 +310,53 @@ static ACTIVE_PB: std::sync::Mutex<Option<ProgressBar>> = std::sync::Mutex::new(
 static TUI_ACTIVE: AtomicBool = AtomicBool::new(false);
 
 /// TUI 会话守卫：进入 raw/alt screen 前持有（先停旧 spinner），Drop 恢复 stderr 输出。
-/// 置位点 = read::event_loop、navui::run（全局量：调用来自后台线程，调用方无法自知）。
-pub struct TuiGuard;
+/// 置位点 = util::tui_session_acquire（read::event_loop / navui::run 共用会话，132l 合并原 TuiGuard）。
+// 132l：TUI 会话交接——navui 选中 → reader 之间不退出 alt screen（消 R4 主屏闪现）。
+// keep=true 表示持有方是 Cmd::View（终到 reader）：navui 返回选中时保留会话；
+// 其他流（fq search 等）keep=false → navui 返回即 release，行为与旧一致。
+static TUI_SESSION: AtomicBool = AtomicBool::new(false);
+static TUI_KEEP: AtomicBool = AtomicBool::new(false);
 
-impl TuiGuard {
-    pub fn enter() -> Self {
-        stop_spinner();
-        TUI_ACTIVE.store(true, Ordering::SeqCst);
-        TuiGuard
-    }
+pub fn tui_session_keep(v: bool) {
+    TUI_KEEP.store(v, Ordering::SeqCst);
+}
+pub fn tui_session_keep_wanted() -> bool {
+    TUI_KEEP.load(Ordering::SeqCst)
+}
+pub fn tui_session_held() -> bool {
+    TUI_SESSION.load(Ordering::SeqCst)
 }
 
-impl Drop for TuiGuard {
-    fn drop(&mut self) {
+/// 进入（或复用）alt screen 会话：raw+alt+stderr 静默。已在会话内则 no-op。
+pub fn tui_session_acquire() -> Result<(), String> {
+    if TUI_SESSION.swap(true, Ordering::SeqCst) {
+        return Ok(()); // 已持有（navui 交接）——不重复 Enter，raw 保持
+    }
+    stop_spinner();
+    TUI_ACTIVE.store(true, Ordering::SeqCst);
+    if let Err(e) = crossterm::terminal::enable_raw_mode() {
+        TUI_SESSION.store(false, Ordering::SeqCst);
         TUI_ACTIVE.store(false, Ordering::SeqCst);
+        return Err(e.to_string());
+    }
+    if let Err(e) =
+        crossterm::execute!(std::io::stdout(), crossterm::terminal::EnterAlternateScreen)
+    {
+        let _ = crossterm::terminal::disable_raw_mode();
+        TUI_SESSION.store(false, Ordering::SeqCst);
+        TUI_ACTIVE.store(false, Ordering::SeqCst);
+        return Err(e.to_string());
+    }
+    Ok(())
+}
+
+/// 结束会话（未持有则 no-op）：disable raw + Leave alt + 解除 stderr 静默。
+pub fn tui_session_release() {
+    if TUI_SESSION.swap(false, Ordering::SeqCst) {
+        let _ = crossterm::terminal::disable_raw_mode();
+        let _ = crossterm::execute!(std::io::stdout(), crossterm::terminal::LeaveAlternateScreen);
+        TUI_ACTIVE.store(false, Ordering::SeqCst);
+        stop_spinner();
     }
 }
 
@@ -604,6 +637,37 @@ pub fn local_path(t: &str) -> Option<std::path::PathBuf> {
         std::path::PathBuf::from(s)
     };
     p.exists().then_some(p)
+}
+
+// 132m④⑦：同步输出（?2026）深度计数抽 util——read/navui 共用；RAII guard
+// 防 `?` 提前 return 跳过 End 卡深度（R5）。depth 0→1 发 Begin、1→0 发 End。
+static SYNC_DEPTH: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+pub struct SyncGuard;
+impl Drop for SyncGuard {
+    fn drop(&mut self) {
+        use std::io::Write;
+        if SYNC_DEPTH.fetch_sub(1, std::sync::atomic::Ordering::SeqCst) == 1 {
+            let _ = crossterm::execute!(
+                std::io::stdout(),
+                crossterm::terminal::EndSynchronizedUpdate
+            );
+            let _ = std::io::stdout().flush();
+        }
+    }
+}
+
+/// 进入同步段；用 `let _sg = sync_begin();` 绑定，drop（或显式 drop）时闭段。
+pub fn sync_begin() -> SyncGuard {
+    use std::io::Write;
+    if SYNC_DEPTH.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0 {
+        let _ = crossterm::execute!(
+            std::io::stdout(),
+            crossterm::terminal::BeginSynchronizedUpdate
+        );
+        let _ = std::io::stdout().flush();
+    }
+    SyncGuard
 }
 
 #[cfg(test)]

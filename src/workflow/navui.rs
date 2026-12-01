@@ -78,14 +78,16 @@ pub fn available() -> bool {
 /// 入口：从 path 起导航 → Some(选中 Leaf) / None（取消或错误）。
 /// 调用方负责先拉好数据、选定主题（网络等待在 UI 之前完成，进 UI 即有数据）。
 pub fn run<S: NavSource>(src: &S, path: &[String], th: &crate::theme::ThemeColors) -> Option<Item> {
-    use crossterm::{execute, terminal};
-    let _tui = crate::util::TuiGuard::enter(); // 132m①：navui 预取线程的 API 进度不得进托管行
-    terminal::enable_raw_mode().ok()?;
-    let mut out = std::io::stdout();
-    let _ = execute!(out, terminal::EnterAlternateScreen);
+    // 132l：会话 acquire（raw+alt+stderr 静默，132m① 合并）——重复进入为 no-op。
+    // 返回选中且持有方是 Cmd::View → 保留会话交 reader（不退 alt，消主屏闪现）；
+    // 取消/错误/非 View 流 → 当场 release。
+    if crate::util::tui_session_acquire().is_err() {
+        return None;
+    }
     let res = loop_with(src, path.to_vec(), th);
-    let _ = terminal::disable_raw_mode();
-    let _ = execute!(std::io::stdout(), terminal::LeaveAlternateScreen);
+    if !(res.is_some() && crate::util::tui_session_keep_wanted()) {
+        crate::util::tui_session_release();
+    }
     res
 }
 
@@ -105,6 +107,7 @@ fn loop_with<S: NavSource>(
         let entries = match src.entries(&path) {
             Ok(e) => e,
             Err(e) => {
+                crate::util::tui_session_release(); // 132l：还终端再打错误（防丢进 alt 屏）
                 eprintln!("  err {e}");
                 return None;
             }
@@ -114,12 +117,15 @@ fn loop_with<S: NavSource>(
         } else if cursor >= entries.len() {
             cursor = entries.len() - 1;
         }
+        // 132m④：帧包同步输出（util::sync_begin → Drop 发 End，防裂行）
+        let _sg = crate::util::sync_begin();
         if term
             .draw(|f| draw(f, &entries, cursor, offset, &path, src, th, show_help))
             .is_err()
         {
             return None;
         }
+        drop(_sg);
         // 光标进窗后回写 offset（下次 draw 保持可见）
         // 132j：无顶行，可视列表高 = H - 帮助行(0/1) - 上下边框 2
         let view = term

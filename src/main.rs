@@ -1180,7 +1180,23 @@ async fn main() {
         render_sub_help(&path, cfg.ui_help_examples);
         return;
     }
-    let cli = Cli::from_arg_matches(&cmd.get_matches()).unwrap_or_else(|e| e.exit());
+    // 132o：clap MissingSubcommand 错误的 [subcommands: …] 列表含别名（不可配置）——
+    // 拦截后自渲染：主名列表（与「未知命令」同源 TOP_GROUPS）+ 我们的用法行
+    let matches = match cmd.try_get_matches() {
+        Ok(m) => m,
+        Err(e) if e.kind() == clap::error::ErrorKind::MissingSubcommand => {
+            eprintln!("  err 缺少子命令");
+            let all: Vec<&str> = TOP_GROUPS
+                .iter()
+                .flat_map(|(_, subs)| subs.iter().copied())
+                .collect();
+            eprintln!("  可用命令: {}", all.join(", "));
+            eprintln!("  用法: fq <Subcommand(s)> [Option(s)]");
+            std::process::exit(2);
+        }
+        Err(e) => e.exit(),
+    };
+    let cli = Cli::from_arg_matches(&matches).unwrap_or_else(|e| e.exit());
     cfg.apply_cli_overrides(
         cli.search_url.as_deref(),
         cli.catalog_url.as_deref(),
@@ -1308,16 +1324,22 @@ async fn main() {
             if let Some(e) = editor {
                 cfg.ui_editor = e;
             }
+            // 132l：View 流终到 reader——navui 选中后保留 alt 会话交接（消主屏闪现）；
+            // 所有出口统一 release 兜底（run 内早退也已各自 release）。
+            crate::util::tui_session_keep(true);
             // 132a（m0401 ①②）：本地路径（文件/目录/~）→ 本地书源
             if let Some(p) = crate::util::local_path(&book_id) {
                 workflow::read::run_local(&p, range.as_deref(), &cfg).await;
+                crate::util::tui_session_release();
                 return;
             }
             let Some((id, title_hint)) = resolve_book_id(book_id, &cfg, verbose, pick.nth).await
             else {
+                crate::util::tui_session_release();
                 return;
             };
             workflow::read::run(&id, range.as_deref(), &cfg, title_hint.as_deref()).await;
+            crate::util::tui_session_release();
         }
         Cmd::Login {
             cookie,
