@@ -335,3 +335,20 @@
 
 
 133f. **📦 二进制获取规则（m141 用户拍板）** — 用户原话「如果只是要用二进制的话，我希望你以后从GitHub上拉取。或者你在cargo clean也就是发版之前先备份一份二进制。」——两选一已并入 AGENTS 发版链：`cargo clean` 前 `cp target/debug/fq ~/.cache/fq-bin.bak-<tag>`；否则用时从 GitHub release 拉（`gh release download -p fq-<arch>-linux-musl --clobber`）。**规则已写入 AGENTS.md 发版链（2026-12-02），本条即规则本体。**`[x]` ✅v0.48.1
+
+
+134a. **☁️ 进度取更靠前者（m265 用户拍板「3.」）** — 原话「谁的进度更靠前，选择谁。」——133d/133e 现状=本地优先云端兜底（标注来源）；改：本地 read_get 与云端 cloud_read_progress **都取章序比较，更靠前（章序小）者胜**（同 item 任取；定位失败用云端 read_progress 数值）。影响点=shelf overview 进度行 + reader 起始章回填（133e 的 run 起始逻辑）。**m277 追加：优先级可通过 config 设置**（如 `progress.source = auto|local|cloud`，auto=更靠前规则、local=本地强制优先、cloud=云端强制优先；config.rs 校验+默认 auto）。验收：构造本地落后/超前两 case 单测 + config 三值切换实测起始章 + shelf overview 进度行同源。**完成（2026-12-02）**：types.rs `progress_source`（默认 auto）+ config.rs 解析/validate 三值/KEYS/CONFIG_HELP 说明行/DEFAULT_INI `[progress]` 节；read.rs `apply_progress_restore(..., source)`——auto=章序大者（领先）胜、local=本地定位成功即压制、cloud=云端压制（失败互为 fallback），同章用本地 scroll，返回值改义=任一方恢复成功（调用处忽略）；account.rs shelf_overview 同三模式（双方 item 经一次 catalog 定位取舍，标注本地/云端）。单测 progress_restore_priority 补 local/cloud/auto 领先三 case。CLI 实测：set/get cloud|auto、set bogus→ok+「配置警告 progress.source 非法」且运行时落 auto 分支（安全降级）、get 详情含说明行。97 passed + clippy 0。`[x]` ✅v0.48.2
+
+134b. **🔍 search TUI 化：@search:key 目录 + 增量加载 + 右栏 overview（m265 用户拍板「2.」）** — 原话全文：「fq s key 或者其他通过key搜索的方式,可通过config配置是否使用tui的方式展示搜索结果,默认使用，然后打开的目录就显示为@search:key, 目录是搜索得到的书籍,当我在目录向下翻时，它会自动往前加载其他的搜索结果。然后另一边是对这本书的预览。就是类似overview。但是需要tui的排版。」——① config 键（如 search.tui，默认开）控制关键词搜索走 TUI；② navui path 前缀 `@search:<key>`：entries=搜索结果书列表（**向下翻到底自动 offset 增量加载下一页**）；③ 右栏=选中书 overview（复用 133d shelf_overview 排版/数据源）；④ `fq s <key>` 等关键词入口统一。与 133d/131 复用 NavSource。验收：pty 翻页触发第二页加载、@search:crumb、右栏 overview。`[ ]`
+
+134c. **🎨 TUI 分色方案调查与落地（m265 用户）** — 原话「我需要你调查配色方案，目前你对这个UI并没有设置颜色的配置。比如在info中，我们设置了作者，书籍，ID简介，目录，评论等这些的分别的color，但是这个UI中没有。」——调查 info.rs 各 section 的 color（作者/书籍/ID/简介/目录/评论 各自色），把同套分色应用到 navui/search/shelf 预览排版（段标题色、值色、分隔 dim）。产出：色表（section→color）+ 预览渲染用色。验收：pty 预览段头 SGR 断言各段不同色。`[ ]`
+
+134d. **📐 目录/正文宽度比可调 + 宽高比缩放（m265 用户，132i 未竟+reader 侧缺失）** — 原话「当进入reader时的normal mode,其目录与正文的宽度比是可调的。它随终端改变而改变，并且在不同的终端宽高比下，可能需要选择不同的缩放方式, 这个你没有实现，而且现在对于navUI也要这么应用」——① reader normal mode 目录宽随终端宽高比分档缩放（132i nav_w 只做了 navui，reader 侧没做）；② navui 同款分档；③ 宽度比可调=config/键位。验收：pty 多尺寸（80×24/120×40/宽屏）两栏宽度断言。`[ ]`
+
+134e. **🏗️ 从 reader normal mode 剥离共享两栏 TUI 渲染层（m265 用户方向拍板，131 重定义）** — 原话「normal mode的tui就会变得和navive UI长得几乎一样。所以实际上你可以通过从reader normal mode ui当中剥离的方式来获得更好的显示效果和更高的质量以及更快的速度。我发现你自从开始做navUI之后,整体审美都变差了。」——方向反转：不是 navui 套场景，而是**把 reader normal mode 的两栏布局/边框/标题/高亮/排版抽成共享渲染层**，navui/search/shelf 预览全部改用它（审美=reader 同款、质量更高、复用更快）。131 的「等指令」由此拍板：场景适配器仍走 NavSource，渲染体换成共享层。验收：navui 与 reader normal 并排视觉一致（边框/标题/高亮同款字节模式）、场景全过。`[ ]`
+
+134f. **🎨 审美返修（m265「整体审美都变差了」）** — 随 134e 落地后整体走查 navui/search/shelf 三屏：间距、段落节奏、图标一致性、色阶层次（134c），以 reader normal 为基准。`[ ]`
+
+134g. **🌈 help/报错颜色回归 + 细节走查（m267 用户）** — 原话「对于之前的报错或者对help信息的整改，你也需要重新加上颜色，比如error它有红色。你真的在做这个UI之后，很多地方的细节你都忘记了，比如说色彩,高亮,留白这些」——① 报错路径恢复颜色（err 红色 RED、提示 dim、成功绿——查 util 颜色常量在 eprintln 的覆盖，132 批可能为 TUI 门控误伤非 TUI 场景）；② help 渲染（render_top_help/render_sub_help）恢复分段色（段名高亮/占位 cyan/描述 dim 分层）；③ 全局细节走查：色彩/高亮/留白（非 TUI 输出与 TUI 预览都查）。验收：`fq --help` 与 `fq serach`（typo）raw 含预期 SGR、grep 无裸 err 行。`[ ]`
+
+134h. **📜 help 规范增补（m275 用户，134g 细化）** — 原话两规则：①「对于已有上级的命令，并且在上级当中已经有对这个命令的简要描述，那么在对这个命令的详细帮助当中，就不要显示它的简短描述，比如这里的书架管理\n 这一块它就不用显示」——子命令 help（render_sub_help）顶部不再重复父级对本命令的简短描述；②「简短描述不必反映你整个这个命令或者选项的行为逻辑，只需要描述它的动作和对象」长度适中——例：list「获取书架列表」、add「把书籍添加到书架中」（既不 list 式长篇也不 add 式口语「加书」）。**m279 追加：简短描述里不出现冒号/括号**（原话「不要有冒号括号这种东西来更进一步的阐释它，这需要在详细说明中阐明它的行为逻辑，而非在简短说明中」）——如 `add 加书：<参数细节>` 冒号后行为逻辑全部挪 long_about 详细说明，简短描述只留「把书籍添加到书架中」式纯动作句。全量改写子命令简短描述。验收：`fq shelf help` 无「书架管理」段、简短描述行 grep 无 `[:：]` 无括号；抽样 list/add 描述=动作+对象句式。`[ ]`

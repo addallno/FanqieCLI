@@ -251,28 +251,56 @@ fn resolve_title(detail: Option<&str>, hint: Option<&str>, id: &str) -> String {
 
 /// 106 读方向：进度恢复。云端 item_id 定章（权威），同章沿用本地 scroll；
 /// 云端无匹配/为空 → 回退本地 item_id+scroll。返回是否采用云端。
+/// 134a：按 progress.source 恢复起始位置；返回=是否恢复成功（任一方命中）。
 fn apply_progress_restore(
     rd: &mut Reader,
     cloud: Option<&str>,
     local: Option<&store::ReadPos>,
+    source: &str,
 ) -> bool {
-    if let Some(item) = cloud {
-        if let Some(i) = rd.chs.iter().position(|c| c.item_id == item) {
-            rd.cur = i;
-            rd.scroll = match local {
-                Some(p) if p.item_id == item => p.scroll.min(u16::MAX as usize) as u16,
-                _ => 0,
-            };
-            return true;
+    // 134a（m265/m277）：source=progress.source——
+    // auto=谁更靠前（领先=章序大）用谁；local=本地优先（仅本地缺失才落云端）；
+    // cloud=云端优先（仅云端缺失才落本地）；同章用本地 scroll（更细）。
+    let ci0 = cloud.and_then(|it| rd.chs.iter().position(|c| c.item_id == it));
+    let li0 = local.and_then(|p| rd.chs.iter().position(|c| c.item_id == p.item_id));
+    let pick_local_first = matches!(source, "local");
+    let pick_cloud_first = matches!(source, "cloud");
+    let (ci, li) = match source {
+        // 强制模式：强制方定位成功时压制另一方（失败仍 fallback）
+        _ if pick_local_first && li0.is_some() => (None, li0),
+        _ if pick_cloud_first && ci0.is_some() => (ci0, None),
+        _ => (ci0, li0),
+    };
+    let _ = pick_local_first; // 语义见上 match
+    match (ci, li) {
+        (Some(c), Some(l)) if l >= c => {
+            // 本地领先或同章 → 本地（带 scroll）
+            rd.cur = l;
+            rd.scroll = local
+                .map(|p| p.scroll.min(u16::MAX as usize) as u16)
+                .unwrap_or(0);
+            true
         }
-    }
-    if let Some(p) = local {
-        if let Some(i) = rd.chs.iter().position(|c| c.item_id == p.item_id) {
-            rd.cur = i;
-            rd.scroll = p.scroll.min(u16::MAX as usize) as u16;
+        (Some(c), Some(_)) => {
+            // 云端领先 → 云端（无章内 scroll）
+            rd.cur = c;
+            rd.scroll = 0;
+            true
         }
+        (Some(c), None) => {
+            rd.cur = c;
+            rd.scroll = 0;
+            true
+        }
+        (None, Some(l)) => {
+            rd.cur = l;
+            rd.scroll = local
+                .map(|p| p.scroll.min(u16::MAX as usize) as u16)
+                .unwrap_or(0);
+            true
+        }
+        (None, None) => false,
     }
-    false
 }
 
 /// 132a（m0401①②+m0413⑨）：本地书源阅读。
@@ -518,7 +546,12 @@ pub async fn run(book_id: &str, range: Option<&str>, cfg: &Config, title_hint: O
     let cloud = crate::workflow::account::cloud_read_progress(book_id)
         .await
         .map(|(item, _)| item);
-    apply_progress_restore(&mut rd, cloud.as_deref(), local.as_ref());
+    apply_progress_restore(
+        &mut rd,
+        cloud.as_deref(),
+        local.as_ref(),
+        &cfg.progress_source,
+    );
     rd.sel = rd.cur;
     rd.need_load = true;
     if let Err(e) = event_loop(&mut rd, &api).await {
@@ -3371,24 +3404,66 @@ mod tests {
         };
         // 云端同章 → 定章 + 本地 scroll 沿用
         let mut rd = Reader::new("t".into(), chs());
-        assert!(apply_progress_restore(&mut rd, Some("a"), Some(&local)));
+        assert!(apply_progress_restore(
+            &mut rd,
+            Some("a"),
+            Some(&local),
+            "auto"
+        ));
         assert_eq!((rd.cur, rd.scroll), (0, 7), "同章用本地 scroll");
         // 云端异章 → 换章 + scroll=0（本地 scroll 属别章）
         let mut rd = Reader::new("t".into(), chs());
-        assert!(apply_progress_restore(&mut rd, Some("c"), Some(&local)));
+        assert!(apply_progress_restore(
+            &mut rd,
+            Some("c"),
+            Some(&local),
+            "auto"
+        ));
         assert_eq!((rd.cur, rd.scroll), (2, 0), "异章 scroll 归零");
         // 云端 item 不在目录 → 回退本地
         let mut rd = Reader::new("t".into(), chs());
-        assert!(!apply_progress_restore(&mut rd, Some("zzz"), Some(&local)));
+        assert!(apply_progress_restore(
+            &mut rd,
+            Some("zzz"),
+            Some(&local),
+            "auto"
+        ));
         assert_eq!((rd.cur, rd.scroll), (0, 7), "云端失配回退本地");
         // 云端无（未登录/失败）→ 回退本地
         let mut rd = Reader::new("t".into(), chs());
-        assert!(!apply_progress_restore(&mut rd, None, Some(&local)));
+        assert!(apply_progress_restore(&mut rd, None, Some(&local), "auto"));
         assert_eq!((rd.cur, rd.scroll), (0, 7), "云端缺省回退本地");
+        // 134a 强制模式：local=本地压制云端（本地 a落第1章带 scroll）
+        let mut rd = Reader::new("t".into(), chs());
+        assert!(apply_progress_restore(
+            &mut rd,
+            Some("c"),
+            Some(&local),
+            "local"
+        ));
+        assert_eq!((rd.cur, rd.scroll), (0, 7), "local 模式本地优先");
+        // cloud=云端压制本地（云端 c 落第3章）
+        let mut rd = Reader::new("t".into(), chs());
+        assert!(apply_progress_restore(
+            &mut rd,
+            Some("c"),
+            Some(&local),
+            "cloud"
+        ));
+        assert_eq!((rd.cur, rd.scroll), (2, 0), "cloud 模式云端优先");
+        // auto 靠前=领先：云端 c(2) 比本地 a(0) 领先 → 云端
+        let mut rd = Reader::new("t".into(), chs());
+        assert!(apply_progress_restore(
+            &mut rd,
+            Some("c"),
+            Some(&local),
+            "auto"
+        ));
+        assert_eq!(rd.cur, 2, "auto 取靠前（领先）");
         // 双无 → 保持初始
         let mut rd = Reader::new("t".into(), chs());
         mk(&mut rd);
-        assert!(!apply_progress_restore(&mut rd, None, None));
+        assert!(!apply_progress_restore(&mut rd, None, None, "auto"));
         assert_eq!((rd.cur, rd.scroll), (0, 0));
     }
 

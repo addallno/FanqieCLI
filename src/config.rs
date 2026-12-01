@@ -128,6 +128,7 @@ impl Config {
                         "ui_help_examples" => cfg.ui_help_examples = v != "false",
                         "status_book_style" => cfg.ui_status_book_style = v.into(),
                         "mode" => cfg.search_mode = v.into(),
+                        "source" => cfg.progress_source = v.into(),
                         "view_mode" => cfg.ui_view_mode = v.into(),
                         "gutter" => cfg.ui_gutter = v.parse().unwrap_or(1),
                         "scroll_edge" => cfg.ui_scroll_edge = v.parse().unwrap_or(25),
@@ -252,6 +253,10 @@ info_author_count = 20
 # 单次 -n <n> flag 优先级最高
 mode = first
 
+[progress]
+# 阅读进度来源优先级：auto=谁更靠前用谁（默认）/ local=本地优先 / cloud=云端优先
+source = auto
+
 [ui]
 # 评论/摘要/相关书作者名截断字数，0=不截断
 ui_clip_len = 40
@@ -333,6 +338,15 @@ status =
             issues.push(format!(
                 "search.mode 非法: {}（可用 first/pick）",
                 self.search_mode
+            ));
+        }
+        if self.progress_source != "auto"
+            && self.progress_source != "local"
+            && self.progress_source != "cloud"
+        {
+            issues.push(format!(
+                "progress.source 非法: {}（可用 auto/local/cloud）",
+                self.progress_source
             ));
         }
         if self.catalog_urls.is_empty() {
@@ -537,6 +551,9 @@ pub const KEYS: &[KeyEntry] = &[
     ("search.mode", "mode", "search", Kind::Str, |c| {
         c.search_mode.clone()
     }),
+    ("progress.source", "source", "progress", Kind::Str, |c| {
+        c.progress_source.clone()
+    }),
     ("ui.view_mode", "view_mode", "ui", Kind::Str, |c| {
         c.ui_view_mode.clone()
     }),
@@ -626,6 +643,11 @@ const CONFIG_HELP: &[(&str, &str, &str)] = &[
         "search.mode",
         "key 搜索选书模式",
         "first=多结果默认取第 1 个 / pick=列出后输入序号，-n 优先",
+    ),
+    (
+        "progress.source",
+        "进度来源优先级",
+        "auto=谁更靠前用谁 / local=本地优先 / cloud=云端优先",
     ),
     ("ui.view_mode", "视图默认模式", "normal=分栏 / zen=全屏四边框；view TUI 内 z 临时切换当次"),
     ("ui.gutter", "正文内边距", "正文/zen/help 距框空格数 1-2，该键默认 1，左右对称"),
