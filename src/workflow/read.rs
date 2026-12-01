@@ -113,6 +113,8 @@ struct Reader {
     chapter_cache: std::sync::Arc<std::sync::Mutex<std::collections::HashMap<String, String>>>,
     /// 132a 本地书源：Some=章文本所在本地目录（item_id=文件名），None=网络书
     local: Option<std::path::PathBuf>,
+    /// 132a-2 epub：内存章源（item_id="1".."N" 下标），Some 时 reload 免目录免网络
+    local_mem: Option<Vec<String>>,
     /// 112① 底框书名样式（ui.status_book_style 复合规格，启动解析一次）
     status_book_style: ratatui::style::Style,
     /// 112③ 水平翻页动画挂起：(旧 scroll, 方向±1)——PageFlip/跨章时记，loop 消费
@@ -178,6 +180,7 @@ impl Reader {
                 std::collections::HashMap::new(),
             )),
             local: None,
+            local_mem: None,
             status_book_style: ratatui::style::Style::default(),
             flip_anim: None,
             help_shown: false,
@@ -273,13 +276,13 @@ fn apply_progress_restore(
 /// - 文件 txt → 父目录即书（章=父目录 txt；有 info.list 优先 info.list 章表）
 /// - 目录含 info.list → 当书打开
 /// - 普通目录 → navui 文件浏览（选中再递归）
-/// - epub → 报「开发中」（132a-2 解析步）；进度本地不入 store
+/// - epub → read_book 解析进内存章源（132a-2）；进度本地不入 store
 pub async fn run_local(path: &std::path::Path, range: Option<&str>, cfg: &Config) {
     if !std::io::stdout().is_terminal() {
         eprintln!("  err read 需要交互式终端");
         return;
     }
-    let Some((dir, chs, title, start_item)) = local_book(path, cfg) else {
+    let Some((dir, chs, title, start_item, mem)) = local_book(path, cfg) else {
         return;
     };
     let r = range.and_then(ChapterRange::parse);
@@ -297,7 +300,8 @@ pub async fn run_local(path: &std::path::Path, range: Option<&str>, cfg: &Config
         .position(|c| c.item_id == start_item)
         .unwrap_or(0);
     let mut rd = Reader::new(title, chs);
-    rd.local = Some(dir);
+    rd.local = dir;
+    rd.local_mem = mem;
     apply_startup_modes(&mut rd, cfg);
     rd.theme = crate::theme::resolve(&cfg.ui_theme, &cfg.theme_override());
     rd.gutter = cfg.ui_gutter.min(4) as u16;
@@ -316,10 +320,16 @@ pub async fn run_local(path: &std::path::Path, range: Option<&str>, cfg: &Config
 
 /// 本地路径 → (章文件所在目录, 章列表, 书名, 起始 item_id)。
 /// 普通目录进文件浏览循环（选中递归本函数）；Cancel/非终端 → None。
-fn local_book(
-    path: &std::path::Path,
-    cfg: &Config,
-) -> Option<(std::path::PathBuf, Vec<Chapter>, String, String)> {
+/// 本地书源解析结果：(章文件目录, 章列表, 书名, 起始 item, epub 内存章源)
+type LocalBook = (
+    Option<std::path::PathBuf>,
+    Vec<Chapter>,
+    String,
+    String,
+    Option<Vec<String>>,
+);
+
+fn local_book(path: &std::path::Path, cfg: &Config) -> Option<LocalBook> {
     if path.is_dir() {
         // 书目录（info.list）优先——Finder .app 语义（m0401②）
         if let Ok((_, book_title, _fmt, chs0)) = crate::download::read_info_list(path) {
@@ -339,7 +349,7 @@ fn local_book(
                     .map(|s| s.to_string_lossy().into_owned())
                     .unwrap_or_default();
             }
-            return Some((path.to_path_buf(), chs, title, start));
+            return Some((Some(path.to_path_buf()), chs, title, start, None));
         }
         // 普通目录 → 文件浏览
         if !crate::workflow::navui::available() {
@@ -386,7 +396,7 @@ fn local_book(
                         .map(|s| s.to_string_lossy().into_owned())
                         .unwrap_or_default();
                 }
-                return Some((parent.to_path_buf(), chs, title, start));
+                return Some((Some(parent.to_path_buf()), chs, title, start, None));
             }
             let mut names: Vec<String> = std::fs::read_dir(parent)
                 .ok()?
@@ -408,13 +418,37 @@ fn local_book(
                 .file_name()
                 .map(|s| s.to_string_lossy().into_owned())
                 .unwrap_or_default();
-            Some((parent.to_path_buf(), chs, title, file_name))
+            Some((Some(parent.to_path_buf()), chs, title, file_name, None))
         }
-        "epub" => {
-            crate::util::tui_session_release(); // 132l：先还终端，错误打在主屏
-            eprintln!("  err epub 阅读开发中（132a-2 解析步；当前支持 txt）");
-            None
-        }
+        "epub" => match crate::epub::read_book(path) {
+            // 132a-2：zip+OPF/nav 解析 → 内存章源（免解压、免网络）
+            Ok(bk) => {
+                let mem: Vec<String> = bk.chapters.iter().map(|(_, b)| b.clone()).collect();
+                let chs: Vec<Chapter> = bk
+                    .chapters
+                    .iter()
+                    .enumerate()
+                    .map(|(i, (t, _))| Chapter {
+                        index: i + 1,
+                        item_id: (i + 1).to_string(),
+                        title: t.clone(),
+                    })
+                    .collect();
+                let title = if bk.title.is_empty() {
+                    path.file_stem()
+                        .map(|s| s.to_string_lossy().into_owned())
+                        .unwrap_or_default()
+                } else {
+                    bk.title
+                };
+                Some((None, chs, title, "1".into(), Some(mem)))
+            }
+            Err(e) => {
+                crate::util::tui_session_release(); // 132l：先还终端，错误打在主屏
+                eprintln!("  err epub 解析失败：{e}");
+                None
+            }
+        },
         _ => {
             crate::util::tui_session_release(); // 132l：先还终端，错误打在主屏
             eprintln!("  err 不支持的文件类型 {ext}（支持 txt/epub）");
@@ -1022,6 +1056,23 @@ fn prefetch_neighbors(rd: &Reader, api: &Client) {
 async fn reload(rd: &mut Reader, api: &Client, width: u16) -> Result<(), String> {
     let item = rd.chs[rd.cur].item_id.clone();
     // 132a 本地书源：父目录+item 即章文件，直读零网络（不预取）
+    if let Some(mem) = rd.local_mem.clone() {
+        // 132a-2 epub 内存章源：item_id="1".."N" → 下标
+        let idx: usize = item.parse().map_err(|_| format!("坏章号 {item}"))?;
+        let text = mem
+            .get(idx.checked_sub(1).ok_or("章号 0")?)
+            .cloned()
+            .ok_or_else(|| format!("章 {item} 越界（共 {} 章）", mem.len()))?;
+        rd.raw = text;
+        let (lines, imgs) = wrap_with_imgs(&rd.raw, rd.content_width(width));
+        rd.lines = lines;
+        rd.imgs = imgs;
+        rd.cursor = 0;
+        rebuild_paras(rd);
+        align_cursor_to_view(rd);
+        rd.msg.clear();
+        return Ok(());
+    }
     if let Some(dir) = rd.local.clone() {
         let text =
             std::fs::read_to_string(dir.join(&item)).map_err(|e| format!("读 {item}: {e}"))?;
