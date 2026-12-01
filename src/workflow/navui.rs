@@ -5,7 +5,8 @@
 
 use crate::util::{RED, RST};
 use ratatui::layout::{Constraint, Direction, Layout};
-use ratatui::style::Style;
+use ratatui::style::{Color, Modifier, Style};
+use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, List, ListItem, ListState, Paragraph};
 use ratatui::Frame;
 use std::io::IsTerminal;
@@ -15,6 +16,81 @@ use std::io::IsTerminal;
 pub enum Item {
     Dir(String),
     Leaf { name: String, value: String },
+}
+
+/// 134c（m265 配色调查落地）：预览段式解析上色——info.rs 同款语义分色。
+/// 约定（与各 NavSource::preview 输出对齐）：
+/// - 首个非空行=标题（书名/面包屑/组名）→ CYAN+BOLD
+/// - 无缩进且后随「两空格缩进行」=段头 → CYAN+BOLD
+/// - 两空格缩进=值 → 按段头语义色：作者 MAGENTA / 热度 YELLOW / 简介 DIM /
+///   进度·目录·书名 CYAN / 书评 content（user 细分后续 134f）
+/// - 纯数字长 id 行 → BLUE；`Enter …`/spinner 提示行 → DIM；其余 → th.content
+pub(crate) fn preview_lines(text: &str, th: &crate::theme::ThemeColors) -> Vec<Line<'static>> {
+    let lines: Vec<&str> = text.lines().collect();
+    let mut out: Vec<Line<'static>> = Vec::new();
+    let mut header = String::new();
+    let mut seen_first = false;
+    for (i, l) in lines.iter().enumerate() {
+        if l.trim().is_empty() {
+            out.push(Line::default());
+            continue;
+        }
+        let is_value = l.starts_with("  ") && !l.trim_start().is_empty();
+        if is_value {
+            let v = l.trim_start();
+            let st = match header.as_str() {
+                "作者" => Style::default().fg(Color::Magenta),
+                "热度" => Style::default().fg(Color::Yellow),
+                "简介" => Style::default().fg(Color::DarkGray),
+                "进度" | "目录" | "书名" | "标题" => Style::default().fg(Color::Cyan),
+                _ => Style::default().fg(th.content),
+            };
+            out.push(Line::from(Span::styled(v.to_string(), st)));
+            continue;
+        }
+        let trimmed = l.trim();
+        // 段头判定：无缩进 + 下一行是值行
+        let next_is_value = lines
+            .get(i + 1)
+            .is_some_and(|n| n.starts_with("  ") && !n.trim().is_empty());
+        if next_is_value {
+            header = trimmed.to_string();
+            out.push(Line::from(Span::styled(
+                l.to_string(),
+                Style::default()
+                    .fg(Color::Cyan)
+                    .add_modifier(Modifier::BOLD),
+            )));
+            continue;
+        }
+        if !seen_first {
+            seen_first = true;
+            out.push(Line::from(Span::styled(
+                l.to_string(),
+                Style::default()
+                    .fg(Color::Cyan)
+                    .add_modifier(Modifier::BOLD),
+            )));
+            continue;
+        }
+        if trimmed.chars().all(|c| c.is_ascii_digit()) && trimmed.len() >= 10 {
+            out.push(Line::from(Span::styled(
+                trimmed.to_string(),
+                Style::default().fg(Color::Blue),
+            )));
+        } else if trimmed.starts_with("Enter ") || trimmed.ends_with("加载中…") {
+            out.push(Line::from(Span::styled(
+                trimmed.to_string(),
+                Style::default().fg(Color::DarkGray),
+            )));
+        } else {
+            out.push(Line::from(Span::styled(
+                trimmed.to_string(),
+                Style::default().fg(th.content),
+            )));
+        }
+    }
+    out
 }
 
 /// 可导航数据源：树 + 面包屑 + 预览（调用方实现，UI 不关心数据域）。
@@ -283,25 +359,116 @@ fn draw<S: NavSource>(
     f.render_stateful_widget(list, left, &mut st);
     // 右栏预览
     if let Some(rp) = right {
-        let pv = Paragraph::new(src.preview(path, entries.get(cursor)))
-            .style(Style::default().fg(th.content))
-            .block(
-                Block::default()
-                    .borders(Borders::ALL)
-                    .border_style(
-                        Style::default()
-                            .fg(th.border)
-                            .add_modifier(ratatui::style::Modifier::BOLD),
-                    )
-                    .title(sel_title)
-                    .title_style(crate::util::rev(th.title)),
-            );
+        let pv = Paragraph::new(preview_lines(&src.preview(path, entries.get(cursor)), th)).block(
+            Block::default()
+                .borders(Borders::ALL)
+                .border_style(
+                    Style::default()
+                        .fg(th.border)
+                        .add_modifier(ratatui::style::Modifier::BOLD),
+                )
+                .title(sel_title)
+                .title_style(crate::util::rev(th.title)),
+        );
         f.render_widget(pv, rp);
     }
 }
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn preview_lines_segment_colors() {
+        // 134c：段式分色——段头 CYAN+BOLD、作者 MAGENTA、热度 YELLOW、简介 DIM、Enter DIM
+        let th = crate::theme::preset_colors("default");
+        let text = "诡秘之主\n\n作者\n  爱潜水的乌贼\n热度\n  9.1分\n简介\n  一段简介\nEnter 选择";
+        let lines = super::preview_lines(text, &th);
+        use ratatui::style::{Color, Modifier};
+        // 首行标题 CYAN+BOLD
+        let sp = lines[0].spans.first().unwrap();
+        assert_eq!(sp.style.fg, Some(Color::Cyan));
+        assert!(sp.style.add_modifier.contains(Modifier::BOLD));
+        // 作者值 MAGENTA（找到「作者」段头后的值行）
+        let idx_author = lines
+            .iter()
+            .position(|l| l.spans.first().map(|s| s.content.as_ref()) == Some("作者"))
+            .unwrap();
+        let v = lines[idx_author + 1].spans.first().unwrap();
+        assert_eq!(v.style.fg, Some(Color::Magenta), "作者值 MAGENTA");
+        let idx_hot = lines
+            .iter()
+            .position(|l| l.spans.first().map(|s| s.content.as_ref()) == Some("热度"))
+            .unwrap();
+        assert_eq!(
+            lines[idx_hot + 1].spans.first().unwrap().style.fg,
+            Some(Color::Yellow),
+            "热度值 YELLOW"
+        );
+        let idx_intro = lines
+            .iter()
+            .position(|l| l.spans.first().map(|s| s.content.as_ref()) == Some("简介"))
+            .unwrap();
+        assert_eq!(
+            lines[idx_intro + 1].spans.first().unwrap().style.fg,
+            Some(Color::DarkGray),
+            "简介 DIM"
+        );
+        // Enter 提示 DIM
+        let idx_enter = lines
+            .iter()
+            .position(|l| {
+                l.spans
+                    .first()
+                    .map(|s| s.content.as_ref().starts_with("Enter "))
+                    .unwrap_or(false)
+            })
+            .unwrap();
+        assert_eq!(
+            lines[idx_enter].spans.first().unwrap().style.fg,
+            Some(Color::DarkGray),
+            "Enter DIM"
+        );
+    }
+
+    #[test]
+    fn preview_renders_semantic_colors_on_buffer() {
+        // 134c：TestBackend 渲染后 cell 级断言（pty 竞态的确定性替代）
+        use ratatui::backend::TestBackend;
+        use ratatui::Terminal;
+        let backend = TestBackend::new(30, 8);
+        let mut term = Terminal::new(backend).unwrap();
+        let th = crate::theme::preset_colors("default");
+        let text = "书名行\n\n作者\n  乌贼\n热度\n  9.1分";
+        term.draw(|f| {
+            let pv = Paragraph::new(preview_lines(text, &th));
+            f.render_widget(pv, f.area());
+        })
+        .unwrap();
+        let buf = term.backend().buffer();
+        let mut hit = (false, false, false);
+        for y in 0..8u16 {
+            for x in 0..30u16 {
+                let cell = &buf[(x, y)];
+                let ch = cell.symbol().chars().next().unwrap_or(' ');
+                match ch {
+                    '书' => {
+                        assert_eq!(cell.fg, Color::Cyan, "首行标题 CYAN");
+                        hit.0 = true;
+                    }
+                    '乌' => {
+                        assert_eq!(cell.fg, Color::Magenta, "作者值 MAGENTA");
+                        hit.1 = true;
+                    }
+                    '9' => {
+                        assert_eq!(cell.fg, Color::Yellow, "热度值 YELLOW");
+                        hit.2 = true;
+                    }
+                    _ => {}
+                }
+            }
+        }
+        assert!(hit.0 && hit.1 && hit.2, "目标 cell 均命中 {hit:?}");
+    }
+
     use super::*;
     use crossterm::event::KeyCode;
 
