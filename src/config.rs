@@ -31,6 +31,7 @@ impl Config {
     pub fn load() -> Self {
         let path = config_dir().join("config.ini");
         let mut cfg = Config::default();
+        let mut aliases_tbl: Option<std::collections::HashMap<String, String>> = None;
         if let Ok(text) = fs::read_to_string(&path) {
             let mut section = String::new();
             for line in text.lines() {
@@ -40,6 +41,10 @@ impl Config {
                 }
                 if let Some(sec) = line.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
                     section = sec.trim().to_lowercase();
+                    // 134j：[aliases] 节存在（哪怕空）即接管别名表——空节=全禁用
+                    if section == "aliases" {
+                        aliases_tbl.get_or_insert_with(Default::default);
+                    }
                     continue;
                 }
                 if let Some((k, v)) = line.split_once('=') {
@@ -47,6 +52,12 @@ impl Config {
                     let v = v.trim();
                     if section == "workflow_cmd" && !k.is_empty() {
                         cfg.custom_commands.insert(k.to_string(), v.to_string());
+                        continue;
+                    }
+                    if section == "aliases" && !k.is_empty() {
+                        aliases_tbl
+                            .get_or_insert_with(Default::default)
+                            .insert(k.to_string(), v.to_string());
                         continue;
                     }
                     // 118：空值静默回退默认（留空且空非期望值 → Config::default 生效；不回写不报错）
@@ -148,6 +159,10 @@ impl Config {
                     }
                 }
             }
+        }
+        // 134j：[aliases] 节存在 → 整表替换代码默认（文件说了算；空节=全禁用）
+        if let Some(a) = aliases_tbl {
+            cfg.aliases = a;
         }
         cfg
     }
@@ -298,6 +313,14 @@ content =
 toc =
 selected =
 status =
+# 顶层子命令短别名（短名 = 全名），argv[1] 预处理生效；删行=禁用该短名
+# 本节存在时整表替换代码默认；fetch 子级 b/d/a/u 固定走 clap
+[aliases]
+i = info
+f = fetch
+s = search
+v = view
+t = tts
 ";
 
     pub fn apply_cli_overrides(
@@ -401,6 +424,21 @@ type KeyEntry = (
 );
 
 /// 点号键 → (ini 键, 所属节, 类型, 取值器)。`fq config --list` 与 set/get 共用。
+/// 134j：顶层短别名代码默认（config.ini [aliases] 节存在时整表替换）。
+/// 只管 argv[1] 顶层位——fetch 子级 b/d/a/u 仍走 clap 编译期 alias。
+pub fn default_aliases() -> std::collections::HashMap<String, String> {
+    [
+        ("i", "info"),
+        ("f", "fetch"),
+        ("s", "search"),
+        ("v", "view"),
+        ("t", "tts"),
+    ]
+    .iter()
+    .map(|(a, b)| (a.to_string(), b.to_string()))
+    .collect()
+}
+
 pub const KEYS: &[KeyEntry] = &[
     (
         "download.concurrent",
@@ -818,6 +856,10 @@ pub fn run_get(key: Option<String>, all: bool) {
     let Some(k) = key else {
         return eprintln!("  {RED}err{RST} 用法: fq config get <key> | fq config get --all");
     };
+    // 134j：aliases.<短名> 特判（不走 KEYS）
+    if let Some(a) = k.strip_prefix("aliases.") {
+        return get_alias(a);
+    }
     if !key_help(&k) {
         eprintln!("  {RED}err{RST} 未知键: {k}（get --all 查看全部）");
     }
@@ -825,11 +867,18 @@ pub fn run_get(key: Option<String>, all: bool) {
 
 /// `fq config set <key> <value>`。
 pub fn run_set(key: String, value: String) {
+    // 134j：aliases.<短名> = <全名>
+    if let Some(a) = key.strip_prefix("aliases.") {
+        return set_alias(a, &value);
+    }
     set_key(&key, &value);
 }
 
 /// `fq config unset <key>`（恢复默认值）。
 pub fn run_unset(key: String) {
+    if let Some(a) = key.strip_prefix("aliases.") {
+        return unset_alias(a);
+    }
     unset_key(&key);
 }
 
@@ -849,8 +898,14 @@ pub fn run_init(force: bool) {
 
 /// 列全部键值（get --all / 旧 --list）。
 fn list_all() {
+    let cfg = Config::load();
     for (dotted, _, _, _, get) in KEYS {
-        crate::emit_line(&format!("{}={}", dotted, get(&Config::load())));
+        crate::emit_line(&format!("{}={}", dotted, get(&cfg)));
+    }
+    // 134j：顶层短别名单列（不在 KEYS）
+    crate::emit_line("");
+    for (from, full) in cfg.aliases.iter() {
+        crate::emit_line(&format!("aliases.{from}={full}"));
     }
 }
 
@@ -867,6 +922,13 @@ pub fn run_cmd(key: Option<String>, value: Option<String>, force: bool) {
     };
     if k == "init" && value.is_none() {
         return run_init(force);
+    }
+    // 134j：位置式 aliases.<短名> [值]
+    if let Some(a) = k.strip_prefix("aliases.") {
+        return match value {
+            Some(v) => set_alias(a, &v),
+            None => get_alias(a),
+        };
     }
     match value {
         Some(v) => set_key(&k, &v),
@@ -906,6 +968,73 @@ fn set_key(dotted: &str, val: &str) {
 }
 
 /// 删除键行（恢复代码默认值）。
+/// 134j：查看单个别名。
+fn get_alias(from: &str) {
+    let cfg = Config::load();
+    match cfg.aliases.get(from) {
+        Some(full) => {
+            let set_cmd = format!("fq config set aliases.{from} <全名>");
+            let del_cmd = format!("fq config unset aliases.{from}");
+            crate::emit_line(&format!("  {CYAN}aliases.{from}{RST}  {full}"));
+            crate::emit_line(&format!(
+                "    {:<6} {}",
+                "说明", "顶层子命令短别名（argv[1] 预处理）"
+            ));
+            crate::emit_line(&format!("    {:<6} {set_cmd}", "设置"));
+            crate::emit_line(&format!("    {:<6} {del_cmd}", "删除"));
+        }
+        None => eprintln!("  {RED}err{RST} 未知别名: {from}（config get --all 查看全部）"),
+    }
+}
+
+/// 134j：写入 [aliases] 节（ini_write 复用）。
+fn set_alias(from: &str, full: &str) {
+    if from.is_empty() || full.is_empty() {
+        return eprintln!("  {RED}err{RST} 用法: fq config set aliases.<短名> <全名>");
+    }
+    let path = config_dir().join("config.ini");
+    match ini_write(&path, from, "aliases", full) {
+        Ok(()) => crate::emit_line(&format!("  {GREEN}ok{RST} aliases.{from} = {full}")),
+        Err(e) => eprintln!("  {RED}err{RST} {e}"),
+    }
+}
+
+/// 134j：删 [aliases] 节内该行（节感知，不误伤其他节同名键）。
+fn unset_alias(from: &str) {
+    let path = config_dir().join("config.ini");
+    let Ok(text) = fs::read_to_string(&path) else {
+        return eprintln!("  {RED}err{RST} 配置未设置过: aliases.{from}");
+    };
+    let mut in_sec = false;
+    let mut hit = false;
+    let mut kept: Vec<String> = Vec::new();
+    for l in text.lines() {
+        let t = l.trim();
+        if t.starts_with('[') {
+            in_sec = t == "[aliases]";
+        } else if in_sec {
+            if let Some((k, _)) = l.split_once('=') {
+                if k.trim() == from {
+                    hit = true;
+                    continue;
+                }
+            }
+        }
+        kept.push(l.to_string());
+    }
+    if !hit {
+        return eprintln!("  {RED}err{RST} 未知别名: {from}");
+    }
+    let mut out = kept.join("\n");
+    out.push('\n');
+    match fs::write(&path, out) {
+        Ok(()) => crate::emit_line(&format!(
+            "  {GREEN}ok{RST} 已删除 aliases.{from}（恢复无此短名）"
+        )),
+        Err(e) => eprintln!("  {RED}err{RST} {e}"),
+    }
+}
+
 fn unset_key(dotted: &str) {
     let Some(e) = KEYS.iter().find(|e| e.0 == dotted) else {
         return eprintln!("  {RED}err{RST} 未知键: {dotted}（--list 查看全部）");
@@ -969,7 +1098,7 @@ fn ini_write(
             None => {
                 lines.push(String::new());
                 lines.push(sec);
-                lines.len() - 1
+                lines.len() // 134j：键插节标签后（原 len()-1 落到上一节，新节首键必错）
             }
         };
         lines.insert(ins, format!("{ini_key} = {val}"));
@@ -999,6 +1128,25 @@ pub fn remove_bookmark(idx: usize) -> Result<(), String> {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn default_aliases_top_level_only() {
+        // 134j：默认表 s=search（shelf 让出）、只管顶层
+        let t = default_aliases();
+        assert_eq!(t.get("s").map(String::as_str), Some("search"));
+        assert_eq!(t.get("i").map(String::as_str), Some("info"));
+        assert!(!t.contains_key("shelf"), "shelf 无默认短名（s 归 search）");
+        // 子级 b/d/a/u 不在顶层表（留 clap）
+        assert!(!t.contains_key("b") && !t.contains_key("a"));
+        // Config::default 继承默认表
+        assert_eq!(
+            crate::Config::default()
+                .aliases
+                .get("s")
+                .map(String::as_str),
+            Some("search")
+        );
+    }
     use super::*;
 
     #[test]

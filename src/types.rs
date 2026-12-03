@@ -96,6 +96,8 @@ pub struct Config {
     /// 音频嵌入书籍封面到 MP3 ID3 APIC
     pub audio_cover: bool,
     pub custom_commands: std::collections::HashMap<String, String>,
+    /// 134j：顶层子命令短别名（短名→全名）；[aliases] 节存在时整表替换代码默认
+    pub aliases: std::collections::HashMap<String, String>,
     /// info 概览：目录显示前 N 章（0=不显示）
     pub info_top_chapters: usize,
     /// info 概览：评论显示前 N 条（0=不显示）
@@ -222,6 +224,7 @@ impl Default for Config {
             audio_mp3: false,
             audio_cover: false,
             custom_commands: std::collections::HashMap::new(),
+            aliases: crate::config::default_aliases(),
             info_top_chapters: 10,
             info_top_comments: 3,
             info_hot: true,

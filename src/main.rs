@@ -99,7 +99,6 @@ enum Cmd {
         interval: u64,
     },
     /// 查看书籍信息
-    #[command(alias = "i")]
     #[command(display_order = 11)]
     #[command(subcommand_help_heading = "Subcommand(s)")]
     Info {
@@ -107,7 +106,6 @@ enum Cmd {
         cmd: InfoCmd,
     },
     /// 拉取书籍内容
-    #[command(alias = "f")]
     #[command(display_order = 19)]
     #[command(subcommand_help_heading = "Subcommand(s)")]
     Fetch {
@@ -115,7 +113,6 @@ enum Cmd {
         cmd: FetchCmd,
     },
     /// 管理书架
-    #[command(alias = "s")]
     #[command(display_order = 30)]
     #[command(subcommand_help_heading = "Subcommand(s)")]
     Shelf {
@@ -177,7 +174,7 @@ enum Cmd {
         list: bool,
     },
     /// 阅读书籍
-    #[command(display_order = 34, alias = "v")]
+    #[command(display_order = 34)]
     View {
         #[arg(value_name = "id|key", help = "id 或 key")]
         book_id: String,
@@ -302,7 +299,7 @@ enum FetchCmd {
         interval: u64,
     },
     /// 转换文本为语音
-    #[command(alias = "t")]
+    // 134j：短名走 config [aliases]（原 clap alias = "t"）
     Tts {
         /// 文件、目录、内联文字，或 - 读标准输入
         #[arg(value_name = "text|path", help = "文件、目录、内联文字，- 读标准输入")]
@@ -1197,7 +1194,14 @@ async fn main() {
     }
     // 132o：clap MissingSubcommand 错误的 [subcommands: …] 列表含别名（不可配置）——
     // 拦截后自渲染：主名列表（与「未知命令」同源 TOP_GROUPS）+ 我们的用法行
-    let matches = match cmd.try_get_matches() {
+    // 134j：顶层短别名预处理——argv[1] 查 config [aliases] 表替换（表由 config 说了算）
+    let mut argv: Vec<String> = std::env::args().collect();
+    if argv.len() >= 2 {
+        if let Some(full) = cfg.aliases.get(&argv[1]) {
+            argv[1] = full.clone();
+        }
+    }
+    let matches = match cmd.try_get_matches_from(argv) {
         Ok(m) => m,
         Err(e) if e.kind() == clap::error::ErrorKind::MissingSubcommand => {
             eprintln!("  {RED}err{RST} 缺少子命令");
@@ -2241,7 +2245,13 @@ mod tests {
             _ => panic!("顶层 tts 应落入 Custom"),
         }
         // 别名：f→fetch、b/a/u/t→fetch 子命令
-        let cli = Cli::parse_from(["fq", "f", "b", "123"]);
+        // 134j：f=顶层短名走 config [aliases] argv 预处理（clap 不再内置顶层 alias）
+        let mut argv134j = vec!["fq", "f", "b", "123"];
+        let tbl134j = crate::config::default_aliases();
+        if let Some(full) = tbl134j.get(argv134j[1]) {
+            argv134j[1] = full.as_str();
+        }
+        let cli = Cli::parse_from(argv134j);
         assert!(matches!(
             cli.cmd,
             Cmd::Fetch {
