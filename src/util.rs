@@ -687,6 +687,34 @@ pub fn sync_begin() -> SyncGuard {
     SyncGuard
 }
 
+/// 134k：过渡可动画判定（103⑮ 原 read 私有，抽共享）——位移 ≤2 屏才动画，大跳单帧。
+pub fn scroll_animateable(old: u64, new: u64, view: usize) -> bool {
+    let v = (view as i64).max(1) * 2;
+    ((new as i64) - (old as i64)).abs() <= v
+}
+
+/// 134k：过渡插值（103⑮ 纯函数）——第 k/frames 帧的窗口起点（0=old，frames=new）。
+pub fn scroll_lerp(old: u64, new: u64, k: u32, frames: u32) -> u64 {
+    // 134k：i128 中间值——u64 极值 * k 不溢出，末帧 k=frames 精确落 new
+    let (o, n) = (old as i128, new as i128);
+    let v = o + (n - o) * k as i128 / frames.max(1) as i128;
+    v.clamp(0, u64::MAX as i128) as u64
+}
+
+/// 134k：帧间排队输入检测（poll 只查不消费）——连按时让位动画（130 思路共享）。
+pub fn input_pending() -> bool {
+    crossterm::event::poll(std::time::Duration::ZERO).unwrap_or(false)
+}
+
+/// 134k：帧预算 sleep——draw 计入 16ms 内，剩余才睡（122② 思路共享）。
+pub fn frame_sleep(frame_start: std::time::Instant) {
+    let budget = std::time::Duration::from_millis(16);
+    let used = frame_start.elapsed();
+    if used < budget {
+        std::thread::sleep(budget - used);
+    }
+}
+
 /// 134d（m265）：目录栏宽度——随终端宽高比缩放的自动分档。
 /// - override > 0：固定列数（config `ui.nav_width`），clamp 到 [12, 宽-20]
 /// - 自动：绝对宽度分档（同 132i 基线）× 宽高比修正——

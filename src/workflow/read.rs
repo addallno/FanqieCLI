@@ -580,18 +580,7 @@ async fn event_loop(rd: &mut Reader, api: &Client) -> Result<(), String> {
     res
 }
 
-/// 过渡动画判定（103⑮ 纯函数）：|new-old| ≤ 2 屏才滑动（章跳/大跳瞬切，防千行插值乱跳）。
-fn scroll_animateable(old: u16, new: u16, view: usize) -> bool {
-    let v = (view as i64).max(1) * 2;
-    ((new as i64) - (old as i64)).abs() <= v
-}
-
-/// 过渡插值（103⑮ 纯函数）：第 k/frames 帧的窗口起点（帧 0=old，frames=new）。
-fn scroll_lerp(old: u16, new: u16, k: u32, frames: u32) -> u16 {
-    let (o, n) = (old as i64, new as i64);
-    let v = o + (n - o) * k as i64 / frames.max(1) as i64;
-    v.clamp(0, u16::MAX as i64) as u16
-}
+// 134k：scroll_animateable/scroll_lerp/input_pending/frame_sleep 已抽 util（共享 navui）
 
 // 翻页/滚动过渡帧循环（103⑮，克制）：anim_frames 帧 × 16ms，末帧落 new；
 // 超过 2 屏的大跳（切章、G 等）直接单帧；anim_frames ≤1 由调用方跳过。
@@ -611,21 +600,7 @@ fn draw_frame(
     Ok(())
 }
 
-/// 122② 帧预算：draw 耗时计入 16ms 预算内（原实现 draw 后再睡 16ms → fps<60 卡顿）。
-/// 130 连续翻页：帧间检测排队输入（poll 只查询不消费），有键即让位处理——
-/// 连按时键不再等动画播完（≤16ms 粒度），末帧仍落目标态。
-fn input_pending() -> bool {
-    crossterm::event::poll(std::time::Duration::ZERO).unwrap_or(false)
-}
-
-fn frame_sleep(frame_start: std::time::Instant) {
-    let budget = std::time::Duration::from_millis(16);
-    let used = frame_start.elapsed();
-    if used < budget {
-        std::thread::sleep(budget - used);
-    }
-}
-
+/// 翻页/滚动过渡（103⑮/122② 共享件已抽 util）：帧循环见 animate_scroll。
 fn animate_scroll(
     term: &mut Terminal<CrosstermBackend<&mut Stdout>>,
     rd: &mut Reader,
@@ -635,16 +610,17 @@ fn animate_scroll(
     force: bool,
 ) -> Result<(), String> {
     let view = rd.view_h(height) as usize;
-    if !force && !scroll_animateable(old, new, view) {
+    if !force && !crate::util::scroll_animateable(old as u64, new as u64, view) {
         return draw_frame(term, rd);
     }
     let frames = rd.anim_frames.max(2);
     for k in 1..frames {
         let frame_start = std::time::Instant::now();
-        rd.scroll = scroll_lerp(old, new, k as u32, frames as u32);
+        rd.scroll =
+            crate::util::scroll_lerp(old as u64, new as u64, k as u32, frames as u32) as u16;
         draw_frame(term, rd)?;
-        frame_sleep(frame_start);
-        if input_pending() {
+        crate::util::frame_sleep(frame_start);
+        if crate::util::input_pending() {
             break; // 130：有键排队——中断让位，末帧落 new
         }
     }
@@ -773,8 +749,8 @@ fn animate_page_flip(
         })
         .map_err(|e| e.to_string())?;
         drop(_sg);
-        frame_sleep(frame_start);
-        if input_pending() {
+        crate::util::frame_sleep(frame_start);
+        if crate::util::input_pending() {
             break; // 130：有键排队——中断让位，末帧落 new
         }
     }
@@ -2095,6 +2071,7 @@ fn highlight_lines(rd: &Reader) -> Vec<Line<'static>> {
 
 #[cfg(test)]
 mod tests {
+    use crate::util::{scroll_animateable, scroll_lerp};
     /// 103⑥：页边界/首行末行四触发跨章。
     #[test]
     fn chapter_boundary_triggers() {
@@ -3415,7 +3392,7 @@ mod tests {
         assert_eq!(scroll_lerp(10, 30, 3, 3), 30);
         assert_eq!(scroll_lerp(10, 30, 1, 3), 16); // 10 + 20/3
         assert_eq!(scroll_lerp(30, 10, 1, 3), 24); // 反向：-20/3 向零取整 -6
-        assert_eq!(scroll_lerp(0, u16::MAX, 4, 4), u16::MAX);
+        assert_eq!(scroll_lerp(0, u64::MAX, 4, 4), u64::MAX);
         // frames=0 防除零 → 视作 1
         assert_eq!(scroll_lerp(0, 9, 0, 0), 0);
     }
