@@ -1,5 +1,6 @@
 pub mod account;
 pub mod audio;
+pub mod confignav;
 pub mod discover;
 pub mod download;
 pub mod filetree;

@@ -693,6 +693,14 @@ fn kind_label(k: Kind) -> &'static str {
 }
 
 /// `fq config <key> --help`：命中渲染详情返回 true，未命中返回 false。
+/// 131①：按点号键查 (简要, 详情)——confignav TUI 数据源。
+pub fn help_of(dotted: &str) -> Option<(&'static str, &'static str)> {
+    CONFIG_HELP
+        .iter()
+        .find(|c| c.0 == dotted)
+        .map(|c| (c.1, c.2))
+}
+
 pub fn key_help(part: &str) -> bool {
     let tail = |e: &KeyEntry| e.0.split('.').next_back().unwrap_or("");
     let hits: Vec<&KeyEntry> = KEYS
@@ -849,6 +857,11 @@ fn list_all() {
 /// 位置式入口 `fq config <key> [value]`（get/set/init 无子命令时兜底）。
 pub fn run_cmd(key: Option<String>, value: Option<String>, force: bool) {
     let Some(k) = key else {
+        // 131①：TTY 无参 → config 可视化 TUI；非 TTY → 用法
+        use std::io::IsTerminal;
+        if std::io::stdin().is_terminal() && std::io::stdout().is_terminal() {
+            return crate::workflow::confignav::run();
+        }
         eprintln!("  {RED}err{RST} 用法: fq config get <key>|--all | set <key> <value> | unset <key> | init [--force]");
         return;
     };
