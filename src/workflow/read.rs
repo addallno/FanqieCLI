@@ -778,6 +778,8 @@ async fn loop_with(
     let mut width: u16 = term.size().map(|s| s.width).unwrap_or(80);
     let mut height: u16 = term.size().map(|s| s.height).unwrap_or(24);
     let mut shown: u16 = rd.scroll; // 上次绘制的窗口起点（103⑮ 过渡动画基准）
+    let mut gesture = crate::util::GestureAxis::default(); // 134l 拖动方向检测
+    let mut h_acc: i32 = 0; // 134l 横滑累计（过半屏宽=翻一页）
     loop {
         if rd.need_load {
             // 124：正文未就绪先画骨架帧（目录+框+底框已就绪、正文区空）——
@@ -844,15 +846,67 @@ async fn loop_with(
                     return Ok(());
                 }
             }
-            // 134i：鼠标/触摸——滚动=焦点键语义、目录点击=跳章、正文点击=半页翻
+            // 134i：鼠标/触摸；134l：滚轮直滚内容、拖动手势竖=平移/横=翻页
             Event::Mouse(m) => {
+                use crossterm::event::{MouseButton, MouseEventKind};
                 let nav = nav_w(width);
                 let toc_rows = rd.view_h(height).saturating_sub(2) as usize;
                 let toc_top = toc_start(rd.sel, toc_rows, rd.scroll_edge);
-                match mouse_read_action(&m, rd.help_shown, toc_top, toc_rows, nav) {
+                // 拖动手势：Down 锚定、Drag 出量、Up 复位
+                if let MouseEventKind::Down(MouseButton::Left) = m.kind {
+                    gesture.begin(m.column, m.row);
+                    h_acc = 0;
+                }
+                if matches!(m.kind, MouseEventKind::Up(_)) {
+                    gesture.reset();
+                    h_acc = 0;
+                }
+                if let MouseEventKind::Drag(MouseButton::Left) = m.kind {
+                    match gesture.feed(m.column, m.row) {
+                        // 竖滑=内容平移（手指下拖 d>0=看上方 → scroll 上移）
+                        Some((crate::util::GestureAxisKind::V, d)) => {
+                            if rd.help_shown {
+                                apply_action(Action::HelpScroll(-d as i16), rd, height);
+                            } else if rd.focus == Focus::Nav {
+                                apply_action(Action::CursorMove(-d), rd, height);
+                            } else {
+                                apply_action(Action::Scroll(-d), rd, height);
+                            }
+                        }
+                        // 横滑=翻页（左滑=下一页；过半屏宽翻一次并扣减）
+                        Some((crate::util::GestureAxisKind::H, d)) => {
+                            h_acc += d;
+                            let half = (width as i32 / 2).max(1);
+                            while h_acc.abs() >= half {
+                                let dir = if h_acc > 0 { -1 } else { 1 }; // 右滑=上页、左滑=下页
+                                if apply_action(Action::PageFlip(dir), rd, height) {
+                                    return Ok(());
+                                }
+                                // 扣减半屏：dir=1(左滑下页) 消耗负 acc → 加 half；dir=-1(右滑上页) → 减 half
+                                h_acc += if dir == 1 { half } else { -half };
+                            }
+                        }
+                        None => {}
+                    }
+                    continue;
+                }
+                match mouse_read_action(
+                    &m,
+                    rd.help_shown,
+                    rd.focus == Focus::Nav,
+                    toc_top,
+                    toc_rows,
+                    nav,
+                ) {
                     MouseRead::Key(code) => {
                         let act = on_key(code, rd, height);
                         if apply_action(act, rd, height) {
+                            return Ok(());
+                        }
+                    }
+                    // 134l：滚轮直滚正文（Scroll 分支自带 sync_cursor_from_view 光标跟随）
+                    MouseRead::Scroll(d) => {
+                        if apply_action(Action::Scroll(d), rd, height) {
                             return Ok(());
                         }
                     }
@@ -1506,12 +1560,15 @@ fn open_editor(rd: &mut Reader) -> Result<(), String> {
 pub(crate) enum MouseRead {
     Key(KeyCode),
     GotoCh(usize),
+    /// 134l：滚轮直滚正文（±行，绕过光标键代理）
+    Scroll(i32),
     None,
 }
 
 pub(crate) fn mouse_read_action(
     m: &crossterm::event::MouseEvent,
     help_shown: bool,
+    nav_focus: bool,
     toc_top: usize,
     toc_rows: usize,
     nav_w: u16,
@@ -1526,8 +1583,21 @@ pub(crate) fn mouse_read_action(
         };
     }
     match m.kind {
-        MouseEventKind::ScrollUp => MouseRead::Key(KeyCode::Char('k')),
-        MouseEventKind::ScrollDown => MouseRead::Key(KeyCode::Char('j')),
+        // 134l：滚轮直滚内容——正文=Scroll(±3行)；目录焦点=sel 键（134l-todo 独立视窗后改）
+        MouseEventKind::ScrollUp => {
+            if nav_focus {
+                MouseRead::Key(KeyCode::Char('k'))
+            } else {
+                MouseRead::Scroll(-3)
+            }
+        }
+        MouseEventKind::ScrollDown => {
+            if nav_focus {
+                MouseRead::Key(KeyCode::Char('j'))
+            } else {
+                MouseRead::Scroll(3)
+            }
+        }
         MouseEventKind::Down(MouseButton::Left) => {
             if m.column < nav_w {
                 // 目录区：可视行 → 章（toc_top 起）
@@ -3235,18 +3305,46 @@ mod tests {
             row: y,
             modifiers: crossterm::event::KeyModifiers::NONE,
         };
+        // 134l：正文滚轮=直滚内容（k/j 仅目录焦点）
         assert!(matches!(
-            mouse_read_action(&mk(MouseEventKind::ScrollUp, 50, 5), false, 0, 20, 28),
-            MouseRead::Key(KeyCode::Char('k'))
+            mouse_read_action(
+                &mk(MouseEventKind::ScrollUp, 50, 5),
+                false,
+                false,
+                0,
+                20,
+                28
+            ),
+            MouseRead::Scroll(-3)
         ));
         assert!(matches!(
-            mouse_read_action(&mk(MouseEventKind::ScrollDown, 50, 5), false, 0, 20, 28),
+            mouse_read_action(
+                &mk(MouseEventKind::ScrollDown, 50, 5),
+                false,
+                false,
+                0,
+                20,
+                28
+            ),
+            MouseRead::Scroll(3)
+        ));
+        // 目录焦点滚轮=sel 键语义（134l-todo）
+        assert!(matches!(
+            mouse_read_action(
+                &mk(MouseEventKind::ScrollDown, 50, 5),
+                false,
+                true,
+                0,
+                20,
+                28
+            ),
             MouseRead::Key(KeyCode::Char('j'))
         ));
         // 目录点击 y=3（行2，top=10）→ 章 12
         assert!(matches!(
             mouse_read_action(
                 &mk(MouseEventKind::Down(MouseButton::Left), 5, 3),
+                false,
                 false,
                 10,
                 20,
@@ -3259,6 +3357,7 @@ mod tests {
             mouse_read_action(
                 &mk(MouseEventKind::Down(MouseButton::Left), 40, 5),
                 false,
+                false,
                 0,
                 20,
                 28
@@ -3269,6 +3368,7 @@ mod tests {
         assert!(matches!(
             mouse_read_action(
                 &mk(MouseEventKind::Down(MouseButton::Right), 40, 5),
+                false,
                 false,
                 0,
                 20,
@@ -3281,6 +3381,7 @@ mod tests {
             mouse_read_action(
                 &mk(MouseEventKind::Down(MouseButton::Left), 40, 5),
                 true,
+                false,
                 0,
                 20,
                 28
@@ -3291,6 +3392,7 @@ mod tests {
         assert!(matches!(
             mouse_read_action(
                 &mk(MouseEventKind::Down(MouseButton::Left), 5, 0),
+                false,
                 false,
                 0,
                 20,

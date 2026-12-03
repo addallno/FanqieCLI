@@ -687,6 +687,68 @@ pub fn sync_begin() -> SyncGuard {
     SyncGuard
 }
 
+/// 134l：手势方向轴锁定（触摸/鼠标拖动 Drag 流纯逻辑，供测试）。
+/// Down 后首个有效 Δ 判轴（|Δy|>|Δx|→V、|Δx|>|Δy|→H、相等等下一个），
+/// 锁定后同轴出 delta、异轴丢弃（防斜向抖动混轴）；Up 调 `reset`。
+#[derive(Default, Debug, PartialEq, Eq)]
+pub struct GestureAxis {
+    /// (x, y) 上一个 Drag/锚点
+    last: Option<(i32, i32)>,
+    axis: Option<GestureAxisKind>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GestureAxisKind {
+    /// 上下滑（竖轴）
+    V,
+    /// 左右滑（横轴）
+    H,
+}
+
+impl GestureAxis {
+    /// 手势开始（Down）：锚定起点、清轴。
+    pub fn begin(&mut self, x: u16, y: u16) {
+        self.last = Some((x as i32, y as i32));
+        self.axis = None;
+    }
+
+    /// 手势结束（Up）：复位。
+    pub fn reset(&mut self) {
+        self.last = None;
+        self.axis = None;
+    }
+
+    /// 每个 Drag 点喂入。返回 (轴, 该轴位移增量)；首点未判轴或退化 Δ 返回 None。
+    /// 位移=当前点-上点（y 增=手指向下滑、x 增=向右滑）。
+    pub fn feed(&mut self, x: u16, y: u16) -> Option<(GestureAxisKind, i32)> {
+        let (px, py) = self.last?;
+        let (cx, cy) = (x as i32, y as i32);
+        let (dx, dy) = (cx - px, cy - py);
+        self.last = Some((cx, cy));
+        let axis = match self.axis {
+            Some(a) => a,
+            None => {
+                if dx == 0 && dy == 0 {
+                    return None;
+                }
+                if dy.abs() > dx.abs() {
+                    GestureAxisKind::V
+                } else if dx.abs() > dy.abs() {
+                    GestureAxisKind::H
+                } else {
+                    return None; // 斜 45°：等下一点定轴
+                }
+            }
+        };
+        self.axis = Some(axis);
+        let delta = match axis {
+            GestureAxisKind::V => dy,
+            GestureAxisKind::H => dx,
+        };
+        (delta != 0).then_some((axis, delta))
+    }
+}
+
 /// 134k：过渡可动画判定（103⑮ 原 read 私有，抽共享）——位移 ≤2 屏才动画，大跳单帧。
 pub fn scroll_animateable(old: u64, new: u64, view: usize) -> bool {
     let v = (view as i64).max(1) * 2;
@@ -743,6 +805,33 @@ pub fn nav_width(total_w: u16, total_h: u16, override_w: u16) -> u16 {
 
 #[cfg(test)]
 mod tests {
+    use super::*;
+
+    #[test]
+    fn gesture_axis_lock_and_dedup() {
+        // 134l：竖滑定轴→同轴出量；横滑定轴；斜向 45° 等待；异轴丢弃；复位
+        let mut g = GestureAxis::default();
+        g.begin(10, 10);
+        // 首点 dy=5 > dx=1 → V
+        assert_eq!(g.feed(11, 15), Some((GestureAxisKind::V, 5)));
+        // 异轴（纯横）丢弃，但仍推进 last
+        assert_eq!(g.feed(31, 15), None);
+        // 同轴继续出量（横被锁丢弃后 V 的 y 位移）
+        assert_eq!(g.feed(31, 20), Some((GestureAxisKind::V, 5)));
+        // 斜向等轴时：新手势
+        g.begin(0, 0);
+        assert_eq!(g.feed(5, 5), None); // 45° 不判轴
+        assert_eq!(g.feed(5, 9), Some((GestureAxisKind::V, 4))); // y 胜出定轴
+                                                                 // H 轴
+        let mut g2 = GestureAxis::default();
+        g2.begin(50, 5);
+        assert_eq!(g2.feed(40, 6), Some((GestureAxisKind::H, -10)));
+        assert_eq!(g2.feed(30, 20), Some((GestureAxisKind::H, -10))); // 锁 H：按 x 出量，y 分量忽略
+        assert_eq!(g2.feed(30, 25), None); // 纯竖点在 H 轴下：dx=0 → 无量
+        g2.reset();
+        assert_eq!(g2.feed(1, 1), None); // 复位后无锚点
+    }
+
     #[test]
     fn nav_width_scales_with_aspect_ratio() {
         use super::nav_width;
