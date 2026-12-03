@@ -1095,6 +1095,117 @@ fn group_books(v: &Value, group: &str) -> Vec<(String, String)> {
         .collect()
 }
 
+/// 131②：消歧候选 TUI 数据源（navui 载体）——本地 (id, name) + 联网 overview 预取
+/// （同 SearchResults 的 touch/net/gen 三件套；候选固定无 load_more）。
+pub struct Candidates {
+    items: Vec<(String, String)>,
+    net: std::sync::Arc<std::sync::Mutex<std::collections::HashMap<String, String>>>,
+    inflight: std::sync::Arc<std::sync::Mutex<std::collections::HashSet<String>>>,
+    gen: std::sync::Arc<std::sync::atomic::AtomicU64>,
+}
+
+impl Candidates {
+    pub fn new(items: Vec<(String, String)>) -> Self {
+        Self {
+            items,
+            net: Default::default(),
+            inflight: Default::default(),
+            gen: Default::default(),
+        }
+    }
+
+    /// 发现书 id：缓存命中跳过，否则后台预取 overview（同 SearchResults::touch）。
+    fn touch(&self, id: &str) {
+        if self.net.lock().unwrap().contains_key(id) {
+            return;
+        }
+        if !self.inflight.lock().unwrap().insert(id.to_string()) {
+            return;
+        }
+        let net = self.net.clone();
+        let inflight = self.inflight.clone();
+        let gen = self.gen.clone();
+        let bid = id.to_string();
+        std::thread::spawn(move || {
+            let text = tokio::runtime::Handle::try_current()
+                .ok()
+                .and_then(|h| h.block_on(crate::workflow::info::detail_json(&bid)))
+                .map(|d| crate::workflow::filetree::net_overview(&d))
+                .unwrap_or_default();
+            net.lock().unwrap().insert(bid.clone(), text);
+            inflight.lock().unwrap().remove(&bid);
+            gen.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        });
+    }
+
+    fn net_text(&self, id: &str) -> String {
+        self.net
+            .lock()
+            .unwrap()
+            .get(id)
+            .cloned()
+            .unwrap_or_default()
+    }
+}
+
+impl crate::workflow::navui::NavSource for Candidates {
+    fn entries(&self, _path: &[String]) -> Result<Vec<crate::workflow::navui::Item>, String> {
+        Ok(self
+            .items
+            .iter()
+            .map(|(id, name)| crate::workflow::navui::Item::Leaf {
+                name: name.clone(),
+                value: id.clone(),
+            })
+            .collect())
+    }
+
+    fn crumb(&self, _path: &[String]) -> String {
+        format!("@select:{}本", self.items.len())
+    }
+
+    fn item_title(&self, sel: Option<&crate::workflow::navui::Item>) -> String {
+        match sel {
+            Some(crate::workflow::navui::Item::Leaf { value, .. }) => self
+                .items
+                .iter()
+                .find(|(id, _)| id == value)
+                .map(|(_, n)| n.clone())
+                .unwrap_or_default(),
+            _ => String::new(),
+        }
+    }
+
+    fn preview(&self, _path: &[String], sel: Option<&crate::workflow::navui::Item>) -> String {
+        let Some(crate::workflow::navui::Item::Leaf { value, .. }) = sel else {
+            return String::new();
+        };
+        let Some((_, name)) = self.items.iter().find(|(id, _)| id == value) else {
+            return String::new();
+        };
+        self.touch(value);
+        let net = self.net_text(value);
+        let net = if net.is_empty() {
+            format!("{} 联网预览加载中…", crate::util::spinner_tick())
+        } else {
+            net
+        };
+        format!(
+            "{} 消歧 · 候选\n\n{name}\n{value}\n\n{net}\n\nEnter 选择",
+            crate::workflow::filetree::IC_BOOK
+        )
+    }
+
+    fn loading(&self, _path: &[String], sel: Option<&crate::workflow::navui::Item>) -> bool {
+        matches!(sel, Some(crate::workflow::navui::Item::Leaf { value, .. })
+            if self.items.iter().any(|(id, _)| id == value) && self.net_text(value).is_empty())
+    }
+
+    fn revision(&self) -> u64 {
+        self.gen.load(std::sync::atomic::Ordering::SeqCst)
+    }
+}
+
 /// 多候选消歧：0 → Err；1 → 直取；nth(1-based) → 静默取第 n；否则交互序号（非终端 Err）。
 fn pick_candidate(
     cands: Vec<(String, String)>,
@@ -1120,19 +1231,15 @@ fn pick_candidate(
                     head.join("、")
                 ));
             }
-            eprintln!("  {} 本匹配：", cands.len());
-            for (i, (id, name)) in cands.iter().enumerate() {
-                eprintln!("  {:>2}. {name}  {DIM}{id}{RST}", i + 1);
-            }
-            eprint!("\n  {DIM}输入序号 (1-{}, 0=取消): {RST}", cands.len());
-            use std::io::Write;
-            std::io::stderr().flush().ok();
-            let mut inp = String::new();
-            std::io::stdin().read_line(&mut inp).ok();
-            match inp.trim().parse::<usize>() {
-                Ok(n) if n >= 1 && n <= cands.len() => {
-                    Ok(cands.into_iter().nth(n - 1).expect("in range"))
-                }
+            // 131②（m 用户拍板）：TTY 消歧走 navui 列表+联网预览+Enter 直选（替代盲输序号）
+            let cand = Candidates::new(cands.clone());
+            let cfg = crate::Config::load();
+            let th = crate::theme::resolve(&cfg.ui_theme, &cfg.theme_override());
+            match crate::workflow::navui::run(&cand, &[], &th) {
+                Some(crate::workflow::navui::Item::Leaf { value, .. }) => cands
+                    .into_iter()
+                    .find(|(id, _)| *id == value)
+                    .ok_or_else(|| "已取消".to_string()),
                 _ => Err("已取消".to_string()),
             }
         }
