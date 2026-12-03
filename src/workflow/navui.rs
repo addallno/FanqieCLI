@@ -135,6 +135,8 @@ pub trait NavSource {
 /// 选中动作（纯逻辑，供测试）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Action {
+    /// 134i：鼠标点击定位到条目行
+    GotoRow(usize),
     None,
     Up,
     Down,
@@ -145,6 +147,54 @@ pub enum Action {
     Cancel,
     Help,
     Close,
+}
+
+/// 134i：鼠标事件 → 动作（纯函数，供测试）。
+/// ScrollUp/Down=光标移；左键/拖动在左栏=定位行；双击=进入/选择。
+/// `nav_w` 左栏宽、`offset/view` 可视窗、`last_click` 上次左击 (行, 时刻)（双击判定）。
+pub fn mouse_action(
+    m: &crossterm::event::MouseEvent,
+    nav_w: u16,
+    offset: usize,
+    view: usize,
+    entries_len: usize,
+    last_click: Option<(usize, std::time::Instant)>,
+) -> (Option<Action>, Option<(usize, std::time::Instant)>) {
+    use crossterm::event::{Event, MouseEventKind};
+    use std::time::{Duration, Instant};
+    let mut last = last_click;
+    let hit_row = |x: u16, y: u16| -> Option<usize> {
+        // 左栏内（x < nav_w）、框内条目区（y>=1，行=offset+可视行）
+        if x < nav_w && y >= 1 {
+            let r = offset + (y as usize - 1);
+            (r < entries_len && y as usize - 1 < view).then_some(r)
+        } else {
+            None
+        }
+    };
+    let act = match m.kind {
+        MouseEventKind::ScrollUp => Some(Action::Up),
+        MouseEventKind::ScrollDown => Some(Action::Down),
+        MouseEventKind::Down(crossterm::event::MouseButton::Left)
+        | MouseEventKind::Drag(crossterm::event::MouseButton::Left) => {
+            if let Some(row) = hit_row(m.column, m.row) {
+                // 双击（500ms 内同格）=Enter；否则定位
+                let dbl =
+                    last.is_some_and(|(r, t)| r == row && t.elapsed() < Duration::from_millis(500));
+                last = Some((row, Instant::now()));
+                Some(if dbl {
+                    Action::Enter
+                } else {
+                    Action::GotoRow(row)
+                })
+            } else {
+                None
+            }
+        }
+        _ => None,
+    };
+    let _ = Event::Mouse; // 保持 import 语义清晰
+    (act, last)
 }
 
 /// 键 → 动作（hjkl/方向键/Enter/q 均支持）。
@@ -197,6 +247,7 @@ fn loop_with<S: NavSource>(
     let mut cursor = 0usize;
     let mut offset = 0usize;
     let mut show_help = false; // 132f：底栏常显条已删，? 开/关帮助
+    let mut last_click: Option<(usize, std::time::Instant)> = None; // 134i 双击判定
     loop {
         let entries = match src.entries(&path) {
             Ok(e) => e,
@@ -250,12 +301,52 @@ fn loop_with<S: NavSource>(
             }
         };
         let Some(ev) = ev else { continue };
+        // 134i：鼠标/触摸——滚动=光标移、左栏点击=定位、双击=进入
+        if let Event::Mouse(m) = ev {
+            let view = term
+                .size()
+                .map(|s| s.height.saturating_sub(2 + u16::from(show_help)) as usize)
+                .unwrap_or(20);
+            let nav_w = crate::util::nav_width(
+                term.size().map(|s| s.width).unwrap_or(80),
+                term.size().map(|s| s.height).unwrap_or(24),
+                crate::workflow::panel::nav_override(),
+            );
+            let (act, lc) = mouse_action(&m, nav_w, offset, view, entries.len(), last_click);
+            last_click = lc;
+            match act {
+                Some(Action::Up) => cursor = cursor.saturating_sub(1),
+                Some(Action::Down) => {
+                    if !entries.is_empty() {
+                        cursor = (cursor + 1).min(entries.len() - 1);
+                    }
+                }
+                Some(Action::GotoRow(r)) => cursor = r,
+                Some(Action::Enter) => match entries.get(cursor) {
+                    Some(Item::Dir(g)) => {
+                        path.push(g.clone());
+                        cursor = 0;
+                        offset = 0;
+                    }
+                    Some(Item::Leaf { name, value }) => {
+                        return Some(Item::Leaf {
+                            name: name.clone(),
+                            value: value.clone(),
+                        });
+                    }
+                    None => {}
+                },
+                _ => {}
+            }
+            continue;
+        }
         let Event::Key(k) = ev else { continue };
         if k.kind == KeyEventKind::Release {
             continue;
         }
         match key_action(k.code) {
             Action::None => {}
+            Action::GotoRow(r) => cursor = r, // 134i：仅鼠标路径产生（键路径防御）
             Action::Up => cursor = cursor.saturating_sub(1),
             Action::Down => {
                 if !entries.is_empty() {
@@ -480,6 +571,64 @@ mod tests {
             }
         }
         assert!(hit.0 && hit.1 && hit.2, "目标 cell 均命中 {hit:?}");
+    }
+
+    #[test]
+    fn mouse_action_scroll_and_click() {
+        // 134i：滚动=光标移、左栏点击=定位、双击=Enter、右栏点击=忽略
+        use crossterm::event::{MouseButton, MouseEvent, MouseEventKind};
+        use std::time::Instant;
+        let mk = |kind, x, y| MouseEvent {
+            kind,
+            column: x,
+            row: y,
+            modifiers: crossterm::event::KeyModifiers::NONE,
+        };
+        let (a, _) = mouse_action(&mk(MouseEventKind::ScrollUp, 5, 5), 28, 0, 20, 30, None);
+        assert!(matches!(a, Some(Action::Up)));
+        let (a, _) = mouse_action(&mk(MouseEventKind::ScrollDown, 5, 5), 28, 0, 20, 30, None);
+        assert!(matches!(a, Some(Action::Down)));
+        // 点击左栏第 3 行（y=3 → row=offset+2）
+        let (a, lc) = mouse_action(
+            &mk(MouseEventKind::Down(MouseButton::Left), 5, 3),
+            28,
+            4,
+            20,
+            30,
+            None,
+        );
+        assert!(matches!(a, Some(Action::GotoRow(6))));
+        assert!(lc.is_some());
+        // 500ms 内同格二次 → Enter
+        let (a, _) = mouse_action(
+            &mk(MouseEventKind::Down(MouseButton::Left), 5, 3),
+            28,
+            4,
+            20,
+            30,
+            Some((6, Instant::now())),
+        );
+        assert!(matches!(a, Some(Action::Enter)));
+        // 右栏点击（x >= nav_w）忽略
+        let (a, _) = mouse_action(
+            &mk(MouseEventKind::Down(MouseButton::Left), 40, 3),
+            28,
+            0,
+            20,
+            30,
+            None,
+        );
+        assert!(a.is_none());
+        // 行越界忽略
+        let (a, _) = mouse_action(
+            &mk(MouseEventKind::Down(MouseButton::Left), 5, 99),
+            28,
+            0,
+            5,
+            30,
+            None,
+        );
+        assert!(a.is_none());
     }
 
     #[test]

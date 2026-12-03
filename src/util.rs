@@ -339,9 +339,12 @@ pub fn tui_session_acquire() -> Result<(), String> {
         TUI_ACTIVE.store(false, Ordering::SeqCst);
         return Err(e.to_string());
     }
-    if let Err(e) =
-        crossterm::execute!(std::io::stdout(), crossterm::terminal::EnterAlternateScreen)
-    {
+    if let Err(e) = crossterm::execute!(
+        std::io::stdout(),
+        crossterm::terminal::EnterAlternateScreen,
+        // 134i：鼠标+触摸捕获（触摸在 Linux/Termux 终端产生同款 xterm 鼠标序列）
+        crossterm::event::EnableMouseCapture
+    ) {
         let _ = crossterm::terminal::disable_raw_mode();
         TUI_SESSION.store(false, Ordering::SeqCst);
         TUI_ACTIVE.store(false, Ordering::SeqCst);
@@ -354,7 +357,11 @@ pub fn tui_session_acquire() -> Result<(), String> {
 pub fn tui_session_release() {
     if TUI_SESSION.swap(false, Ordering::SeqCst) {
         let _ = crossterm::terminal::disable_raw_mode();
-        let _ = crossterm::execute!(std::io::stdout(), crossterm::terminal::LeaveAlternateScreen);
+        let _ = crossterm::execute!(
+            std::io::stdout(),
+            crossterm::event::DisableMouseCapture,
+            crossterm::terminal::LeaveAlternateScreen
+        );
         TUI_ACTIVE.store(false, Ordering::SeqCst);
         stop_spinner();
     }

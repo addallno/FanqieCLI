@@ -868,6 +868,29 @@ async fn loop_with(
                     return Ok(());
                 }
             }
+            // 134i：鼠标/触摸——滚动=焦点键语义、目录点击=跳章、正文点击=半页翻
+            Event::Mouse(m) => {
+                let nav = nav_w(width);
+                let toc_rows = rd.view_h(height).saturating_sub(2) as usize;
+                let toc_top = toc_start(rd.sel, toc_rows, rd.scroll_edge);
+                match mouse_read_action(&m, rd.help_shown, toc_top, toc_rows, nav) {
+                    MouseRead::Key(code) => {
+                        let act = on_key(code, rd, height);
+                        if apply_action(act, rd, height) {
+                            return Ok(());
+                        }
+                    }
+                    MouseRead::GotoCh(i) => {
+                        if i < rd.chs.len() {
+                            rd.sel = i;
+                            if apply_action(Action::GotoSel, rd, height) {
+                                return Ok(());
+                            }
+                        }
+                    }
+                    MouseRead::None => {}
+                }
+            }
             _ => {}
         }
     }
@@ -1501,6 +1524,52 @@ fn open_editor(rd: &mut Reader) -> Result<(), String> {
 }
 
 /// 按键 → 动作（按焦点分发；键位习惯同 baca/epubreader-cli：j/k、n/p、g/G、Tab）。
+/// 134i：鼠标/触摸 → 读动作（纯函数，供测试）。
+/// Scroll=k/j（焦点/帮助语义由 on_key 接管）；目录区点击=跳章；正文左/右击=半页上下。
+/// help 开时点击=关帮助（Esc 语义）。
+pub(crate) enum MouseRead {
+    Key(KeyCode),
+    GotoCh(usize),
+    None,
+}
+
+pub(crate) fn mouse_read_action(
+    m: &crossterm::event::MouseEvent,
+    help_shown: bool,
+    toc_top: usize,
+    toc_rows: usize,
+    nav_w: u16,
+) -> MouseRead {
+    use crossterm::event::{MouseButton, MouseEventKind};
+    if help_shown {
+        return match m.kind {
+            MouseEventKind::ScrollUp => MouseRead::Key(KeyCode::Char('k')),
+            MouseEventKind::ScrollDown => MouseRead::Key(KeyCode::Char('j')),
+            MouseEventKind::Down(_) => MouseRead::Key(KeyCode::Esc), // 点击关帮助
+            _ => MouseRead::None,
+        };
+    }
+    match m.kind {
+        MouseEventKind::ScrollUp => MouseRead::Key(KeyCode::Char('k')),
+        MouseEventKind::ScrollDown => MouseRead::Key(KeyCode::Char('j')),
+        MouseEventKind::Down(MouseButton::Left) => {
+            if m.column < nav_w {
+                // 目录区：可视行 → 章（toc_top 起）
+                let row = m.row as usize;
+                if row >= 1 && row - 1 < toc_rows {
+                    MouseRead::GotoCh(toc_top + row - 1)
+                } else {
+                    MouseRead::None
+                }
+            } else {
+                MouseRead::Key(KeyCode::PageDown) // 正文：半页下
+            }
+        }
+        MouseEventKind::Down(MouseButton::Right) => MouseRead::Key(KeyCode::PageUp), // 正文：半页上
+        _ => MouseRead::None,
+    }
+}
+
 fn on_key(code: KeyCode, rd: &Reader, height: u16) -> Action {
     // 帮助框开着：Esc/q/?/h 关闭；k/j/↑↓/PgUp/PgDn 滚动（103F），其余不穿透
     if rd.help_shown {
@@ -3177,6 +3246,81 @@ mod tests {
         rd.help_scroll = 99; // 超量由 draw 钳到 max
         let bot = draw_buf(&rd);
         assert!(row_of(&bot, "关闭返回").is_some(), "滚到底底部提示可见");
+    }
+
+    #[test]
+    fn mouse_read_action_mapping() {
+        // 134i：滚动=k/j、目录点击=跳章、正文左/右击=半页、help 点击=关
+        use crossterm::event::{MouseButton, MouseEvent, MouseEventKind};
+        let mk = |kind, x, y| MouseEvent {
+            kind,
+            column: x,
+            row: y,
+            modifiers: crossterm::event::KeyModifiers::NONE,
+        };
+        assert!(matches!(
+            mouse_read_action(&mk(MouseEventKind::ScrollUp, 50, 5), false, 0, 20, 28),
+            MouseRead::Key(KeyCode::Char('k'))
+        ));
+        assert!(matches!(
+            mouse_read_action(&mk(MouseEventKind::ScrollDown, 50, 5), false, 0, 20, 28),
+            MouseRead::Key(KeyCode::Char('j'))
+        ));
+        // 目录点击 y=3（行2，top=10）→ 章 12
+        assert!(matches!(
+            mouse_read_action(
+                &mk(MouseEventKind::Down(MouseButton::Left), 5, 3),
+                false,
+                10,
+                20,
+                28
+            ),
+            MouseRead::GotoCh(12)
+        ));
+        // 正文左击 → 半页下
+        assert!(matches!(
+            mouse_read_action(
+                &mk(MouseEventKind::Down(MouseButton::Left), 40, 5),
+                false,
+                0,
+                20,
+                28
+            ),
+            MouseRead::Key(KeyCode::PageDown)
+        ));
+        // 正文右击 → 半页上
+        assert!(matches!(
+            mouse_read_action(
+                &mk(MouseEventKind::Down(MouseButton::Right), 40, 5),
+                false,
+                0,
+                20,
+                28
+            ),
+            MouseRead::Key(KeyCode::PageUp)
+        ));
+        // help 开：点击=关帮助
+        assert!(matches!(
+            mouse_read_action(
+                &mk(MouseEventKind::Down(MouseButton::Left), 40, 5),
+                true,
+                0,
+                20,
+                28
+            ),
+            MouseRead::Key(KeyCode::Esc)
+        ));
+        // 目录框外行（y=0）忽略
+        assert!(matches!(
+            mouse_read_action(
+                &mk(MouseEventKind::Down(MouseButton::Left), 5, 0),
+                false,
+                0,
+                20,
+                28
+            ),
+            MouseRead::None
+        ));
     }
 
     #[test]
