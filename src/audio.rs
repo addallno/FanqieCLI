@@ -432,6 +432,12 @@ async fn dl_one(
                     p.verbose,
                     content.as_deref(),
                     timeline.as_deref(),
+                    if timeline.is_some() {
+                        None
+                    } else {
+                        // 134r：无 speech 轴 → 真实时长按字数比例铺满
+                        fetch_audio_duration(&p.book_id, &ch.item_id, p.tone).await
+                    },
                 );
             }
             return Ok(());
@@ -468,6 +474,12 @@ async fn dl_one(
                                 p.verbose,
                                 content.as_deref(),
                                 timeline.as_deref(),
+                                if timeline.is_some() {
+                                    None
+                                } else {
+                                    // 134r：无 speech 轴 → 真实时长按字数比例铺满
+                                    fetch_audio_duration(&p.book_id, &ch.item_id, p.tone).await
+                                },
                             );
                             return Ok(());
                         }
@@ -593,6 +605,12 @@ async fn dl_one(
                     p.verbose,
                     content.as_deref(),
                     timeline.as_deref(),
+                    if timeline.is_some() {
+                        None
+                    } else {
+                        // 134r：无 speech 轴 → 真实时长按字数比例铺满
+                        fetch_audio_duration(&p.book_id, &ch.item_id, p.tone).await
+                    },
                 );
                 return Ok(());
             }
@@ -796,21 +814,42 @@ pub fn gen_lrc_text(ch: &Chapter) -> String {
     )
 }
 
-pub fn gen_lrc_text_full(ch: &Chapter, content: &str) -> String {
+pub fn gen_lrc_text_full(ch: &Chapter, content: &str, duration: Option<f64>) -> String {
     let heading = util::chapter_heading(ch);
     let mut out = format!("[ti:{}]\n[ar:fq]\n[00:00.00]{}\n", heading, heading);
-    let mut sec: u32 = 3;
-    for line in content.lines() {
-        let t = line.trim();
-        if t.is_empty() || t.len() < 5 {
-            continue;
+    let lines: Vec<&str> = content
+        .lines()
+        .map(|t| t.trim())
+        .filter(|t| !t.is_empty() && t.len() >= 5)
+        .collect();
+    match duration {
+        // 134r：真实时长（video_duration）→ 按字数比例铺满（听文精确对齐）
+        Some(dur) if dur > 3.0 && !lines.is_empty() => {
+            let total: f64 = lines.iter().map(|t| t.chars().count() as f64).sum();
+            let span = dur - 3.0;
+            let mut acc = 0.0f64;
+            for t in &lines {
+                let sec = 3.0 + acc / total * span;
+                out.push_str(&format!("[{:02}:{:05.2}]", (sec as u32) / 60, sec % 60.0));
+                out.push_str(t);
+                out.push('\n');
+                acc += t.chars().count() as f64;
+            }
         }
-        let m = sec / 60;
-        let s = sec % 60;
-        out.push_str(&format!("[{:02}:{:05.2}]", m, s as f64));
-        out.push_str(t);
-        out.push('\n');
-        sec += (t.len() as f64 / 3.5).max(1.0) as u32;
+        // 退化估算（无时长接口）：chars 计数 + 4.4 字/秒——原 t.len() 是**字节**
+        //（中文 3B/字 → 0.86s/字，LRC 系统性超前音频 3.7 倍）；
+        // 语速 3.5→4.4 字/秒（NewAudio 实测 ~2000 字/500s ≈ 4.4）
+        _ => {
+            let mut sec: u32 = 3;
+            for t in &lines {
+                let m = sec / 60;
+                let s = sec % 60;
+                out.push_str(&format!("[{:02}:{:05.2}]", m, s as f64));
+                out.push_str(t);
+                out.push('\n');
+                sec += (t.chars().count() as f64 / 4.4).max(1.0) as u32;
+            }
+        }
     }
     out
 }
@@ -829,6 +868,26 @@ pub async fn fetch_timeline(item_id: &str) -> Option<String> {
     }
     let s = v.get("data")?.get("speech_text")?.as_str()?;
     (!s.trim().is_empty()).then(|| s.to_string())
+}
+
+/// 134r：音频真实时长——GET /api/v1/audio/books/{book}/chapters/{ch} 的
+/// video_model.video_duration（秒）。LRC 无 speech 轴时按字数比例铺满此时长。
+pub async fn fetch_audio_duration(book_id: &str, item_id: &str, tone: usize) -> Option<f64> {
+    if item_id.is_empty() {
+        return None;
+    }
+    let v = crate::fqapi::get_json(
+        &format!("/api/v1/audio/books/{book_id}/chapters/{item_id}"),
+        &format!("tone_id={tone}"),
+    )
+    .await
+    .ok()?;
+    if v.get("code").and_then(|c| c.as_i64()) != Some(0) {
+        return None;
+    }
+    let vm = v.get("data")?.get(0)?.get("video_model")?.as_str()?;
+    let parsed: serde_json::Value = serde_json::from_str(vm).ok()?;
+    parsed.get("video_duration")?.as_f64()
 }
 
 /// 听书 speech_text → LRC 文本。行格式 `[4450,0]<4450,0,0>文本`（毫秒时间戳）→ `[mm:ss.xx]文本`。
@@ -869,13 +928,14 @@ pub fn write_lrc_file(
     ch: &Chapter,
     content: Option<&str>,
     timeline: Option<&str>,
+    duration: Option<f64>,
 ) -> Result<(), String> {
     let lrc_path = path.with_extension("lrc");
     // 听书时间轴优先（真实时间戳），退化到正文估算/标题占位
     let text = match timeline {
         Some(s) => speech_to_lrc(ch, s),
         None => match content {
-            Some(c) => gen_lrc_text_full(ch, c),
+            Some(c) => gen_lrc_text_full(ch, c, duration),
             None => gen_lrc_text(ch),
         },
     };
@@ -892,6 +952,7 @@ pub fn embed_lrc(
     verbose: bool,
     content: Option<&str>,
     timeline: Option<&str>,
+    duration: Option<f64>,
 ) {
     use id3::frame::Lyrics;
     use id3::{Content, Frame, Tag, TagLike};
@@ -899,7 +960,7 @@ pub fn embed_lrc(
     let lrc_text = match timeline {
         Some(s) => speech_to_lrc(ch, s),
         None => match content {
-            Some(c) => gen_lrc_text_full(ch, c),
+            Some(c) => gen_lrc_text_full(ch, c, duration),
             None => gen_lrc_text(ch),
         },
     };
@@ -931,6 +992,7 @@ fn handle_lrc(
     verbose: bool,
     content: Option<&str>,
     timeline: Option<&str>,
+    duration: Option<f64>,
 ) {
     // MP4/m4a 不能用 ID3 嵌入歌词，embed/both 退化为外置 .lrc，避免写坏容器
     let is_mp3 = path
@@ -947,16 +1009,16 @@ fn handle_lrc(
     };
     match effective {
         "external" => {
-            if let Err(e) = write_lrc_file(path, ch, content, timeline) {
+            if let Err(e) = write_lrc_file(path, ch, content, timeline, duration) {
                 crate::util::note(&format!("  {RED}err{RST} LRC: {}", e));
             }
         }
-        "embed" => embed_lrc(path, ch, verbose, content, timeline),
+        "embed" => embed_lrc(path, ch, verbose, content, timeline, duration),
         "both" => {
-            if let Err(e) = write_lrc_file(path, ch, content, timeline) {
+            if let Err(e) = write_lrc_file(path, ch, content, timeline, duration) {
                 crate::util::note(&format!("  {RED}err{RST} LRC: {}", e));
             }
-            embed_lrc(path, ch, verbose, content, timeline);
+            embed_lrc(path, ch, verbose, content, timeline, duration);
         }
         _ => {}
     }
@@ -1056,6 +1118,7 @@ pub fn convert_tts_file(input: &Path, output_dir: Option<PathBuf>, p: &TtsParams
         p.verbose,
         Some(&text),
         None,
+        None, // TTS 无番茄时长
     );
 }
 
@@ -1154,6 +1217,7 @@ pub fn convert_tts_dir(input: &Path, output_dir: Option<PathBuf>, params: &TtsPa
                             params.verbose,
                             Some(&text),
                             None,
+                            None, // TTS 无番茄时长
                         );
                     }
                     pb.inc(1);
@@ -1216,6 +1280,68 @@ fn run_edge_tts(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 134r：真实时长 → 按字数比例铺满；末行时间 ≈ duration、单调递增。
+    #[test]
+    fn lrc_duration_spans_full_audio() {
+        let ch = Chapter {
+            index: 1,
+            item_id: "x".into(),
+            title: "第1章 测".into(),
+        };
+        let content = "第一行内容字数十个字\n第二行内容字数十个字\n第三行内容字数十个字\n第四行内容字数十个字";
+        let lrc = gen_lrc_text_full(&ch, content, Some(100.0));
+        let stamps: Vec<f64> = lrc
+            .lines()
+            .filter_map(|l| l.strip_prefix('['))
+            .filter_map(|l| l.split_once(']'))
+            .filter_map(|(ts, _)| {
+                let (m, rest) = ts.split_once(':')?;
+                let m: f64 = m.parse().ok()?;
+                let s: f64 = rest.parse().ok()?;
+                Some(m * 60.0 + s)
+            })
+            .collect();
+        assert!(stamps.len() >= 5, "heading+4 行: {}", stamps.len());
+        assert!(stamps.windows(2).all(|w| w[1] >= w[0]), "单调递增");
+        // 末行起点应接近 duration（差一个行距内：4 行等字数 → 行距 ~24s，起点 ≈ 100-24=76）
+        let last = *stamps.last().unwrap();
+        assert!((70.0..95.0).contains(&last), "末行起点 {last} 应铺近 100s");
+    }
+
+    /// 134r：估算版 chars 修正——中文 10 字/行按 4.4 字/s ≈ 2s 行距，
+    /// 原 bytes 版（30B/3.5≈8.6s）会超前 3.7 倍。
+    #[test]
+    fn lrc_estimate_uses_chars_not_bytes() {
+        let ch = Chapter {
+            index: 1,
+            item_id: "x".into(),
+            title: "第1章 测".into(),
+        };
+        let content = "十个字的中文行一个\n十个字的中文行二个\n十个字的中文行三个";
+        let lrc = gen_lrc_text_full(&ch, content, None);
+        let stamps: Vec<f64> = lrc
+            .lines()
+            .filter_map(|l| l.strip_prefix('['))
+            .filter_map(|l| l.split_once(']'))
+            .filter_map(|(ts, _)| {
+                let (m, rest) = ts.split_once(':')?;
+                Some(m.parse::<f64>().ok()? * 60.0 + rest.parse::<f64>().ok()?)
+            })
+            .collect();
+        // heading=0s，行1=3s、行2≈3+10/4.4≈5.3、行3≈7.5 → 全长 < 12s（bytes 版 > 20s）
+        assert!(stamps.len() >= 4);
+        assert!(
+            stamps[1] >= 3.0 && stamps[1] < 4.0,
+            "行1 = 3s: {}",
+            stamps[1]
+        );
+        assert!(
+            *stamps.last().unwrap() < 12.0,
+            "估算全长 {} 应 < 12s（bytes 版 >20s）",
+            stamps.last().unwrap()
+        );
+    }
 
     /// 105：mp4a+dOps 混搭 → tag 改 Opus；标准封装/无关文件不动。
     #[test]
