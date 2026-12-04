@@ -876,7 +876,8 @@ async fn loop_with(
                         // 横滑=翻页（左滑=下一页；过半屏宽翻一次并扣减）
                         Some((crate::util::GestureAxisKind::H, d)) => {
                             h_acc += d;
-                            let half = (width as i32 / 2).max(1);
+                            // 134n：翻页阈值 半屏→1/4 屏（min 8 列）——移动端 swipe 心智
+                            let half = ((width as i32 / 4).max(8)).min(width as i32 / 2).max(1);
                             while h_acc.abs() >= half {
                                 let dir = if h_acc > 0 { -1 } else { 1 }; // 右滑=上页、左滑=下页
                                 if apply_action(Action::PageFlip(dir), rd, height) {

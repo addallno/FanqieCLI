@@ -695,7 +695,12 @@ pub struct GestureAxis {
     /// (x, y) 上一个 Drag/锚点
     last: Option<(i32, i32)>,
     axis: Option<GestureAxisKind>,
+    /// 134n：锁轴前累计位移（首点方向不可靠——微抖锁错轴=跳行/竖横双触发根因）
+    acc: (i32, i32),
 }
+
+/// 134n：锁轴阈值（累计位移 ≥ 此值才定轴，px）。
+const GESTURE_LOCK_PX: i32 = 4;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum GestureAxisKind {
@@ -706,20 +711,23 @@ pub enum GestureAxisKind {
 }
 
 impl GestureAxis {
-    /// 手势开始（Down）：锚定起点、清轴。
+    /// 手势开始（Down）：锚定起点、清轴、清累计。
     pub fn begin(&mut self, x: u16, y: u16) {
         self.last = Some((x as i32, y as i32));
         self.axis = None;
+        self.acc = (0, 0);
     }
 
     /// 手势结束（Up）：复位。
     pub fn reset(&mut self) {
         self.last = None;
         self.axis = None;
+        self.acc = (0, 0);
     }
 
-    /// 每个 Drag 点喂入。返回 (轴, 该轴位移增量)；首点未判轴或退化 Δ 返回 None。
-    /// 位移=当前点-上点（y 增=手指向下滑、x 增=向右滑）。
+    /// 每个 Drag 点喂入。返回 (轴, 该轴位移增量)；锁轴前或退化 Δ 返回 None。
+    /// 134n：先累计位移 ≥ GESTURE_LOCK_PX 再按累计方向锁轴（首点 1-2px 微抖
+    /// 锁错轴 → 后续整段手势量算错轴=跳行/竖横双触发；锁前不输出量）。
     pub fn feed(&mut self, x: u16, y: u16) -> Option<(GestureAxisKind, i32)> {
         let (px, py) = self.last?;
         let (cx, cy) = (x as i32, y as i32);
@@ -728,15 +736,18 @@ impl GestureAxis {
         let axis = match self.axis {
             Some(a) => a,
             None => {
-                if dx == 0 && dy == 0 {
-                    return None;
+                self.acc.0 += dx;
+                self.acc.1 += dy;
+                let (ax, ay) = self.acc;
+                if ax.abs() + ay.abs() < GESTURE_LOCK_PX {
+                    return None; // 未到阈值：不锁轴不输出
                 }
-                if dy.abs() > dx.abs() {
+                if ay.abs() > ax.abs() {
                     GestureAxisKind::V
-                } else if dx.abs() > dy.abs() {
+                } else if ax.abs() > ay.abs() {
                     GestureAxisKind::H
                 } else {
-                    return None; // 斜 45°：等下一点定轴
+                    return None; // 精确 45°：不锁，下点再判
                 }
             }
         };
@@ -830,6 +841,27 @@ mod tests {
         assert_eq!(g2.feed(30, 25), None); // 纯竖点在 H 轴下：dx=0 → 无量
         g2.reset();
         assert_eq!(g2.feed(1, 1), None); // 复位后无锚点
+    }
+
+    #[test]
+    fn gesture_axis_accumulates_before_lock() {
+        // 134n：锁轴前累计 ≥4px——微抖起手（先竖 2px 再横滑）最终锁 H（跳行/竖横双触发修复）
+        let mut g = GestureAxis::default();
+        g.begin(0, 0);
+        assert_eq!(g.feed(1, 2), None); // 累计 3 < 4：不锁不输出
+        assert_eq!(g.feed(10, 3), Some((GestureAxisKind::H, 9))); // 累计 (11,5) → 横主导锁 H、dx=9
+                                                                  // 锁前多点分步
+        let mut g2 = GestureAxis::default();
+        g2.begin(0, 0);
+        assert_eq!(g2.feed(1, 0), None); // 累计 (1,0) =1
+        assert_eq!(g2.feed(2, 1), None); // 累计 (2,1) =3 <4
+        assert_eq!(g2.feed(5, 1), Some((GestureAxisKind::H, 3))); // 累计 (5,1) 锁 H、dx=3
+                                                                  // 锁前纯竖微抖未到阈值即复位 → 不产生意外竖滚
+        let mut g3 = GestureAxis::default();
+        g3.begin(50, 50);
+        assert_eq!(g3.feed(50, 52), None); // 累计 2 < 4
+        g3.reset();
+        assert_eq!(g3.feed(50, 60), None); // 复位后锚点丢
     }
 
     #[test]
