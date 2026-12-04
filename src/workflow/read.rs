@@ -865,12 +865,13 @@ async fn loop_with(
                     match gesture.feed(m.column, m.row) {
                         // 竖滑=内容平移（手指下拖 d>0=看上方 → scroll 上移）
                         Some((crate::util::GestureAxisKind::V, d)) => {
+                            // 134o：竖滑=纯视窗/选择移动，光标钉住、不跨章
                             if rd.help_shown {
                                 apply_action(Action::HelpScroll(-d as i16), rd, height);
                             } else if rd.focus == Focus::Nav {
-                                apply_action(Action::CursorMove(-d), rd, height);
+                                apply_action(Action::SelMove(-d), rd, height); // 目录选择（clamp 不跨章）
                             } else {
-                                apply_action(Action::Scroll(-d), rd, height);
+                                scroll_by_clamp(rd, -d, height); // 正文章内平移
                             }
                         }
                         // 横滑=翻页（左滑=下一页；过半屏宽翻一次并扣减）
@@ -916,11 +917,9 @@ async fn loop_with(
                             return Ok(());
                         }
                     }
-                    // 134l：滚轮直滚正文（Scroll 分支自带 sync_cursor_from_view 光标跟随）
+                    // 134o：滚轮=章内 clamp 直滚、**光标钉住原段**（不走 apply_action 避开切章+sync）
                     MouseRead::Scroll(d) => {
-                        if apply_action(Action::Scroll(d), rd, height) {
-                            return Ok(());
-                        }
+                        scroll_by_clamp(rd, d, height);
                     }
                     MouseRead::GotoCh(i) => {
                         if i < rd.chs.len() {
@@ -1441,12 +1440,22 @@ fn sync_cursor_from_view(rd: &mut Reader, height: u16) {
 }
 
 fn scroll_by(rd: &mut Reader, delta: i32, height: u16) {
+    scroll_inner(rd, delta, height, true)
+}
+
+/// 134o：章内滚动（wrap=false）——到章首/章尾 clamp 停住，**永不跨章**。
+/// 鼠标滚轮/手势竖滑用（切章只走翻页类：PageFlip/横滑/tap/键位 <>）。
+fn scroll_by_clamp(rd: &mut Reader, delta: i32, height: u16) {
+    scroll_inner(rd, delta, height, false)
+}
+
+fn scroll_inner(rd: &mut Reader, delta: i32, height: u16, wrap: bool) {
     let view = rd.view_h(height);
     let max = rd.lines.len().saturating_sub(view as usize) as i64;
     let next = (rd.scroll as i64 + delta as i64).clamp(0, max);
     // 仅逐行/半页级滚动到底（含已停在底部）自动进下一章；G 等大跳停在章尾
-    // ⑥ 首行↑：上滚到顶且小幅 → 上一章（落章尾）
-    if delta < 0 && (-delta) as u16 <= view && next == 0 && rd.cur > 0 {
+    // ⑥ 首行↑：上滚到顶且小幅 → 上一章（落章尾）；134o：wrap=false 不跨章
+    if wrap && delta < 0 && (-delta) as u16 <= view && next == 0 && rd.cur > 0 {
         rd.flip_anim = Some((rd.scroll, -1)); // 112③
         rd.cur -= 1;
         rd.scroll = 0;
@@ -1455,7 +1464,7 @@ fn scroll_by(rd: &mut Reader, delta: i32, height: u16) {
         return;
     }
     let small = delta > 0 && delta as i64 <= view as i64;
-    if small && next == max && rd.cur + 1 < rd.chs.len() {
+    if wrap && small && next == max && rd.cur + 1 < rd.chs.len() {
         rd.flip_anim = Some((rd.scroll, 1)); // 112③
         rd.cur += 1;
         rd.scroll = 0;
@@ -3211,6 +3220,45 @@ mod tests {
         scroll_by(&mut rd, i32::MAX / 2, 10);
         scroll_by(&mut rd, 1, 10);
         assert_eq!(rd.cur, 1, "末章不越界");
+    }
+
+    #[test]
+    fn scroll_clamp_never_crosses_chapter() {
+        // 134o：滚轮/手势 clamp 版——章首/章尾停住不跨章；wrap 版（键盘）照旧
+        let mut rd = Reader::new(
+            "t".into(),
+            vec![
+                Chapter {
+                    index: 1,
+                    item_id: "a".into(),
+                    title: "一".into(),
+                },
+                Chapter {
+                    index: 2,
+                    item_id: "b".into(),
+                    title: "二".into(),
+                },
+            ],
+        );
+        rd.lines = (0..100).map(|i| Line::from(format!("L{i}"))).collect();
+        let max = 100 - rd.view_h(10) as usize;
+        // 滚到章尾：停住不进下一章
+        scroll_by_clamp(&mut rd, i32::MAX / 2, 10);
+        assert_eq!(rd.scroll as usize, max, "底 clamp");
+        scroll_by_clamp(&mut rd, 1, 10);
+        assert_eq!(rd.cur, 0, "到尾不跨章");
+        assert_eq!(rd.scroll as usize, max, "仍贴底");
+        // 滚回章首：停住不回上一章（cur 已 0 无上章，验证 scroll 停 0 + 光标不动）
+        rd.cursor = 7;
+        scroll_by_clamp(&mut rd, -(i32::MAX / 2), 10);
+        assert_eq!(rd.scroll, 0, "顶 clamp");
+        scroll_by_clamp(&mut rd, -1, 10);
+        assert_eq!(rd.cur, 0, "到首不跨章");
+        assert_eq!(rd.cursor, 7, "滚轮不动光标（钉住原段）");
+        // 对照：wrap 版滚到底再 +1 → 照旧跨章
+        scroll_by(&mut rd, i32::MAX / 2, 10);
+        scroll_by(&mut rd, 1, 10);
+        assert_eq!(rd.cur, 1, "wrap 键盘版照旧跨章");
     }
 
     #[test]
