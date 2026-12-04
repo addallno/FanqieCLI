@@ -780,6 +780,7 @@ async fn loop_with(
     let mut shown: u16 = rd.scroll; // 上次绘制的窗口起点（103⑮ 过渡动画基准）
     let mut gesture = crate::util::GestureAxis::default(); // 134l 拖动方向检测
     let mut h_acc: i32 = 0; // 134l 横滑累计（过半屏宽=翻一页）
+    let mut backlog: std::collections::VecDeque<Event> = std::collections::VecDeque::new(); // 134q 合并挤出的异型事件（保序）
     loop {
         if rd.need_load {
             // 124：正文未就绪先画骨架帧（目录+框+底框已就绪、正文区空）——
@@ -829,7 +830,48 @@ async fn loop_with(
         }
         drop(_full_sg);
         shown = rd.scroll;
-        let ev = event::read().map_err(|e| e.to_string())?;
+        let ev = match backlog.pop_front() {
+            Some(e) => e,
+            None => {
+                let e0 = event::read().map_err(|e| e.to_string())?;
+                // 134q：同批滚轮合并——正文焦点连续滚轮事件 drain 累计，一次
+                // scroll+draw（原逐事件处理 14ms/个 > 事件 3ms 到达 = 队列积压 2s+，
+                // 用户感知「卡」）。异型事件入 backlog 保序（在被吸滚轮之后）。
+                let scroll_dir = |e: &Event| match e {
+                    Event::Mouse(m) => match m.kind {
+                        crossterm::event::MouseEventKind::ScrollUp => Some(-3),
+                        crossterm::event::MouseEventKind::ScrollDown => Some(3),
+                        _ => None,
+                    },
+                    _ => None,
+                };
+                if let Some(d) = scroll_dir(&e0) {
+                    if rd.focus == Focus::Content && !rd.help_shown {
+                        let mut acc = d;
+                        while event::poll(std::time::Duration::ZERO).unwrap_or(false) {
+                            let e = event::read().map_err(|e| e.to_string())?;
+                            let d2 = scroll_dir(&e);
+                            match d2 {
+                                Some(dd) => acc += dd,
+                                None => {
+                                    backlog.push_back(e);
+                                    break;
+                                }
+                            }
+                        }
+                        scroll_by_clamp(rd, acc, height);
+                        match backlog.pop_front() {
+                            Some(e2) => e2,
+                            None => continue,
+                        }
+                    } else {
+                        e0
+                    }
+                } else {
+                    e0
+                }
+            }
+        };
         match ev {
             Event::Resize(w, h) => {
                 width = w;
