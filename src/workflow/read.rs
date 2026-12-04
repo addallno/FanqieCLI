@@ -896,9 +896,11 @@ async fn loop_with(
                     &m,
                     rd.help_shown,
                     rd.focus == Focus::Nav,
+                    rd.zen,
                     toc_top,
                     toc_rows,
                     nav,
+                    width,
                 ) {
                     MouseRead::Key(code) => {
                         let act = on_key(code, rd, height);
@@ -1589,13 +1591,16 @@ pub(crate) enum MouseRead {
     None,
 }
 
+#[allow(clippy::too_many_arguments)] // 134p：四象限+zen+tap 显式参数优于 ctx struct（单点映射函数）
 pub(crate) fn mouse_read_action(
     m: &crossterm::event::MouseEvent,
     help_shown: bool,
     nav_focus: bool,
+    zen: bool,
     toc_top: usize,
     toc_rows: usize,
     nav_w: u16,
+    width: u16,
 ) -> MouseRead {
     use crossterm::event::{MouseButton, MouseEventKind};
     if help_shown {
@@ -1622,8 +1627,16 @@ pub(crate) fn mouse_read_action(
                 MouseRead::Scroll(3)
             }
         }
-        // 134m：点击四象限——未聚焦点窗格=只聚焦（≈Tab）；已聚焦点内容=操作
+        // 134m 焦点门禁 + 134p tap 翻页：正文/zen 点击=移动端阅读器二分翻页
         MouseEventKind::Down(MouseButton::Left) => {
+            if zen {
+                // 134p：zen 单栏全屏二分 tap——左半=上一页、右半=下一页
+                return if m.column < width / 2 {
+                    MouseRead::Key(KeyCode::Left)
+                } else {
+                    MouseRead::Key(KeyCode::Right)
+                };
+            }
             if m.column < nav_w {
                 let row = m.row as usize;
                 let in_rows = row >= 1 && row - 1 < toc_rows;
@@ -1641,7 +1654,14 @@ pub(crate) fn mouse_read_action(
             } else if nav_focus {
                 MouseRead::BackContent // 已在目录：点正文=只聚焦回正文
             } else {
-                MouseRead::Key(KeyCode::PageDown) // 正文已聚焦：半页下
+                // 134p：正文 tap 二分（移动端阅读器）——左半=上一页、右半=下一页
+                //（PageFlip 整页；半页翻保留给键盘 ./,）
+                let mid = nav_w + (width - nav_w) / 2;
+                if m.column < mid {
+                    MouseRead::Key(KeyCode::Left)
+                } else {
+                    MouseRead::Key(KeyCode::Right)
+                }
             }
         }
         MouseEventKind::Down(MouseButton::Right) => MouseRead::Key(KeyCode::PageUp), // 正文：半页上
@@ -3367,6 +3387,18 @@ mod tests {
         assert!(row_of(&bot, "关闭返回").is_some(), "滚到底底部提示可见");
     }
 
+    /// 134p：单测快捷调用（zen=false、width=80）；zen/tap 新语义直调原函数。
+    fn mra(
+        m: &crossterm::event::MouseEvent,
+        help: bool,
+        nav_focus: bool,
+        toc_top: usize,
+        toc_rows: usize,
+        nav_w: u16,
+    ) -> MouseRead {
+        mouse_read_action(m, help, nav_focus, false, toc_top, toc_rows, nav_w, 80)
+    }
+
     #[test]
     fn mouse_read_action_mapping() {
         // 134i：滚动=k/j、目录点击=跳章、正文左/右击=半页、help 点击=关
@@ -3379,7 +3411,7 @@ mod tests {
         };
         // 134l：正文滚轮=直滚内容（k/j 仅目录焦点）
         assert!(matches!(
-            mouse_read_action(
+            mra(
                 &mk(MouseEventKind::ScrollUp, 50, 5),
                 false,
                 false,
@@ -3390,7 +3422,7 @@ mod tests {
             MouseRead::Scroll(-3)
         ));
         assert!(matches!(
-            mouse_read_action(
+            mra(
                 &mk(MouseEventKind::ScrollDown, 50, 5),
                 false,
                 false,
@@ -3402,7 +3434,7 @@ mod tests {
         ));
         // 目录焦点滚轮=sel 键语义（134l-todo）
         assert!(matches!(
-            mouse_read_action(
+            mra(
                 &mk(MouseEventKind::ScrollDown, 50, 5),
                 false,
                 true,
@@ -3414,7 +3446,7 @@ mod tests {
         ));
         // 134m 四象限：未聚焦点目录=只聚焦；已聚焦点行=跳章；目录焦点点正文=只聚焦回；正文点正文=半页
         assert!(matches!(
-            mouse_read_action(
+            mra(
                 &mk(MouseEventKind::Down(MouseButton::Left), 5, 3),
                 false,
                 false,
@@ -3425,7 +3457,7 @@ mod tests {
             MouseRead::FocusToc
         ));
         assert!(matches!(
-            mouse_read_action(
+            mra(
                 &mk(MouseEventKind::Down(MouseButton::Left), 5, 3),
                 false,
                 true,
@@ -3436,7 +3468,7 @@ mod tests {
             MouseRead::GotoCh(12)
         ));
         assert!(matches!(
-            mouse_read_action(
+            mra(
                 &mk(MouseEventKind::Down(MouseButton::Left), 40, 5),
                 false,
                 true,
@@ -3446,8 +3478,9 @@ mod tests {
             ),
             MouseRead::BackContent
         ));
+        // 134p：正文 tap 左半(40<54)=上一页
         assert!(matches!(
-            mouse_read_action(
+            mra(
                 &mk(MouseEventKind::Down(MouseButton::Left), 40, 5),
                 false,
                 false,
@@ -3455,23 +3488,50 @@ mod tests {
                 20,
                 28
             ),
-            MouseRead::Key(KeyCode::PageDown)
+            MouseRead::Key(KeyCode::Left)
         ));
-        // 正文左击 → 半页下
+        // 134p：正文 tap 右半(60≥54)=下一页
         assert!(matches!(
-            mouse_read_action(
-                &mk(MouseEventKind::Down(MouseButton::Left), 40, 5),
+            mra(
+                &mk(MouseEventKind::Down(MouseButton::Left), 60, 5),
                 false,
                 false,
                 0,
                 20,
                 28
             ),
-            MouseRead::Key(KeyCode::PageDown)
+            MouseRead::Key(KeyCode::Right)
+        ));
+        // 134p：zen 全屏二分——x=20<40=上页、x=50≥40=下页（直调原函数带 zen）
+        assert!(matches!(
+            mouse_read_action(
+                &mk(MouseEventKind::Down(MouseButton::Left), 20, 5),
+                false,
+                false,
+                true,
+                0,
+                20,
+                28,
+                80
+            ),
+            MouseRead::Key(KeyCode::Left)
+        ));
+        assert!(matches!(
+            mouse_read_action(
+                &mk(MouseEventKind::Down(MouseButton::Left), 50, 5),
+                false,
+                false,
+                true,
+                0,
+                20,
+                28,
+                80
+            ),
+            MouseRead::Key(KeyCode::Right)
         ));
         // 正文右击 → 半页上
         assert!(matches!(
-            mouse_read_action(
+            mra(
                 &mk(MouseEventKind::Down(MouseButton::Right), 40, 5),
                 false,
                 false,
@@ -3483,7 +3543,7 @@ mod tests {
         ));
         // help 开：点击=关帮助
         assert!(matches!(
-            mouse_read_action(
+            mra(
                 &mk(MouseEventKind::Down(MouseButton::Left), 40, 5),
                 true,
                 false,
@@ -3495,7 +3555,7 @@ mod tests {
         ));
         // 134m：框外行未聚焦点=聚焦目录；已聚焦点框外=忽略
         assert!(matches!(
-            mouse_read_action(
+            mra(
                 &mk(MouseEventKind::Down(MouseButton::Left), 5, 0),
                 false,
                 false,
@@ -3506,7 +3566,7 @@ mod tests {
             MouseRead::FocusToc
         ));
         assert!(matches!(
-            mouse_read_action(
+            mra(
                 &mk(MouseEventKind::Down(MouseButton::Left), 5, 0),
                 false,
                 true,
