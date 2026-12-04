@@ -904,6 +904,17 @@ async fn loop_with(
                             return Ok(());
                         }
                     }
+                    // 134m：越区点击=只聚焦（不叠加跳章/翻页）
+                    MouseRead::FocusToc => {
+                        if apply_action(Action::FocusToc, rd, height) {
+                            return Ok(());
+                        }
+                    }
+                    MouseRead::BackContent => {
+                        if apply_action(Action::BackContent, rd, height) {
+                            return Ok(());
+                        }
+                    }
                     // 134l：滚轮直滚正文（Scroll 分支自带 sync_cursor_from_view 光标跟随）
                     MouseRead::Scroll(d) => {
                         if apply_action(Action::Scroll(d), rd, height) {
@@ -1562,6 +1573,9 @@ pub(crate) enum MouseRead {
     GotoCh(usize),
     /// 134l：滚轮直滚正文（±行，绕过光标键代理）
     Scroll(i32),
+    /// 134m：点击越区=只聚焦（不叠加内容操作）
+    FocusToc,
+    BackContent,
     None,
 }
 
@@ -1598,17 +1612,26 @@ pub(crate) fn mouse_read_action(
                 MouseRead::Scroll(3)
             }
         }
+        // 134m：点击四象限——未聚焦点窗格=只聚焦（≈Tab）；已聚焦点内容=操作
         MouseEventKind::Down(MouseButton::Left) => {
             if m.column < nav_w {
-                // 目录区：可视行 → 章（toc_top 起）
                 let row = m.row as usize;
-                if row >= 1 && row - 1 < toc_rows {
-                    MouseRead::GotoCh(toc_top + row - 1)
+                let in_rows = row >= 1 && row - 1 < toc_rows;
+                if nav_focus {
+                    // 已聚焦：点行=跳章、框外忽略
+                    if in_rows {
+                        MouseRead::GotoCh(toc_top + row - 1)
+                    } else {
+                        MouseRead::None
+                    }
                 } else {
-                    MouseRead::None
+                    // 未聚焦：任何目录区点击=只聚焦，不跳章
+                    MouseRead::FocusToc
                 }
+            } else if nav_focus {
+                MouseRead::BackContent // 已在目录：点正文=只聚焦回正文
             } else {
-                MouseRead::Key(KeyCode::PageDown) // 正文：半页下
+                MouseRead::Key(KeyCode::PageDown) // 正文已聚焦：半页下
             }
         }
         MouseEventKind::Down(MouseButton::Right) => MouseRead::Key(KeyCode::PageUp), // 正文：半页上
@@ -3340,7 +3363,7 @@ mod tests {
             ),
             MouseRead::Key(KeyCode::Char('j'))
         ));
-        // 目录点击 y=3（行2，top=10）→ 章 12
+        // 134m 四象限：未聚焦点目录=只聚焦；已聚焦点行=跳章；目录焦点点正文=只聚焦回；正文点正文=半页
         assert!(matches!(
             mouse_read_action(
                 &mk(MouseEventKind::Down(MouseButton::Left), 5, 3),
@@ -3350,7 +3373,40 @@ mod tests {
                 20,
                 28
             ),
+            MouseRead::FocusToc
+        ));
+        assert!(matches!(
+            mouse_read_action(
+                &mk(MouseEventKind::Down(MouseButton::Left), 5, 3),
+                false,
+                true,
+                10,
+                20,
+                28
+            ),
             MouseRead::GotoCh(12)
+        ));
+        assert!(matches!(
+            mouse_read_action(
+                &mk(MouseEventKind::Down(MouseButton::Left), 40, 5),
+                false,
+                true,
+                10,
+                20,
+                28
+            ),
+            MouseRead::BackContent
+        ));
+        assert!(matches!(
+            mouse_read_action(
+                &mk(MouseEventKind::Down(MouseButton::Left), 40, 5),
+                false,
+                false,
+                10,
+                20,
+                28
+            ),
+            MouseRead::Key(KeyCode::PageDown)
         ));
         // 正文左击 → 半页下
         assert!(matches!(
@@ -3388,12 +3444,23 @@ mod tests {
             ),
             MouseRead::Key(KeyCode::Esc)
         ));
-        // 目录框外行（y=0）忽略
+        // 134m：框外行未聚焦点=聚焦目录；已聚焦点框外=忽略
         assert!(matches!(
             mouse_read_action(
                 &mk(MouseEventKind::Down(MouseButton::Left), 5, 0),
                 false,
                 false,
+                0,
+                20,
+                28
+            ),
+            MouseRead::FocusToc
+        ));
+        assert!(matches!(
+            mouse_read_action(
+                &mk(MouseEventKind::Down(MouseButton::Left), 5, 0),
+                false,
+                true,
                 0,
                 20,
                 28
