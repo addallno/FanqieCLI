@@ -424,7 +424,21 @@ async fn dl_one(
             let lrc_path = existing.with_extension("lrc");
             if p.lrc_mode != "off" && !lrc_path.exists() {
                 let content = api.fetch_content(&ch.item_id).await.ok();
-                let timeline = fetch_timeline(&ch.item_id).await;
+                let timeline = match fetch_timeline(&ch.item_id).await {
+                    Some(t) => Some(t),
+                    // 12g：speech 轴缺失 → timepoint 句级真轴（TTS/真人双轨），失败退 duration 比例
+                    None => {
+                        fetch_timepoint(
+                            &api.reqwest_client,
+                            &p.book_id,
+                            &ch.item_id,
+                            p.tone,
+                            content.as_deref().unwrap_or(""),
+                            &util::chapter_heading(ch),
+                        )
+                        .await
+                    }
+                };
                 handle_lrc(
                     &existing,
                     ch,
@@ -466,6 +480,22 @@ async fn dl_one(
                                 fetch_timeline(&ch.item_id).await
                             } else {
                                 None
+                            };
+                            // 12g：speech 轴缺失 → timepoint 句级真轴（TTS/真人双轨），失败退 duration 比例
+                            let timeline = match timeline {
+                                Some(t) => Some(t),
+                                None if p.lrc_mode != "off" => {
+                                    fetch_timepoint(
+                                        &api.reqwest_client,
+                                        &p.book_id,
+                                        &ch.item_id,
+                                        p.tone,
+                                        content.as_deref().unwrap_or(""),
+                                        &util::chapter_heading(ch),
+                                    )
+                                    .await
+                                }
+                                None => None,
                             };
                             handle_lrc(
                                 &existing,
@@ -597,6 +627,22 @@ async fn dl_one(
                     fetch_timeline(&ch.item_id).await
                 } else {
                     None
+                };
+                // 12g：speech 轴缺失 → timepoint 句级真轴（TTS/真人双轨），失败退 duration 比例
+                let timeline = match timeline {
+                    Some(t) => Some(t),
+                    None if p.lrc_mode != "off" => {
+                        fetch_timepoint(
+                            &api.reqwest_client,
+                            &p.book_id,
+                            &ch.item_id,
+                            p.tone,
+                            content.as_deref().unwrap_or(""),
+                            &util::chapter_heading(ch),
+                        )
+                        .await
+                    }
+                    None => None,
                 };
                 handle_lrc(
                     &final_path,
@@ -888,6 +934,126 @@ pub async fn fetch_audio_duration(book_id: &str, item_id: &str, tone: usize) -> 
     let vm = v.get("data")?.get(0)?.get("video_model")?.as_str()?;
     let parsed: serde_json::Value = serde_json::from_str(vm).ok()?;
     parsed.get("video_duration")?.as_f64()
+}
+
+/// 12g：timepoint 句级真轴 → speech 行格式（`[ms,0]<ms,sp,ep>text`，交 speech_to_lrc）。
+/// 双轨：req_type=2（audio/真人讲书）先试，失败/101041 降 1（tts/TTS·文字版）。
+/// content=strip 后正文；失败/无句 → None（调用处回退 duration 比例，仅作最后兜底）。
+pub async fn fetch_timepoint(
+    client: &reqwest::Client,
+    book_id: &str,
+    item_id: &str,
+    tone: usize,
+    content: &str,
+    heading: &str,
+) -> Option<String> {
+    if item_id.is_empty() || content.is_empty() {
+        return None;
+    }
+    let dev = format!(
+        "{:016}",
+        7_000_000_000_000_000u64 + rand::random::<u64>() % 100_000_000_000
+    );
+    let common =
+        fqapi_core::endpoints::book::DIRECTORY_READING_QUERY_SUFFIX.replace("{device_id}", &dev);
+    for rt in [2u8, 1u8] {
+        let url = format!(
+            "https://reading.snssdk.com/reading/reader/audio/timepoint/\
+             ?book_id={book_id}&item_id={item_id}&req_type={rt}&tone_id={tone}{common}"
+        );
+        let Ok(resp) = client
+            .get(&url)
+            .header("X-Xs-From-Web", "0")
+            .header(reqwest::header::USER_AGENT, "okhttp/5.0.0-alpha.2")
+            .send()
+            .await
+        else {
+            continue; // 网络失败试另一轨
+        };
+        let Ok(txt) = resp.text().await else {
+            continue;
+        };
+        let Ok(v) = serde_json::from_str::<serde_json::Value>(&txt) else {
+            continue; // 非 JSON（错误页）试另一轨
+        };
+        if v.get("code").and_then(|c| c.as_i64()) == Some(0) {
+            return timepoint_to_speech(&v, content, heading);
+        }
+        // code≠0（101041 AUDIO_SYNC_NOT_SUPPORT / 101049 TTS_MAY_HASNT_PRODUCT…）→ 试另一轨
+    }
+    None
+}
+
+/// 正文分段（para=服务端 `<p idx>` 索引）双形态：
+/// ① HTML strip 源（core_content）：段界 `\n\n`（空 `<p></p>` 的空段滤除后与 idx 对齐）；
+/// ② 纯文本源（legacy/batch，单 `\n` 分段且首行=章节标题）：跳过标题行（=10000 段）后按行对齐。
+fn split_paras<'a>(content: &'a str, heading: &str) -> Vec<&'a str> {
+    if content.contains("\n\n") {
+        content.split("\n\n").filter(|s| !s.is_empty()).collect()
+    } else {
+        let mut it = content.split('\n').filter(|s| !s.is_empty());
+        if it.clone().next().map(str::trim) == Some(heading.trim()) && !heading.is_empty() {
+            it.next(); // 标题行=10000 段，不占 para
+        }
+        it.collect()
+    }
+}
+
+/// time_points → speech 行。10000=标题段跳过（LRC 头已有 [00:00.00] 标题）；
+/// end_para_off=inclusive（177 实测：尾标点在 end 位，[start,end) 会漏）。
+fn timepoint_to_speech(v: &serde_json::Value, content: &str, heading: &str) -> Option<String> {
+    let pts = v.get("data")?.get("time_points")?.as_array()?;
+    let paras = split_paras(content, heading);
+    let mut out = String::new();
+    for p in pts {
+        let sp = match p.get("start_para").and_then(|x| x.as_i64()) {
+            Some(x) if (0..10000).contains(&x) => x as usize,
+            _ => continue, // 10000=标题段 / 缺字段
+        };
+        let ep = p
+            .get("end_para")
+            .and_then(|x| x.as_i64())
+            .filter(|&x| (0..10000).contains(&x))
+            .map(|x| x as usize)
+            .unwrap_or(sp);
+        let so = p
+            .get("start_para_off")
+            .and_then(|x| x.as_i64())
+            .unwrap_or(0)
+            .max(0) as usize;
+        let eo = p
+            .get("end_para_off")
+            .and_then(|x| x.as_i64())
+            .unwrap_or(0)
+            .max(0) as usize;
+        let ms = p.get("start_time").and_then(|x| x.as_u64()).unwrap_or(0);
+        let Some(seg) = cut_sentence(&paras, sp, so, ep, eo) else {
+            continue;
+        };
+        if seg.is_empty() {
+            continue;
+        }
+        out.push_str(&format!("[{ms},0]<{ms},{sp},{ep}>{seg}\n"));
+    }
+    (!out.is_empty()).then_some(out)
+}
+
+/// chars 级切句：同段 [so..=eo]（inclusive）；跨段拼接（177 实测 0 跨段，保险）。
+fn cut_sentence(paras: &[&str], sp: usize, so: usize, ep: usize, eo: usize) -> Option<String> {
+    let p_start = *paras.get(sp)?;
+    if sp == ep {
+        let chars: Vec<char> = p_start.chars().collect();
+        let end = (eo + 1).min(chars.len());
+        return (so < end).then(|| chars[so..end].iter().collect());
+    }
+    let mut s: Vec<char> = p_start.chars().skip(so).collect();
+    for mid in sp + 1..ep {
+        s.push('\n');
+        s.extend(paras.get(mid)?.chars());
+    }
+    s.push('\n');
+    s.extend(paras.get(ep)?.chars().take(eo + 1));
+    Some(s.into_iter().collect())
 }
 
 /// 听书 speech_text → LRC 文本。行格式 `[4450,0]<4450,0,0>文本`（毫秒时间戳）→ `[mm:ss.xx]文本`。
@@ -1307,6 +1473,49 @@ mod tests {
         // 末行起点应接近 duration（差一个行距内：4 行等字数 → 行距 ~24s，起点 ≈ 100-24=76）
         let last = *stamps.last().unwrap();
         assert!((70.0..95.0).contains(&last), "末行起点 {last} 应铺近 100s");
+    }
+
+    /// 12g：timepoint 切句——10000 标题段跳过、end_para_off=inclusive（尾标点在 end 位）、
+    /// 空 <p> 段滤除后 para=<p idx> 对齐（177 实测形态）。
+    #[test]
+    fn timepoint_cut_inclusive_and_title_skip() {
+        let v: serde_json::Value = serde_json::from_str(
+            r#"{"code":0,"data":{"time_points":[
+                {"start_time":0,"end_time":4105,"start_para":10000,"start_para_off":0,"end_para":10000,"end_para_off":14},
+                {"start_time":4105,"end_time":5000,"start_para":1,"start_para_off":0,"end_para":1,"end_para_off":4},
+                {"start_time":5000,"end_time":6000,"start_para":1,"start_para_off":5,"end_para":1,"end_para_off":9}
+            ]}}"#,
+        )
+        .unwrap();
+        // 段0=&（无句覆盖）；连续两个 \n\n=空 <p> 段，滤除后 para1=正文首段
+        let content = "&\n\n\n\n考生之间，互相掠夺";
+        let out = timepoint_to_speech(&v, content, "").unwrap();
+        let lines: Vec<&str> = out.lines().collect();
+        assert_eq!(lines.len(), 2, "10000 标题段应跳过: {out}");
+        assert_eq!(lines[0], "[4105,0]<4105,1,1>考生之间，");
+        assert_eq!(lines[1], "[5000,0]<5000,1,1>互相掠夺");
+        // 端到端：speech_to_lrc 解析出的时间戳/文本
+        let ch = Chapter {
+            index: 1,
+            item_id: "x".into(),
+            title: "第1章 测".into(),
+        };
+        let lrc = speech_to_lrc(&ch, &out);
+        assert!(lrc.contains("[00:04.10]考生之间，"), "lrc={lrc}");
+        assert!(lrc.contains("[00:05.00]互相掠夺"), "lrc={lrc}");
+    }
+
+    /// 12g：跨段句拼接（177 实测 0 跨段，保险路径）。
+    #[test]
+    fn timepoint_cut_cross_para() {
+        let v: serde_json::Value = serde_json::from_str(
+            r#"{"code":0,"data":{"time_points":[
+                {"start_time":100,"end_time":200,"start_para":1,"start_para_off":2,"end_para":2,"end_para_off":1}
+            ]}}"#,
+        )
+        .unwrap();
+        let out = timepoint_to_speech(&v, "标题\n\nAB段一\n\nCD段二", "").unwrap();
+        assert_eq!(out, "[100,0]<100,1,2>段一\nCD\n");
     }
 
     /// 134r：估算版 chars 修正——中文 10 字/行按 4.4 字/s ≈ 2s 行距，
