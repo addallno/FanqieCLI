@@ -1531,6 +1531,99 @@ async fn dispatch_info_book(cmd: InfoCmd, vb: bool, cfg: &Config) {
 /// 否则关键词交互选书并自动加书架（download/audio/info 共用）
 /// 解析 TARGET → (book_id, 关键词搜索命中的书名 hint)。数字/N_ 直传无 hint；
 /// 关键词走 search::pick，命中书名一并带回（103⑰：详情接口失败时 view 标题兜底）。
+/// 12m：`@latest[:域]`——域最新书 → (id, title)。域：history（默认，最近读）/shelf/search。
+/// history/shelf=服务端列表首条；search=本地搜索历史首词再走 pick 选书。
+async fn alias_latest(
+    domain: &str,
+    nth: Option<usize>,
+) -> Result<crate::workflow::account::ShelfTarget, String> {
+    use crate::workflow::account::ShelfTarget;
+    match domain {
+        "history" | "shelf" => {
+            let list = crate::workflow::account::alias_list(domain).await?;
+            let (id, title) = nth
+                .and_then(|n| list.get(n - 1))
+                .or_else(|| list.first())
+                .ok_or_else(|| format!("{domain} 为空"))?;
+            Ok(ShelfTarget::Book {
+                id: id.clone(),
+                name: if title.is_empty() {
+                    id.clone()
+                } else {
+                    title.clone()
+                },
+            })
+        }
+        "search" => {
+            // 12m：最近搜索选中的书直接返回（非 tty 也能用）
+            let e = crate::store::searches_latest().ok_or("无搜索历史（先搜一次）")?;
+            Ok(ShelfTarget::Book {
+                id: e.id,
+                name: e.title,
+            })
+        }
+        other => Err(format!(
+            "不支持的别名域 @{other}（可用：history/shelf/search）"
+        )),
+    }
+}
+
+/// 12m：`@history`——历史书列表选书（TUI；nth=取第 n 条；非 tty 回退 -n）。
+/// history 服务端无书名 → title 用 book_id 显示。
+async fn alias_history(
+    cfg: &Config,
+    nth: Option<usize>,
+) -> Result<crate::workflow::account::ShelfTarget, String> {
+    use crate::workflow::account::ShelfTarget;
+    let list = crate::workflow::account::alias_list("history").await?;
+    if list.is_empty() {
+        return Err("历史为空".into());
+    }
+    let books: Vec<crate::types::Book> = list
+        .iter()
+        .map(|(id, t)| crate::types::Book {
+            book_id: id.clone(),
+            title: if t.is_empty() { id.clone() } else { t.clone() },
+            author: String::new(),
+            score: String::new(),
+            category: String::new(),
+            abstract_: String::new(),
+            status: 0,
+        })
+        .collect();
+    if let Some(n) = nth {
+        let b = books
+            .get(n - 1)
+            .ok_or_else(|| format!("历史共 {} 本，-n {n} 越界", books.len()))?;
+        return Ok(ShelfTarget::Book {
+            id: b.book_id.clone(),
+            name: b.title.clone(),
+        });
+    }
+    if crate::workflow::navui::available() {
+        let th = crate::theme::resolve(&cfg.ui_theme, &cfg.theme_override());
+        let src = crate::workflow::search::SearchResults::new("@history", books.clone(), 1);
+        match crate::workflow::navui::run(&src, &[], &th) {
+            Some(crate::workflow::navui::Item::Leaf { value, .. }) => {
+                let title = books
+                    .iter()
+                    .find(|b| b.book_id == value)
+                    .map(|b| b.title.clone())
+                    .unwrap_or_default();
+                return Ok(ShelfTarget::Book {
+                    id: value,
+                    name: title,
+                });
+            }
+            _ => return Err("取消".into()),
+        }
+    }
+    Err(format!(
+        "历史 {} 本且非交互终端 · 用 -n <n> 指定序号",
+        books.len()
+    ))
+}
+
 /// 126②（m@171@）：组名不匹配时按 @shelf 路径末段书名解析（download/audio/update 只接书名）。
 /// 组存在但为空 → 不吞原错误；命中单本 → Some(id)。
 async fn shelf_book_fallback(target: &str, cfg: &Config, nth: Option<usize>) -> Option<String> {
@@ -1563,9 +1656,20 @@ async fn resolve_at(
         AtRef::Tree { keyword, path } if keyword == "shelf" => {
             crate::workflow::account::shelf_resolve(&path, cfg, nth).await
         }
-        AtRef::Tree { keyword, .. } | AtRef::Op { keyword, .. } => {
-            Err(format!("未知 @ 引用 {keyword}（现支持 @shelf 路径树）"))
+        // 12m：@latest[:域]——域最新书（默认 history=最近读）
+        AtRef::Tree { keyword, path } if keyword == "latest" => {
+            let domain = path.first().map(String::as_str).unwrap_or("history");
+            alias_latest(domain, nth).await
         }
+        // 12m：@history——历史列表选书（TUI/-n）
+        AtRef::Tree { keyword, path } if keyword == "history" && path.is_empty() => {
+            alias_history(cfg, nth).await
+        }
+        // 12m：@latest:域（Op 形态，arg 空）
+        AtRef::Op { keyword, op, .. } if keyword == "latest" => alias_latest(&op, nth).await,
+        AtRef::Tree { keyword, .. } | AtRef::Op { keyword, .. } => Err(format!(
+            "未知 @ 引用 {keyword}（现支持 @shelf 路径树、@latest[:域]、@history）"
+        )),
     };
     use crate::workflow::account::ShelfTarget;
     match res {

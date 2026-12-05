@@ -477,6 +477,8 @@ pub async fn pick(
         }
     };
     let b = &books[idx];
+    // 12m：记录搜索落点（词+选中书，@latest:search 数据源；去重 cap10）
+    crate::store::searches_push(keyword, &b.book_id, &b.title).ok();
     Some((b.book_id.clone(), b.title.clone()))
 }
 

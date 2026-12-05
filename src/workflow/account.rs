@@ -1591,6 +1591,69 @@ fn shelf_line(it: &Value) -> Option<String> {
 }
 
 /// 按 section 组装请求并调 core 端点，返回响应 JSON。
+/// 12m：`@latest[:域]`/`@history` 别名数据源——(book_id, title) 列表。
+/// history=按 read_timestamp_ms 降序（最新读在前，title 空=服务端无书名）；
+/// shelf=find_books（book_name/title）。其他 section → Err。
+pub async fn alias_list(section: &str) -> Result<Vec<(String, String)>, String> {
+    let cookie = need_cookie().ok_or("未设置登录 Cookie")?;
+    let v = fetch_section(&cookie, section).await?;
+    upstream_ok(&v)?;
+    match section {
+        "history" => {
+            let Some(arr) = find_history_arr(&v) else {
+                return Err("history 结构未知".into());
+            };
+            let mut items: Vec<(u64, String)> = arr
+                .iter()
+                .filter_map(|it| {
+                    let id = it
+                        .get("book_id_str")
+                        .and_then(|x| x.as_str())
+                        .map(String::from)
+                        .or_else(|| {
+                            it.get("book_id")
+                                .and_then(|x| x.as_u64())
+                                .map(|n| n.to_string())
+                        })?;
+                    let ts = it
+                        .get("read_timestamp_ms")
+                        .and_then(|x| x.as_u64())
+                        .unwrap_or(0);
+                    Some((ts, id))
+                })
+                .collect();
+            items.sort_by_key(|(ts, _)| std::cmp::Reverse(*ts));
+            Ok(items
+                .into_iter()
+                .map(|(_, id)| (id, String::new()))
+                .collect())
+        }
+        "shelf" => {
+            let Some(arr) = find_books(&v) else {
+                return Ok(vec![]);
+            };
+            Ok(arr
+                .iter()
+                .filter_map(|it| {
+                    let id = it
+                        .get("book_id")
+                        .and_then(|x| x.as_str())
+                        .or_else(|| it.get("id").and_then(|x| x.as_str()))?
+                        .to_string();
+                    let name = it
+                        .get("book_name")
+                        .and_then(|x| x.as_str())
+                        .or_else(|| it.get("title").and_then(|x| x.as_str()))
+                        .unwrap_or("")
+                        .to_string();
+                    Some((id, name))
+                })
+                .collect())
+        }
+        _ => Err(format!("不支持的别名域 @{section}（可用：history/shelf）")),
+    }
+}
+
 async fn fetch_section(cookie: &str, section: &str) -> Result<Value, String> {
     if section == "history" {
         let body = json!({

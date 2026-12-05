@@ -75,7 +75,7 @@ pub fn parse_at(t: &str) -> Option<AtRef> {
         if kw.is_empty() {
             return None;
         }
-        // op = 尾串的前导字母（如 search），其余为 arg（可含空格）
+        // op = 尾串的前导字母（如 search），其余为 arg（可含空空）
         let tail = tail.trim_start();
         let op_len = tail.chars().take_while(|c| c.is_ascii_alphabetic()).count();
         if op_len == 0 {
@@ -83,9 +83,7 @@ pub fn parse_at(t: &str) -> Option<AtRef> {
         }
         let (op, arg) = tail.split_at(op_len);
         let arg = arg.trim();
-        if arg.is_empty() {
-            return None;
-        }
+        // 12m：arg 允许空——`@latest:shelf` 域选择无参（原空 arg→None 挡住了）
         return Some(AtRef::Op {
             keyword: kw.to_string(),
             op: op.to_string(),
@@ -980,6 +978,29 @@ mod tests {
             Some(AtRef::Tree {
                 keyword: "bookmarks".into(),
                 path: vec!["list".into()]
+            })
+        );
+        // 12m：@latest 域选择（Op arg 允许空）与 @history/@latest 路径树
+        assert_eq!(
+            parse_at("@latest:shelf"),
+            Some(AtRef::Op {
+                keyword: "latest".into(),
+                op: "shelf".into(),
+                arg: String::new()
+            })
+        );
+        assert_eq!(
+            parse_at("@latest"),
+            Some(AtRef::Tree {
+                keyword: "latest".into(),
+                path: vec![]
+            })
+        );
+        assert_eq!(
+            parse_at("@history"),
+            Some(AtRef::Tree {
+                keyword: "history".into(),
+                path: vec![]
             })
         );
         assert_eq!(parse_at("7185478854738185271"), None);

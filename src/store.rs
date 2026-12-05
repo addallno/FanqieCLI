@@ -35,6 +35,9 @@ pub struct Store {
     /// read TUI 阅读进度：book_id → 位置（按 item_id 存，范围变化重入仍能定位）
     #[serde(default)]
     pub read: HashMap<String, ReadPos>,
+    /// 12m：最近搜索选中的书（最新在前，cap 10）——`@latest:search` 快捷引用
+    #[serde(default)]
+    pub search_books: Vec<SearchEntry>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -45,6 +48,14 @@ pub struct Cookie {
 
 #[derive(Serialize, Deserialize)]
 pub struct Bookmark {
+    pub id: String,
+    pub title: String,
+}
+
+/// 12m：一次成功搜索的落点（词+选中的书）——`@latest:search` 数据。
+#[derive(Serialize, Deserialize, Clone)]
+pub struct SearchEntry {
+    pub kw: String,
     pub id: String,
     pub title: String,
 }
@@ -201,6 +212,31 @@ pub fn bookmark_remove(idx: usize) -> Option<(String, String)> {
     let b = st.bookmarks.remove(idx);
     let _ = save(&st);
     Some((b.id, b.title))
+}
+
+/// 12m：记录搜索词（最新在前、去重、cap 10）——`@latest:search` 数据源。
+pub fn searches_push(kw: &str, id: &str, title: &str) -> Result<(), String> {
+    let kw = kw.trim();
+    if kw.is_empty() || id.is_empty() {
+        return Ok(());
+    }
+    let mut st = load();
+    st.search_books.retain(|e| e.kw != kw && e.id != id);
+    st.search_books.insert(
+        0,
+        SearchEntry {
+            kw: kw.to_string(),
+            id: id.to_string(),
+            title: title.to_string(),
+        },
+    );
+    st.search_books.truncate(10);
+    save(&st)
+}
+
+/// 12m：最近一次搜索选中的书。
+pub fn searches_latest() -> Option<SearchEntry> {
+    load().search_books.first().cloned()
 }
 
 pub fn authors_load() -> HashMap<String, AuthorEntry> {
