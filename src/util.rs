@@ -697,10 +697,15 @@ pub struct GestureAxis {
     axis: Option<GestureAxisKind>,
     /// 134n：锁轴前累计位移（首点方向不可靠——微抖锁错轴=跳行/竖横双触发根因）
     acc: (i32, i32),
+    /// 12b：手势起点（Down 锚定，feed 不覆盖）——Up 时与落点比对判 tap
+    origin: Option<(i32, i32)>,
 }
 
 /// 134n：锁轴阈值（累计位移 ≥ 此值才定轴，px）。
 const GESTURE_LOCK_PX: i32 = 4;
+
+/// 12b：tap 判定容差（Up 与 Down 起点双向各 ≤ 此格数=点击，否则=拖动已处理）。
+const TAP_SLOP: i32 = 3;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum GestureAxisKind {
@@ -714,6 +719,7 @@ impl GestureAxis {
     /// 手势开始（Down）：锚定起点、清轴、清累计。
     pub fn begin(&mut self, x: u16, y: u16) {
         self.last = Some((x as i32, y as i32));
+        self.origin = Some((x as i32, y as i32));
         self.axis = None;
         self.acc = (0, 0);
     }
@@ -721,8 +727,17 @@ impl GestureAxis {
     /// 手势结束（Up）：复位。
     pub fn reset(&mut self) {
         self.last = None;
+        self.origin = None;
         self.axis = None;
         self.acc = (0, 0);
+    }
+
+    /// 12b：Up 时 tap 判定——落点与 Down 起点双向 ≤ TAP_SLOP 返回起点坐标
+    /// （象限按按下位置算），否则 None=拖动（已由 feed 处理或未到锁轴阈值）。
+    pub fn tap_point(&self, x: u16, y: u16) -> Option<(u16, u16)> {
+        let (ox, oy) = self.origin?;
+        let (dx, dy) = (x as i32 - ox, y as i32 - oy);
+        (dx.abs() <= TAP_SLOP && dy.abs() <= TAP_SLOP).then_some((ox as u16, oy as u16))
     }
 
     /// 每个 Drag 点喂入。返回 (轴, 该轴位移增量)；锁轴前或退化 Δ 返回 None。
@@ -841,6 +856,29 @@ mod tests {
         assert_eq!(g2.feed(30, 25), None); // 纯竖点在 H 轴下：dx=0 → 无量
         g2.reset();
         assert_eq!(g2.feed(1, 1), None); // 复位后无锚点
+    }
+
+    #[test]
+    fn gesture_tap_point_slop() {
+        // 12b：Up 落点与 Down 起点双向 ≤ TAP_SLOP(3) 才算 tap（返回起点坐标）
+        let mut g = GestureAxis::default();
+        g.begin(10, 10);
+        assert_eq!(g.tap_point(10, 10), Some((10, 10)), "原地点=tap");
+        assert_eq!(
+            g.tap_point(12, 11),
+            Some((10, 10)),
+            "容差内微移=tap，按起点判象限"
+        );
+        assert_eq!(g.tap_point(14, 10), None, "横向超 slop=拖动");
+        assert_eq!(g.tap_point(10, 6), None, "纵向超 slop=拖动");
+        // feed（拖动）不覆盖 origin
+        g.begin(0, 0);
+        let _ = g.feed(5, 5);
+        let _ = g.feed(5, 9);
+        assert_eq!(g.tap_point(2, 1), Some((0, 0)), "拖后微回起点仍判 tap");
+        assert_eq!(g.tap_point(20, 0), None, "拖后远点=非 tap");
+        g.reset();
+        assert_eq!(g.tap_point(0, 0), None, "复位后无 origin");
     }
 
     #[test]

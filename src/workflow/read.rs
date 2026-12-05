@@ -900,13 +900,34 @@ async fn loop_with(
                 let toc_rows = rd.view_h(height).saturating_sub(2) as usize;
                 let toc_top = rd.toc_offset as usize; // 134l-todo：点击行→章按独立视窗
                                                       // 拖动手势：Down 锚定、Drag 出量、Up 复位
+                                                      // 12b：三段式（GUI reader）——Down 只锚定不动作；tap 判定挪到 Up
+                                                      //（原 Down 即翻页=想滚动先跳页/动画被打断/难控制的根因）
                 if let MouseEventKind::Down(MouseButton::Left) = m.kind {
                     gesture.begin(m.column, m.row);
                     h_acc = 0;
+                    continue;
+                }
+                if let MouseEventKind::Up(MouseButton::Left) = m.kind {
+                    let tap = gesture.tap_point(m.column, m.row);
+                    gesture.reset();
+                    h_acc = 0;
+                    let Some((ox, oy)) = tap else { continue }; // 拖动：feed 已处理
+                                                                // 合成 Down（按起点坐标）复用原象限逻辑（目录/正文/zen）
+                    let synth = crossterm::event::MouseEvent {
+                        kind: MouseEventKind::Down(MouseButton::Left),
+                        column: ox,
+                        row: oy,
+                        modifiers: m.modifiers,
+                    };
+                    if dispatch_mouse(&synth, rd, height, width, nav, toc_top, toc_rows) {
+                        return Ok(());
+                    }
+                    continue;
                 }
                 if matches!(m.kind, MouseEventKind::Up(_)) {
                     gesture.reset();
                     h_acc = 0;
+                    continue;
                 }
                 if let MouseEventKind::Drag(MouseButton::Left) = m.kind {
                     match gesture.feed(m.column, m.row) {
@@ -940,55 +961,63 @@ async fn loop_with(
                     }
                     continue;
                 }
-                match mouse_read_action(
-                    &m,
-                    rd.help_shown,
-                    rd.focus == Focus::Nav,
-                    rd.zen,
-                    toc_top,
-                    toc_rows,
-                    nav,
-                    width,
-                ) {
-                    MouseRead::Key(code) => {
-                        let act = on_key(code, rd, height);
-                        if apply_action(act, rd, height) {
-                            return Ok(());
-                        }
-                    }
-                    // 134m：越区点击=只聚焦（不叠加跳章/翻页）
-                    MouseRead::FocusToc => {
-                        if apply_action(Action::FocusToc, rd, height) {
-                            return Ok(());
-                        }
-                    }
-                    MouseRead::BackContent => {
-                        if apply_action(Action::BackContent, rd, height) {
-                            return Ok(());
-                        }
-                    }
-                    // 134o：滚轮=章内 clamp 直滚、**光标钉住原段**（不走 apply_action 避开切章+sync）
-                    MouseRead::Scroll(d) => {
-                        scroll_by_clamp(rd, d, height);
-                    }
-                    // 134l-todo：目录滚轮=内容平移、sel 钉屏行
-                    MouseRead::TocScroll(d) => {
-                        let view = rd.view_h(height) as usize;
-                        toc_scroll(rd, d, view);
-                    }
-                    MouseRead::GotoCh(i) => {
-                        if i < rd.chs.len() {
-                            rd.sel = i;
-                            if apply_action(Action::GotoSel, rd, height) {
-                                return Ok(());
-                            }
-                        }
-                    }
-                    MouseRead::None => {}
+                if dispatch_mouse(&m, rd, height, width, nav, toc_top, toc_rows) {
+                    return Ok(());
                 }
             }
             _ => {}
         }
+    }
+}
+
+/// 12b：鼠标事件统一派发（原事件循环内联 match 收编，供 Down 拦截与 Up-tap
+/// 合成复用同一路径）。返回 true=退出。
+fn dispatch_mouse(
+    m: &crossterm::event::MouseEvent,
+    rd: &mut Reader,
+    height: u16,
+    width: u16,
+    nav: u16,
+    toc_top: usize,
+    toc_rows: usize,
+) -> bool {
+    match mouse_read_action(
+        m,
+        rd.help_shown,
+        rd.focus == Focus::Nav,
+        rd.zen,
+        toc_top,
+        toc_rows,
+        nav,
+        width,
+    ) {
+        MouseRead::Key(code) => {
+            let act = on_key(code, rd, height);
+            apply_action(act, rd, height)
+        }
+        // 134m：越区点击=只聚焦（不叠加跳章/翻页）
+        MouseRead::FocusToc => apply_action(Action::FocusToc, rd, height),
+        MouseRead::BackContent => apply_action(Action::BackContent, rd, height),
+        // 134o：滚轮=章内 clamp 直滚、**光标钉住原段**（不走 apply_action 避开切章+sync）
+        MouseRead::Scroll(d) => {
+            scroll_by_clamp(rd, d, height);
+            false
+        }
+        // 134l-todo：目录滚轮=内容平移、sel 钉屏行（12c 步长 ±3→±1=逐条）
+        MouseRead::TocScroll(d) => {
+            let view = rd.view_h(height) as usize;
+            toc_scroll(rd, d, view);
+            false
+        }
+        MouseRead::GotoCh(i) => {
+            if i < rd.chs.len() {
+                rd.sel = i;
+                apply_action(Action::GotoSel, rd, height)
+            } else {
+                false
+            }
+        }
+        MouseRead::None => false,
     }
 }
 
@@ -1676,16 +1705,17 @@ pub(crate) fn mouse_read_action(
     }
     match m.kind {
         // 134l：滚轮直滚内容——正文=Scroll(±3行)；134l-todo：目录=独立视窗平移
+        // 12c：目录步长 ±3→±1（条目无间隔，逐条滚动=品红条逐个指向下一条）
         MouseEventKind::ScrollUp => {
             if nav_focus {
-                MouseRead::TocScroll(-3)
+                MouseRead::TocScroll(-1)
             } else {
                 MouseRead::Scroll(-3)
             }
         }
         MouseEventKind::ScrollDown => {
             if nav_focus {
-                MouseRead::TocScroll(3)
+                MouseRead::TocScroll(1)
             } else {
                 MouseRead::Scroll(3)
             }
@@ -3616,11 +3646,11 @@ mod tests {
                 20,
                 28
             ),
-            MouseRead::TocScroll(3)
+            MouseRead::TocScroll(1)
         ));
         assert!(matches!(
             mra(&mk(MouseEventKind::ScrollUp, 50, 5), false, true, 0, 20, 28),
-            MouseRead::TocScroll(-3)
+            MouseRead::TocScroll(-1)
         ));
         // 134m 四象限：未聚焦点目录=只聚焦；已聚焦点行=跳章；目录焦点点正文=只聚焦回；正文点正文=半页
         assert!(matches!(
