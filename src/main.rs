@@ -74,8 +74,13 @@ enum Cmd {
     /// 搜索小说结果
     #[command(display_order = 10)]
     Search {
-        #[arg(value_name = "key", help = "搜索 key")]
-        keyword: String,
+        #[arg(
+            value_name = "key",
+            help = "搜索 key",
+            num_args = 1..,
+            required = true
+        )]
+        keyword: Vec<String>,
         #[arg(short = 'p', long, default_value = "1", help = "页码")]
         page: usize,
         #[arg(short = 'D', long, help = "自动下载第 N 本结果")]
@@ -1247,6 +1252,11 @@ async fn main() {
             format,
             interval,
         } => {
+            // 12h：多词无引号 join（shell 分词场景）+ 清洗 crumb 前缀回粘
+            //（用户复制 `@search:Die Verwandlung` 粘贴 → 分词首词 `@search:Die`
+            // → 双前缀+截断；strip 后幂等）
+            let keyword = keyword.join(" ");
+            let keyword = keyword.trim_start_matches("@search:").trim().to_string();
             workflow::search::run(
                 &keyword,
                 page,
@@ -1629,6 +1639,8 @@ async fn resolve_book_id(
         return None;
     }
     // 114①：-n 仅搜索语境有效——直取 id（未经过搜索）给 -n → 报错
+    // 12h：粘贴 crumb 场景——`@search:xxx` 前缀回粘清洗（幂等）
+    let target = target.trim_start_matches("@search:").trim().to_string();
     if target.chars().all(|c| c.is_ascii_digit()) && target.len() >= 10 {
         if nth.is_some() {
             eprintln!(

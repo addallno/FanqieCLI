@@ -647,7 +647,9 @@ fn print_count(v: &[&crate::types::Chapter], all: &[crate::types::Chapter]) {
 
 /// 书籍详情 JSON（fqapi 直连，同 discover::fetch）。
 pub(crate) async fn detail_json(book_id: &str) -> Option<Value> {
-    match crate::fqapi::get_json(&format!("/api/v1/books/{book_id}"), "").await {
+    // 12j①：10s 超时兜底——裸 get_json 无超时，请求挂死会让预取线程永久
+    // block_on → inflight 永不释放 → 预览永久「加载中」
+    match crate::fqapi::get_json_timeout(&format!("/api/v1/books/{book_id}"), "", 10_000).await {
         Ok(v) => Some(v),
         Err(e) => {
             crate::util::note(&format!("  {RED}err{RST} 获取详情失败: {e}")); // 132m③：navui 预取线程不滚屏

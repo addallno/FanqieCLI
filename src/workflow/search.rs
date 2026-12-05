@@ -154,6 +154,8 @@ pub struct SearchResults {
     inflight_more: Arc<AtomicBool>,
     net: Arc<Mutex<HashMap<String, String>>>,
     inflight: Arc<Mutex<HashSet<String>>>,
+    /// 12j①：预取失败书（空串不落 net——否则 loading 恒真永久转+挡住重试）
+    failed: Arc<Mutex<HashSet<String>>>,
     gen: Arc<AtomicU64>,
 }
 
@@ -168,6 +170,7 @@ impl SearchResults {
             inflight_more: Arc::new(AtomicBool::new(false)),
             net: Arc::new(Mutex::new(HashMap::new())),
             inflight: Arc::new(Mutex::new(HashSet::new())),
+            failed: Arc::new(Mutex::new(HashSet::new())),
             gen: Arc::new(AtomicU64::new(0)),
         }
     }
@@ -229,6 +232,10 @@ impl SearchResults {
                 return;
             }
         }
+        // 12j①：失败过的不再自动重试（防 preview 每帧触发请求风暴；重搜自愈）
+        if self.failed.lock().unwrap().contains(id) {
+            return;
+        }
         {
             let mut f = self.inflight.lock().unwrap();
             if !f.insert(id.to_string()) {
@@ -237,6 +244,7 @@ impl SearchResults {
         }
         let net = self.net.clone();
         let inflight = self.inflight.clone();
+        let failed = self.failed.clone();
         let gen = self.gen.clone();
         let bid = id.to_string();
         std::thread::spawn(move || {
@@ -245,7 +253,13 @@ impl SearchResults {
                 .and_then(|h| h.block_on(crate::workflow::info::detail_json(&bid)))
                 .map(|d| crate::workflow::filetree::net_overview(&d))
                 .unwrap_or_default();
-            net.lock().unwrap().insert(bid.clone(), text);
+            // 12j①：失败（空）不落 net——空串会被 loading(is_empty) 当已就绪
+            // 永久转 spinner 且 contains_key 挡死重试（用户：「始终显示正在被预览」）
+            if text.is_empty() {
+                failed.lock().unwrap().insert(bid.clone());
+            } else {
+                net.lock().unwrap().insert(bid.clone(), text);
+            }
             inflight.lock().unwrap().remove(&bid);
             gen.fetch_add(1, Ordering::SeqCst);
         });
@@ -301,7 +315,12 @@ impl crate::workflow::navui::NavSource for SearchResults {
         self.touch(&b.book_id);
         let net = self.net_text(&b.book_id);
         let net = if net.is_empty() {
-            format!("{} 联网预览加载中…", crate::util::spinner_tick()) // 133b：spinner 动画帧
+            if self.failed.lock().unwrap().contains(&b.book_id) {
+                // 12j①：失败定格（不再无限 spinner）——重搜可重试
+                format!("{RED}详情获取失败{RST}（网络/接口，重新搜索可重试）")
+            } else {
+                format!("{} 联网预览加载中…", crate::util::spinner_tick()) // 133b：spinner 动画帧
+            }
         } else {
             net
         };
@@ -319,10 +338,13 @@ impl crate::workflow::navui::NavSource for SearchResults {
     }
 
     /// 133b：net 未就绪 = 加载态（navui 150ms tick 重绘 spinner）。
+    /// 12j①：失败书不再 spinner（failed→false，预览显示失败提示）。
     fn loading(&self, _path: &[String], sel: Option<&crate::workflow::navui::Item>) -> bool {
         let books = self.all();
         matches!(sel, Some(crate::workflow::navui::Item::Leaf { value, .. })
-            if books.iter().any(|b| b.book_id == *value) && self.net_text(value).is_empty())
+            if books.iter().any(|b| b.book_id == *value)
+                && !self.failed.lock().unwrap().contains(value)
+                && self.net_text(value).is_empty())
     }
 
     fn revision(&self) -> u64 {
