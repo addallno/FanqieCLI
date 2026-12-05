@@ -69,6 +69,8 @@ struct Reader {
     raw: String,
     lines: Vec<Line<'static>>,
     scroll: u16,
+    /// 134l-todo：目录视窗顶章索引（与 sel 解耦——滚轮平移内容、sel 钉屏行）
+    toc_offset: u16,
     focus: Focus,
     /// 目录面板选中项
     sel: usize,
@@ -164,6 +166,7 @@ impl Reader {
             raw: String::new(),
             lines: Vec::new(),
             scroll: 0,
+            toc_offset: 0,
             focus: Focus::Content,
             sel: 0,
             zen: false,
@@ -816,6 +819,8 @@ async fn loop_with(
         } else {
             None
         };
+        // 134l-todo：每次渲染前目录视窗兜底（SelMove/点击/GotoSel 后的 offset 同步）
+        sync_toc_offset(rd, rd.view_h(height) as usize);
         // 112③ 翻页/跨章 → 水平过渡（旧页移出+新页滑入）；滚动 → 103⑮ 垂直小步
         if let Some((old, dir)) = rd.flip_anim.take() {
             if rd.anim_frames > 1 && old != rd.scroll {
@@ -893,8 +898,8 @@ async fn loop_with(
                 use crossterm::event::{MouseButton, MouseEventKind};
                 let nav = nav_w(width);
                 let toc_rows = rd.view_h(height).saturating_sub(2) as usize;
-                let toc_top = toc_start(rd.sel, toc_rows, rd.scroll_edge);
-                // 拖动手势：Down 锚定、Drag 出量、Up 复位
+                let toc_top = rd.toc_offset as usize; // 134l-todo：点击行→章按独立视窗
+                                                      // 拖动手势：Down 锚定、Drag 出量、Up 复位
                 if let MouseEventKind::Down(MouseButton::Left) = m.kind {
                     gesture.begin(m.column, m.row);
                     h_acc = 0;
@@ -911,7 +916,8 @@ async fn loop_with(
                             if rd.help_shown {
                                 apply_action(Action::HelpScroll(-d as i16), rd, height);
                             } else if rd.focus == Focus::Nav {
-                                apply_action(Action::SelMove(-d), rd, height); // 目录选择（clamp 不跨章）
+                                // 134l-todo：目录手势=内容平移（同滚轮），sel 钉屏行
+                                toc_scroll(rd, -d, rd.view_h(height) as usize);
                             } else {
                                 scroll_by_clamp(rd, -d, height); // 正文章内平移
                             }
@@ -964,6 +970,11 @@ async fn loop_with(
                     // 134o：滚轮=章内 clamp 直滚、**光标钉住原段**（不走 apply_action 避开切章+sync）
                     MouseRead::Scroll(d) => {
                         scroll_by_clamp(rd, d, height);
+                    }
+                    // 134l-todo：目录滚轮=内容平移、sel 钉屏行
+                    MouseRead::TocScroll(d) => {
+                        let view = rd.view_h(height) as usize;
+                        toc_scroll(rd, d, view);
                     }
                     MouseRead::GotoCh(i) => {
                         if i < rd.chs.len() {
@@ -1627,6 +1638,8 @@ pub(crate) enum MouseRead {
     GotoCh(usize),
     /// 134l：滚轮直滚正文（±行，绕过光标键代理）
     Scroll(i32),
+    /// 134l-todo：滚轮平移目录内容（sel 钉屏行）
+    TocScroll(i32),
     /// 134m：点击越区=只聚焦（不叠加内容操作）
     FocusToc,
     BackContent,
@@ -1654,17 +1667,17 @@ pub(crate) fn mouse_read_action(
         };
     }
     match m.kind {
-        // 134l：滚轮直滚内容——正文=Scroll(±3行)；目录焦点=sel 键（134l-todo 独立视窗后改）
+        // 134l：滚轮直滚内容——正文=Scroll(±3行)；134l-todo：目录=独立视窗平移
         MouseEventKind::ScrollUp => {
             if nav_focus {
-                MouseRead::Key(KeyCode::Char('k'))
+                MouseRead::TocScroll(-3)
             } else {
                 MouseRead::Scroll(-3)
             }
         }
         MouseEventKind::ScrollDown => {
             if nav_focus {
-                MouseRead::Key(KeyCode::Char('j'))
+                MouseRead::TocScroll(3)
             } else {
                 MouseRead::Scroll(3)
             }
@@ -2048,13 +2061,54 @@ fn frame_status_line(rd: &Reader, width: u16) -> Line<'static> {
 
 /// 左目录面板：边框按焦点高亮，当前章高亮，选中反白。
 /// 目录视窗起点（103⑯）：sel 进下带（屏位 ≥ view-edge）→ 平移贴带沿；上带贴顶 start=0。
-fn toc_start(sel: usize, view: usize, scroll_edge: u32) -> usize {
-    if view == 0 {
-        return 0;
+/// 134l-todo：目录内容平移（滚轮/手势）——offset 动、sel 钉屏行（同移），clamp 全局。
+fn toc_scroll(rd: &mut Reader, d: i32, view: usize) {
+    let n = rd.chs.len();
+    if n == 0 || view == 0 {
+        return;
     }
-    let edge = (view * scroll_edge as usize / 100).max(1);
-    let bottom = view.saturating_sub(edge).max(1); // 光标最大屏位 + 1
-    (sel + 1).saturating_sub(bottom)
+    let max = n.saturating_sub(view);
+    let new_off = (rd.toc_offset as i64 + d as i64).clamp(0, max as i64) as u16;
+    let delta = new_off as i64 - rd.toc_offset as i64;
+    rd.toc_offset = new_off;
+    // sel 钉屏行：同量平移（内容动、选择停在原屏行）
+    rd.sel = ((rd.sel as i64 + delta).clamp(0, n as i64 - 1)) as usize;
+}
+
+/// 134l-todo：sel 变化后的 offset 兜底同步（边缘带语义 = 原 toc_start 纯计算的
+/// 增量化：只在 sel 越出屏行 [0, bottom-1] 才调 offset，屏内则保持用户滚到的位置）。
+fn sync_toc_offset(rd: &mut Reader, view: usize) {
+    if view == 0 {
+        rd.toc_offset = 0;
+        return;
+    }
+    let n = rd.chs.len();
+    let max = n.saturating_sub(view);
+    if rd.toc_offset as usize > max {
+        rd.toc_offset = max as u16;
+    }
+    if n == 0 {
+        rd.toc_offset = 0;
+        return;
+    }
+    let edge = (view * rd.scroll_edge as usize / 100).max(1);
+    let bottom = view.saturating_sub(edge).max(1);
+    let row = rd.sel as i64 - rd.toc_offset as i64;
+    if row > bottom as i64 - 1 {
+        // sel 跌出下边缘带 → 上滚（等价原 toc_start：offset = sel-(bottom-1)）
+        rd.toc_offset = (rd.sel + 1).saturating_sub(bottom) as u16;
+    } else if row < 0 {
+        // sel 跌出顶部 → 下拉到顶行
+        rd.toc_offset = rd.sel as u16;
+    }
+    // 章数变化后 sel/offset 兜底
+    if rd.sel >= n {
+        rd.sel = n - 1;
+    }
+    let max2 = n.saturating_sub(view);
+    if rd.toc_offset as usize > max2 {
+        rd.toc_offset = max2 as u16;
+    }
 }
 
 fn draw_toc(f: &mut Frame, rd: &Reader, area: Rect) {
@@ -2062,8 +2116,8 @@ fn draw_toc(f: &mut Frame, rd: &Reader, area: Rect) {
     // 134e：焦点二态框走共享 panel 层（与 navui 同款字节工艺）
     let block = super::panel::panel_block("目录", focused, &rd.theme);
     let inner_h = area.height.saturating_sub(2) as usize;
-    // 视窗（103⑯）：yazi 式边缘带——与正文 ensure_cursor_visible 同一 scroll_edge 语义
-    let start = toc_start(rd.sel, inner_h, rd.scroll_edge);
+    // 134l-todo：视窗 = 独立 offset 状态（事件循环 draw 前 sync_toc_offset 兜底）
+    let start = rd.toc_offset as usize;
     let lines: Vec<Line> = rd
         .chs
         .iter()
@@ -3324,6 +3378,54 @@ mod tests {
     }
 
     #[test]
+    fn toc_offset_independent_viewport() {
+        // 134l-todo：目录独立视窗——滚轮平移内容+sel 钉屏行；sel 屏内不动 offset；边缘带兼容
+        let mk_rd = || {
+            Reader::new(
+                "t".into(),
+                (0..50)
+                    .map(|i| Chapter {
+                        index: i + 1,
+                        item_id: format!("c{i}"),
+                        title: format!("第{i}章"),
+                    })
+                    .collect(),
+            )
+        };
+        // 滚轮平移：offset 动、sel 同移（钉屏行 = sel-offset 不变）
+        let mut rd = mk_rd();
+        toc_scroll(&mut rd, 5, 20);
+        assert_eq!(rd.toc_offset, 5, "offset 平移");
+        assert_eq!(rd.sel, 5, "sel 钉屏行同移");
+        assert_eq!(rd.sel as i64 - rd.toc_offset as i64, 0, "屏行不变");
+        // 深滚到近尾：clamp
+        toc_scroll(&mut rd, i32::MAX / 2, 20);
+        assert_eq!(rd.toc_offset as usize, 50 - 20, "尾 clamp");
+        assert_eq!(rd.sel, 30, "sel 跟到屏行 0（5+25）");
+        // 边缘带 sync（原 toc_start 语义）：sel=15 view=20 edge=25 → offset=1
+        let mut rd = mk_rd();
+        rd.sel = 15;
+        sync_toc_offset(&mut rd, 20);
+        assert_eq!(rd.toc_offset, 1, "下边缘带上滚");
+        sync_toc_offset(&mut rd, 20);
+        assert_eq!(rd.toc_offset, 1, "幂等（已在带内不动）");
+        // 屏内保持：滚轮滚到 offset=10 后 sel 在屏内，k 动 sel 不重置 offset
+        let mut rd = mk_rd();
+        toc_scroll(&mut rd, 10, 20);
+        rd.sel = 12; // 屏行 2，带内
+        sync_toc_offset(&mut rd, 20);
+        assert_eq!(rd.toc_offset, 10, "屏内不重置（保留用户滚动位置）");
+        rd.sel = 2; // k 到顶部跌出 → 下拉
+        sync_toc_offset(&mut rd, 20);
+        assert_eq!(rd.toc_offset, 2, "跌顶下拉到 sel");
+        // n=0 防护
+        let mut rd = Reader::new("t".into(), vec![]);
+        toc_scroll(&mut rd, 5, 20);
+        sync_toc_offset(&mut rd, 20);
+        assert_eq!(rd.toc_offset, 0);
+    }
+
+    #[test]
     fn focus_toggle_and_zen() {
         let mut rd = Reader::new(
             "t".into(),
@@ -3474,7 +3576,7 @@ mod tests {
             ),
             MouseRead::Scroll(3)
         ));
-        // 目录焦点滚轮=sel 键语义（134l-todo）
+        // 目录焦点滚轮=独立视窗平移（134l-todo）
         assert!(matches!(
             mra(
                 &mk(MouseEventKind::ScrollDown, 50, 5),
@@ -3484,7 +3586,11 @@ mod tests {
                 20,
                 28
             ),
-            MouseRead::Key(KeyCode::Char('j'))
+            MouseRead::TocScroll(3)
+        ));
+        assert!(matches!(
+            mra(&mk(MouseEventKind::ScrollUp, 50, 5), false, true, 0, 20, 28),
+            MouseRead::TocScroll(-3)
         ));
         // 134m 四象限：未聚焦点目录=只聚焦；已聚焦点行=跳章；目录焦点点正文=只聚焦回；正文点正文=半页
         assert!(matches!(
@@ -3618,21 +3724,6 @@ mod tests {
             ),
             MouseRead::None
         ));
-    }
-
-    #[test]
-    fn toc_start_edge_band() {
-        // 20 行视窗、edge=25% → bottom=15：sel≤14 不滚（屏内），15 起平移贴带
-        assert_eq!(toc_start(0, 20, 25), 0);
-        assert_eq!(toc_start(14, 20, 25), 0);
-        assert_eq!(toc_start(15, 20, 25), 1);
-        assert_eq!(toc_start(30, 20, 25), 16);
-        assert_eq!(toc_start(0, 0, 25), 0);
-        // 极小视窗 edge 至少 1，bottom 至少 1
-        assert_eq!(toc_start(2, 3, 5), 1);
-        // edge 更大（45%）→ 更早开始滚动
-        assert_eq!(toc_start(11, 20, 45), 1); // bottom=20-9=11，12>11 → 12-11
-        assert_eq!(toc_start(9, 20, 45), 0); // 刚出带上沿不滚
     }
 
     /// 全屏渲染后从正文列提取本测试的行号（"行NN"），供页边界行集断言。
