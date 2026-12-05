@@ -1476,7 +1476,11 @@ pub fn strip_html(s: &str) -> String {
                     "amp" => out.push('&'),
                     "nbsp" => out.push(' '),
                     "quot" => out.push('"'),
-                    _ => {}
+                    _ => {
+                        out.push('&');
+                        out.push_str(&buf);
+                        out.push(';');
+                    }
                 }
                 ent = false;
                 buf.clear();
@@ -1497,6 +1501,11 @@ pub fn strip_html(s: &str) -> String {
             continue;
         }
         out.push(c);
+    }
+    if ent {
+        // 未闭合 entity（孤立 &）：保留原文，防二次 strip 吞噬后续全文（177渲染）
+        out.push('&');
+        out.push_str(&buf);
     }
     out
 }
@@ -1563,7 +1572,11 @@ pub fn strip_html_imgs(s: &str) -> String {
                     "amp" => out.push('&'),
                     "nbsp" => out.push(' '),
                     "quot" => out.push('"'),
-                    _ => {}
+                    _ => {
+                        out.push('&');
+                        out.push_str(&buf);
+                        out.push(';');
+                    }
                 }
                 ent = false;
                 buf.clear();
@@ -1586,6 +1599,11 @@ pub fn strip_html_imgs(s: &str) -> String {
             continue;
         }
         out.push(c);
+    }
+    if ent {
+        // 未闭合 entity（孤立 &）：保留原文，防二次 strip 吞噬后续全文（177渲染）
+        out.push('&');
+        out.push_str(&buf);
     }
     out
 }
@@ -1665,6 +1683,26 @@ mod tests {
         let out = strip_html_imgs(s);
         assert!(out.contains("{{IMG:https://x/y.png}}"), "got: {out:?}");
         assert!(out.contains("前文") && out.contains("后文"));
+    }
+
+    /// 177章渲染：core_content 已 strip 过的纯文本（首段孤立 `&`）再进
+    /// strip_html_imgs——原 ent 模式无 `;` 闭合会吞光全文（lines=0 正文空）。
+    #[test]
+    fn test_lone_amp_entity_not_swallow() {
+        let html = r#"<header></header><article><p idx="0">&amp;</p><p></p><p idx="1">考生之间互相掠夺是极常见的事。</p><p></p><p idx="2">所以在被郑子琼围住的时候，云奚时没有丝毫意外。</p></article>"#;
+        let once = strip_html(html);
+        assert!(once.contains('&'), "首遍应保留孤立 &: {once:?}");
+        let twice = strip_html_imgs(&once);
+        assert!(
+            twice.contains("考生之间") && twice.contains("云奚时"),
+            "二次 strip 不得吞噬: {twice:?}"
+        );
+        // 未知 entity 保留原文（不丢字）
+        assert_eq!(strip_html("A&hellip;B"), "A&hellip;B");
+    }
+
+    #[test]
+    fn test_strip_html_imgs_neutral() {
         // 非 img 行为与 strip_html 一致
         let s2 = "第一行<br>第二段";
         assert_eq!(strip_html_imgs(s2), strip_html(s2));
