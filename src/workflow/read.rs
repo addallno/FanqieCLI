@@ -2540,11 +2540,12 @@ mod tests {
     #[test]
     fn nav_w_scales_with_screen() {
         // 134d：改测纯函数 util::nav_width（nav_w 另含终端尺寸与 override，环境相关）
+        // 12l 黄金分割 base=宽×0.382（+宽高比修正保留）
         use crate::util::nav_width;
-        assert_eq!(nav_width(48, 40, 0), 21, "窄屏竖高 ×1.3");
-        assert_eq!(nav_width(80, 24, 0), 28, "标准比例与旧定宽一致");
-        assert_eq!(nav_width(120, 40, 0), 34, "120 列标准比例");
-        assert_eq!(nav_width(200, 30, 0), 28, "宽扁 ×0.7");
+        assert_eq!(nav_width(48, 40, 0), 23, "窄屏竖高 18×1.3≈23");
+        assert_eq!(nav_width(80, 24, 0), 31, "标准比例 80×0.382≈31");
+        assert_eq!(nav_width(120, 40, 0), 46, "120 列标准比例 46");
+        assert_eq!(nav_width(200, 30, 0), 53, "宽扁 76×0.7≈53");
         assert!(
             nav_width(48, 40, 0) < nav_width(80, 24, 0),
             "单调（同比例）"

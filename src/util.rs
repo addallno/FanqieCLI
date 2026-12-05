@@ -803,21 +803,15 @@ pub fn frame_sleep(frame_start: std::time::Instant) {
     }
 }
 
-/// 134d（m265）：目录栏宽度——随终端宽高比缩放的自动分档。
+/// 134d（m265）+12l（m0642 黄金分割美学/m0645 比值随宽高比自适应）：目录栏宽度。
 /// - override > 0：固定列数（config `ui.nav_width`），clamp 到 [12, 宽-20]
-/// - 自动：绝对宽度分档（同 132i 基线）× 宽高比修正——
+/// - 自动：`base = 宽 × 0.382`（黄金分割点，nav:content = 1:φ，目录占小份）× 宽高比修正——
 ///   竖高型 ratio<2.5（如 60×40）目录加大 ×1.3；宽扁型 ratio>4.5（如 200×30）收窄 ×0.7
 pub fn nav_width(total_w: u16, total_h: u16, override_w: u16) -> u16 {
     if override_w > 0 {
         return override_w.clamp(12, total_w.saturating_sub(20).max(12));
     }
-    let base: u16 = match total_w {
-        ..=63 => 16,
-        64..=79 => 22,
-        80..=119 => 28,
-        120..=159 => 34,
-        _ => 40,
-    };
+    let base: u16 = ((total_w as f32) * 0.382).round() as u16; // 12l：黄金分割点替代分档表
     let ratio = total_w as f32 / (total_h.max(1) as f32);
     let scaled = if ratio < 2.5 {
         (base as f32 * 1.3).round() as u16 // 竖高：列多、纵向富余
@@ -905,12 +899,13 @@ mod tests {
     #[test]
     fn nav_width_scales_with_aspect_ratio() {
         use super::nav_width;
-        // 80×24 标准宽高比 3.3 → base 28
-        assert_eq!(nav_width(80, 24, 0), 28);
-        // 60×40 竖高 1.5 → 16×1.3≈21
-        assert_eq!(nav_width(60, 40, 0), 21);
-        // 200×30 宽扁 6.7 → 40×0.7=28
-        assert_eq!(nav_width(200, 30, 0), 28);
+        // 12l 黄金分割：base=宽×0.382
+        // 80×24 标准宽高比 3.3 → 80×0.382≈31（原分档 28）
+        assert_eq!(nav_width(80, 24, 0), 31);
+        // 60×40 竖高 1.5 → 23×1.3≈30（原分档 21）
+        assert_eq!(nav_width(60, 40, 0), 30);
+        // 200×30 宽扁 6.7 → 76×0.7≈53（原分档 28）
+        assert_eq!(nav_width(200, 30, 0), 53);
         // override 固定
         assert_eq!(nav_width(80, 24, 30), 30);
         // override 超宽 clamp 到 宽-20
