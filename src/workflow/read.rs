@@ -1310,9 +1310,17 @@ async fn reload(rd: &mut Reader, api: &Client, width: u16) -> Result<(), String>
 /// 正文按显示宽度折行：逐段（\n 分隔）逐字符累加，全角按 2 列计。
 fn wrap_text(text: &str, width: u16) -> Vec<Line<'static>> {
     let w = width.max(20) as usize;
-    let mut out = Vec::new();
+    let mut out: Vec<Line> = Vec::new();
     for para in text.split('\n') {
         if para.trim().is_empty() {
+            // 11 大屏段间空隙：源含连续空段时（strip_html 对番茄 `<p></p>`
+            // 每段产 `\n\n`，拼出 4 连换行）只保留恰好 1 行空行。
+            if out
+                .last()
+                .is_some_and(|l| l.spans.iter().all(|s| s.content.is_empty()))
+            {
+                continue;
+            }
             out.push(Line::default());
             continue;
         }
@@ -2637,6 +2645,28 @@ mod tests {
         assert_eq!(lines[1].to_string(), "一".repeat(12));
         assert_eq!(lines[2].to_string(), "一".repeat(8));
         assert_eq!(lines[3].to_string(), "");
+    }
+
+    /// 11：strip_html 对番茄空 `<p></p>` 产 4 连换行 → 段间只保留恰好 1 空行。
+    #[test]
+    fn wrap_merges_consecutive_blank_lines() {
+        // 4 连换行：段间恰 1 空行（末段段尾空行是设计）
+        let lines = wrap_text("段A\n\n\n\n段B", 40);
+        assert_eq!(lines.len(), 4, "段A+1空行+段B+段尾: {:?}", lines);
+        assert_eq!(lines[0].to_string(), "    段A");
+        assert_eq!(lines[1].to_string(), "");
+        assert_eq!(lines[2].to_string(), "    段B");
+        assert_eq!(lines[3].to_string(), "");
+        // 单空行段间保持 1 行
+        let lines = wrap_text("段A\n\n段B", 40);
+        assert_eq!(lines.len(), 4);
+        // 段尾多空行合并为 1（页尾 tail_blank 由渲染另加）
+        let lines = wrap_text("段A\n\n\n", 40);
+        assert_eq!(lines.len(), 2, "段A+1空行: {:?}", lines);
+        // 2 空段（3 连换行）也收口
+        let lines = wrap_text("段A\n\n\n段B", 40);
+        assert_eq!(lines.len(), 4);
+        assert_eq!(lines[1].to_string(), "");
     }
 
     /// 83：目录选中行恒显选择箭头 + 章题头部完整（m0085-1）。
