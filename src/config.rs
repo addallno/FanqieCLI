@@ -295,8 +295,8 @@ scroll_edge = 25
 nav_width = 0
 # 翻页末尾保留空行数（1 或 0）
 tail_blank = 1
-# 过渡动画帧数（0=关闭动画；越大越平滑）
-anim_frames = 3
+# 过渡动画帧数（0=关闭动画；越大越平滑，8≈128ms）
+anim_frames = 8
 # 底框书名样式（复合 token 逗号分隔：颜色 #RRGGBB/命名色 + reverse 反色高亮 + bold/dim；normal 去反色）
 status_book_style = #5f87ff,reverse
 # 外部编辑器命令（view 按 e 打开）：空=依次 VISUAL/EDITOR→探测 nvim/vim/micro/leaf/glow
@@ -710,7 +710,7 @@ const CONFIG_HELP: &[(&str, &str, &str)] = &[
     ("ui.scroll_edge", "滚动边缘区", "上下滚动触发光标停驻区距上端百分比：25=1/4 屏，默认、33≈1/3 屏"),
     ("ui.nav_width", "目录栏宽度", "0=随终端宽高比自动分档（默认）；>0 固定列数"),
     ("ui.tail_blank", "页尾空行", "翻页末尾保留空行数：1 或 0，默认 1"),
-    ("ui.anim_frames", "动画帧数", "翻页/滚动过渡帧数：3、0=关闭动画，默认 3"),
+    ("ui.anim_frames", "动画帧数", "翻页/滚动过渡帧数：0=关闭动画，默认 8（约128ms）"),
     ("ui.status_book_style", "底框书名样式", "复合 token 逗号分隔：颜色 #RRGGBB/命名色 + reverse 反色高亮 + bold/dim；如 #5f87ff,reverse 默认 / cyan,normal"),
     ("ui.editor", "外部编辑器", "view 按 e 打开；空=依次 VISUAL/EDITOR→探测 nvim/vim/micro/leaf/glow"),
     ("theme.preset", "TUI 主题预设", "default=现版配色 / nord / dracula / gruvbox"),
@@ -1171,7 +1171,7 @@ mod tests {
         assert_eq!(c.ui_gutter, 1);
         assert_eq!(c.ui_scroll_edge, 25);
         assert_eq!(c.ui_tail_blank, 1);
-        assert_eq!(c.ui_anim_frames, 3);
+        assert_eq!(c.ui_anim_frames, 8); // 12n：默认 3→8
         for k in [
             "ui.gutter",
             "ui.scroll_edge",

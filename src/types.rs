@@ -243,7 +243,7 @@ impl Default for Config {
             ui_scroll_edge: 25,
             ui_nav_width: 0,
             ui_tail_blank: 1,
-            ui_anim_frames: 3,
+            ui_anim_frames: 8, // 12n：3→8（48ms 太短肉眼瞬时，8×16ms≈128ms 才平滑）
             ui_status_book_style: "#5f87ff,reverse".into(),
             ui_editor: String::new(),
             theme_border: String::new(),

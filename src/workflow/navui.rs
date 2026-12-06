@@ -315,8 +315,8 @@ fn loop_with<S: NavSource>(
         {
             for k in 1..anim_frames {
                 let frame_start = std::time::Instant::now();
-                let o =
-                    crate::util::scroll_lerp(off0 as u64, offset as u64, k, anim_frames) as usize;
+                let o = crate::util::scroll_lerp_ease(off0 as u64, offset as u64, k, anim_frames)
+                    as usize;
                 let _sg = crate::util::sync_begin();
                 if term
                     .draw(|f| draw(f, &entries, cursor, o, &path, src, th, show_help))

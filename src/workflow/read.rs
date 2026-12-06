@@ -620,7 +620,7 @@ fn animate_scroll(
     for k in 1..frames {
         let frame_start = std::time::Instant::now();
         rd.scroll =
-            crate::util::scroll_lerp(old as u64, new as u64, k as u32, frames as u32) as u16;
+            crate::util::scroll_lerp_ease(old as u64, new as u64, k as u32, frames as u32) as u16;
         draw_frame(term, rd)?;
         crate::util::frame_sleep(frame_start);
         if crate::util::input_pending() {
@@ -2328,7 +2328,7 @@ fn highlight_lines(rd: &Reader) -> Vec<Line<'static>> {
 
 #[cfg(test)]
 mod tests {
-    use crate::util::{scroll_animateable, scroll_lerp};
+    use crate::util::{scroll_animateable, scroll_lerp_ease};
     /// 103⑥：页边界/首行末行四触发跨章。
     #[test]
     fn chapter_boundary_triggers() {
@@ -3859,14 +3859,14 @@ mod tests {
         assert!(scroll_animateable(0, 40, 20)); // 恰 2 屏
         assert!(!scroll_animateable(0, 41, 20)); // 超 2 屏
         assert!(!scroll_animateable(900, 0, 20)); // 跨章大跳
-                                                  // 插值：帧 0=old、frames=new、单调、钳 u16
-        assert_eq!(scroll_lerp(10, 30, 0, 3), 10);
-        assert_eq!(scroll_lerp(10, 30, 3, 3), 30);
-        assert_eq!(scroll_lerp(10, 30, 1, 3), 16); // 10 + 20/3
-        assert_eq!(scroll_lerp(30, 10, 1, 3), 24); // 反向：-20/3 向零取整 -6
-        assert_eq!(scroll_lerp(0, u64::MAX, 4, 4), u64::MAX);
-        // frames=0 防除零 → 视作 1
-        assert_eq!(scroll_lerp(0, 9, 0, 0), 0);
+                                                  // 插值（12n ease-out cubic）：端点精确、中段领先线性
+        assert_eq!(scroll_lerp_ease(10, 30, 0, 3), 10);
+        assert_eq!(scroll_lerp_ease(10, 30, 3, 3), 30);
+        assert_eq!(scroll_lerp_ease(10, 30, 1, 3), 24); // ease: 10+20×19/27≈24.07→24
+        assert_eq!(scroll_lerp_ease(30, 10, 1, 3), 16); // 反向对称：30-14.07≈15.93→16
+        assert_eq!(scroll_lerp_ease(0, u64::MAX, 4, 4), u64::MAX);
+        // frames=0 防除零 → 视作 1（k=0 落 old）
+        assert_eq!(scroll_lerp_ease(0, 9, 0, 0), 0);
     }
 
     #[test]

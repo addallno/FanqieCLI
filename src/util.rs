@@ -779,12 +779,16 @@ pub fn scroll_animateable(old: u64, new: u64, view: usize) -> bool {
     ((new as i64) - (old as i64)).abs() <= v
 }
 
-/// 134k：过渡插值（103⑮ 纯函数）——第 k/frames 帧的窗口起点（0=old，frames=new）。
-pub fn scroll_lerp(old: u64, new: u64, k: u32, frames: u32) -> u64 {
-    // 134k：i128 中间值——u64 极值 * k 不溢出，末帧 k=frames 精确落 new
-    let (o, n) = (old as i128, new as i128);
-    let v = o + (n - o) * k as i128 / frames.max(1) as i128;
-    v.clamp(0, u64::MAX as i128) as u64
+/// 12n（m0656 平滑滚动）：ease-out cubic 插值——起步大步、尾段平滑收敛
+///（与 128 翻页 flip_off 同缓动），端点精确（k=0→old、k=frames→new）；
+/// 取代原线性 scroll_lerp（12n 死代码删除）。
+pub fn scroll_lerp_ease(old: u64, new: u64, k: u32, frames: u32) -> u64 {
+    let f = frames.max(1) as f64;
+    let t = (k.min(frames) as f64 / f).clamp(0.0, 1.0);
+    let u = 1.0 - t;
+    let eased = 1.0 - u * u * u; // ease-out cubic
+    let v = old as f64 + (new as f64 - old as f64) * eased;
+    (v.round() as i128).clamp(0, u64::MAX as i128) as u64
 }
 
 /// 134k：帧间排队输入检测（poll 只查不消费）——连按时让位动画（130 思路共享）。
@@ -871,6 +875,20 @@ mod tests {
         assert_eq!(g.tap_point(20, 0), None, "拖后远点=非 tap");
         g.reset();
         assert_eq!(g.tap_point(0, 0), None, "复位后无 origin");
+    }
+
+    #[test]
+    fn scroll_lerp_ease_endpoints_and_front_load() {
+        // 12n：ease-out cubic——端点精确，中段进度领先线性（起步大步、尾段收敛）
+        use super::scroll_lerp_ease;
+        assert_eq!(scroll_lerp_ease(10, 30, 0, 8), 10, "k=0 落 old");
+        assert_eq!(scroll_lerp_ease(10, 30, 8, 8), 30, "k=frames 落 new");
+        let mid = scroll_lerp_ease(0, 100, 4, 8);
+        let linear = 50;
+        assert!(mid > linear && mid <= 100, "中段 {mid} 应领先线性 {linear}");
+        // 末帧单调收敛到 new
+        let k7 = scroll_lerp_ease(0, 100, 7, 8);
+        assert!(k7 >= mid && k7 <= 100, "k=7 {k7} 在 mid 与 new 之间");
     }
 
     #[test]
