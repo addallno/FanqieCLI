@@ -423,7 +423,7 @@ async fn dl_one(
         if let Some(existing) = existing_audio(out_dir, &name) {
             let lrc_path = existing.with_extension("lrc");
             if p.lrc_mode != "off" && !lrc_path.exists() {
-                let content = api.fetch_content(&ch.item_id).await.ok();
+                let content = api.fetch_content(&p.book_id, &ch.item_id).await.ok();
                 let timeline = match fetch_timeline(&ch.item_id).await {
                     Some(t) => Some(t),
                     // 12g：speech 轴缺失 → timepoint 句级真轴（TTS/真人双轨），失败退 duration 比例
@@ -475,7 +475,7 @@ async fn dl_one(
                                     ch.index, ch.title
                                 ));
                             }
-                            let content = api.fetch_content(&ch.item_id).await.ok();
+                            let content = api.fetch_content(&p.book_id, &ch.item_id).await.ok();
                             let timeline = if p.lrc_mode != "off" {
                                 fetch_timeline(&ch.item_id).await
                             } else {
@@ -621,7 +621,7 @@ async fn dl_one(
                         warn_fallback("  warn 非 MP3 格式跳过封面嵌入");
                     }
                 }
-                let content = api.fetch_content(&ch.item_id).await.ok();
+                let content = api.fetch_content(&p.book_id, &ch.item_id).await.ok();
                 // 听书时间轴（真实毫秒时间戳 LRC）；文字章/失败返回 None 退化估算
                 let timeline = if p.lrc_mode != "off" {
                     fetch_timeline(&ch.item_id).await

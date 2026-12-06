@@ -247,10 +247,15 @@ impl SearchResults {
         let failed = self.failed.clone();
         let gen = self.gen.clone();
         let bid = id.to_string();
+        // 12j②：Handle 必须在本线程（事件循环）取——新 spawn 线程 try_current=false
+        //（实证），闭包内取会致 text 恒空→永久 failed→预览不加载（与 ShelfTree 同款）
+        let Ok(h) = tokio::runtime::Handle::try_current() else {
+            inflight.lock().unwrap().remove(&bid);
+            return;
+        };
         std::thread::spawn(move || {
-            let text = tokio::runtime::Handle::try_current()
-                .ok()
-                .and_then(|h| h.block_on(crate::workflow::info::detail_json(&bid)))
+            let text = h
+                .block_on(crate::workflow::info::detail_json(&bid))
                 .map(|d| crate::workflow::filetree::net_overview(&d))
                 .unwrap_or_default();
             // 12j①：失败（空）不落 net——空串会被 loading(is_empty) 当已就绪

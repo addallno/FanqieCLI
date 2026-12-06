@@ -90,11 +90,12 @@ impl Downloader {
         let (ok, fail, errs) =
             util::with_progress_async(pending, total, concurrent, "cyan/blue", move |ch, pb| {
                 let api = api.clone();
+                let bid = bid.clone(); // Fn 多次调用：先克隆再进 async move
                 let out_dir = out_dir.clone();
                 let ft = ft.clone();
                 let batch_map = batch_map.clone();
                 async move {
-                    let r = dl_file_batch(&api, &out_dir, &ft, &ch, vb, &batch_map).await;
+                    let r = dl_file_batch(&api, &out_dir, &ft, &bid, &ch, vb, &batch_map).await;
                     match &r {
                         Ok(_) => pb.set_message(format!("✓{:04}", ch.index)),
                         Err(e) => pb.set_message(format!("✗{:04}:{}", ch.index, e)),
@@ -127,6 +128,7 @@ impl Downloader {
 
         let api = self.api.clone();
         let vb = self.verbose;
+        let bid = self.book_id.clone(); // 12f：缓存分书
         let texts = std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashMap::<
             String,
             String,
@@ -140,12 +142,13 @@ impl Downloader {
             "cyan/blue",
             move |ch, pb| {
                 let api = api.clone();
+                let bid = bid.clone(); // Fn 多次调用：先克隆再进 async move
                 let batch = batch_map.clone();
                 let texts = texts_c.clone();
                 async move {
                     let text = match batch.as_ref().and_then(|m| m.get(&ch.item_id)) {
                         Some(t) => t.clone(),
-                        None => api.fetch_content(&ch.item_id).await?,
+                        None => api.fetch_content(&bid, &ch.item_id).await?,
                     };
                     if vb {
                         crate::util::note(&format!("  {:04} {} ✓", ch.index, ch.title));
@@ -188,13 +191,14 @@ async fn dl_file_batch(
     api: &Client,
     out_dir: &Path,
     ft: &str,
+    book_id: &str,
     ch: &Chapter,
     verbose: bool,
     batch_map: &Option<std::collections::HashMap<String, String>>,
 ) -> Result<(), String> {
     let content = match batch_map.as_ref().and_then(|m| m.get(&ch.item_id)) {
         Some(c) => c.clone(),
-        None => api.fetch_content(&ch.item_id).await?,
+        None => api.fetch_content(book_id, &ch.item_id).await?,
     };
     write_chapter(out_dir, ft, ch, &content, verbose)
 }

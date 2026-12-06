@@ -598,13 +598,14 @@ impl Client {
         }
     }
 
-    async fn core_content(&self, item_id: &str) -> Result<String, String> {
+    async fn core_content(&self, book_id: &str, item_id: &str) -> Result<String, String> {
         // 正文短超时：单章数据量小，10s 不到即视为失败走降级
         let v = core_json_ms(&format!("/api/v1/chapters/{}", item_id), "", 10_000).await?;
         let content = find_str(&v, &["content"]).ok_or("未获取到正文")?;
         if self.cache_enabled {
-            let cp = self.cache_dir.join(format!("c_{}.json", item_id));
-            fs::write(&cp, v.to_string()).ok();
+            let dir = self.cache_dir.join(book_id); // 12f：按书分目录
+            fs::create_dir_all(&dir).ok();
+            fs::write(dir.join(format!("c_{}.json", item_id)), v.to_string()).ok();
         }
         Ok(strip_html(&content))
     }
@@ -717,19 +718,20 @@ impl Client {
 
     /// 获取单章正文纯文本（fqapi 优先，第三方降级）。
     /// 出口统一剥 `<img>`（107⑩：core 现保留 img，纯文本消费方不能见标签）。
-    pub async fn fetch_content(&self, item_id: &str) -> Result<String, String> {
-        self.fetch_content_rich(item_id)
+    pub async fn fetch_content(&self, book_id: &str, item_id: &str) -> Result<String, String> {
+        self.fetch_content_rich(book_id, item_id)
             .await
             .map(|t| strip_img_tags(&t))
     }
 
     /// 获取单章正文，保留 `<img>` 标签（view 图片渲染专用；107⑩）。
-    pub async fn fetch_content_rich(&self, item_id: &str) -> Result<String, String> {
-        match self.core_content(item_id).await {
+    /// 12f：book_id 用于磁盘缓存分书目录（`cache/{book_id}/c_{item}.json`）。
+    pub async fn fetch_content_rich(&self, book_id: &str, item_id: &str) -> Result<String, String> {
+        match self.core_content(book_id, item_id).await {
             Ok(text) => Ok(text),
             Err(e) => {
                 self.log_fallback("content", &e);
-                self.content_legacy(item_id).await
+                self.content_legacy(book_id, item_id).await
             }
         }
     }
@@ -1075,7 +1077,7 @@ impl Client {
         Ok(chapters)
     }
 
-    async fn content_legacy(&self, item_id: &str) -> Result<String, String> {
+    async fn content_legacy(&self, book_id: &str, item_id: &str) -> Result<String, String> {
         static REQ_COUNTER: AtomicU64 = AtomicU64::new(0);
         maybe_reset_stats(&self.source_stats, &REQ_COUNTER);
         let sorted = {
@@ -1089,7 +1091,7 @@ impl Client {
             }
             let url = tmpl.replacen("{}", item_id, 1);
             let start = Instant::now();
-            let result = self.fetch_content_from(&url, item_id).await;
+            let result = self.fetch_content_from(&url, book_id, item_id).await;
             let elapsed = start.elapsed().as_millis() as u64;
             if let Ok(mut stats) = self.source_stats.lock() {
                 let entry = stats.entry(tmpl.clone()).or_default();
@@ -1115,7 +1117,12 @@ impl Client {
         })
     }
 
-    async fn fetch_content_from(&self, url: &str, item_id: &str) -> Result<String, String> {
+    async fn fetch_content_from(
+        &self,
+        url: &str,
+        book_id: &str,
+        item_id: &str,
+    ) -> Result<String, String> {
         let raw = util::with_verbose_async(
             || async { util::with_retry_async(|| self.http_get(url), 2).await },
             &format!("content {}", &url[..url.len().min(60)]),
@@ -1136,8 +1143,9 @@ impl Client {
             .and_then(|v| v.as_str())
             .unwrap_or("");
         if self.cache_enabled {
-            let cp = self.cache_dir.join(format!("c_{}.json", item_id));
-            fs::write(&cp, &raw).ok();
+            let dir = self.cache_dir.join(book_id); // 12f：按书分目录
+            fs::create_dir_all(&dir).ok();
+            fs::write(dir.join(format!("c_{}.json", item_id)), &raw).ok();
         }
         Ok(strip_html(content))
     }

@@ -62,6 +62,8 @@ enum Focus {
 
 /// TUI 状态。
 struct Reader {
+    /// 12f：所属书 id（磁盘缓存分书目录用）
+    book_id: String,
     title: String,
     chs: Vec<Chapter>,
     cur: usize,
@@ -160,6 +162,7 @@ enum Action {
 impl Reader {
     fn new(title: String, chs: Vec<Chapter>) -> Self {
         Reader {
+            book_id: String::new(),
             title,
             chs,
             cur: 0,
@@ -533,6 +536,7 @@ pub async fn run(book_id: &str, range: Option<&str>, cfg: &Config, title_hint: O
         book_id,
     );
     let mut rd = Reader::new(title, chs);
+    rd.book_id = book_id.to_string(); // 12f：磁盘缓存分书上下文
     apply_startup_modes(&mut rd, cfg);
     rd.theme = crate::theme::resolve(&cfg.ui_theme, &cfg.theme_override());
     rd.gutter = cfg.ui_gutter.min(4) as u16;
@@ -1245,11 +1249,13 @@ fn prefetch_neighbors(rd: &Reader, api: &Client) {
             }
         }
     } // 锁在此释放
+    let book_for_fetch = rd.book_id.clone(); // 12f
     for id in to_fetch {
         let api2 = api.clone();
         let slot = rd.chapter_cache.clone();
+        let book = book_for_fetch.clone();
         tokio::spawn(async move {
-            if let Ok(html) = api2.fetch_content_rich(&id).await {
+            if let Ok(html) = api2.fetch_content_rich(&book, &id).await {
                 if let Ok(mut c) = slot.lock() {
                     c.insert(id, html);
                 }
@@ -1298,7 +1304,8 @@ async fn reload(rd: &mut Reader, api: &Client, width: u16) -> Result<(), String>
         Some(html) => Ok(html),
         None => {
             let r = tokio::task::block_in_place(|| {
-                tokio::runtime::Handle::current().block_on(api.fetch_content_rich(&item))
+                tokio::runtime::Handle::current()
+                    .block_on(api.fetch_content_rich(&rd.book_id, &item))
             });
             if let Ok(html) = &r {
                 rd.chapter_cache

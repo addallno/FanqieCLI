@@ -186,7 +186,7 @@ impl Default for Config {
             filename_template: "{idx04}_{title}".into(),
             verbose: false,
             cache_enabled: true,
-            cache_dir: crate::config::config_dir().join("cache"),
+            cache_dir: crate::config::cache_root(), // 12f：XDG ~/.cache/fq（原 config/fq/cache）
             cache_ttl: 86400,
             bookmark_file: crate::config::config_dir().join("books.txt"),
             search_urls: vec![

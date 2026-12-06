@@ -125,16 +125,16 @@ async fn chapter_card(item_id: &str, v: &Value, section: Option<&str>, show: boo
         ));
     }
     if show {
-        show_item_text(cfg, item_id).await;
+        show_item_text(cfg, book_id, item_id).await;
     }
     crate::emit_line(&format!(
         "  {DIM}概览 fq info {book_id} · 目录 fq info {book_id} chapters · 正文 fq api /api/v1/chapters/{item_id} --jq data.content{RST}"));
 }
 
 /// 章节正文预览（同概览 show：40 行折叠 + 逃生口）。
-async fn show_item_text(cfg: &Config, item_id: &str) {
+async fn show_item_text(cfg: &Config, book_id: &str, item_id: &str) {
     let api = Client::from_config(cfg, cfg.verbose);
-    match api.fetch_content(item_id).await {
+    match api.fetch_content(book_id, item_id).await {
         Ok(text) => {
             let total = text.lines().count();
             for line in text.lines().take(40) {
@@ -256,7 +256,7 @@ async fn overview(api: &Client, book_id: &str, range: Option<&str>, show: bool, 
     let r = range.and_then(ChapterRange::parse);
     let v = crate::util::filter_by_range(&chs, r.as_ref());
     print_count(&v, &chs);
-    print_top_chapters(&v, cfg.info_top_chapters, show, api).await;
+    print_top_chapters(&v, cfg.info_top_chapters, show, api, book_id).await;
     if cfg.info_top_comments > 0 {
         print_top_comments(book_id, cfg.info_top_comments, cfg.ui_clip_len).await;
     }
@@ -315,7 +315,13 @@ fn print_head(d: &Value, cfg: &Config) {
 }
 
 /// 目录前 N 章（`-s` 附正文预览），超出部分给跳转尾注；top=0 关闭。
-async fn print_top_chapters(v: &[&crate::types::Chapter], top: usize, show: bool, api: &Client) {
+async fn print_top_chapters(
+    v: &[&crate::types::Chapter],
+    top: usize,
+    show: bool,
+    api: &Client,
+    book_id: &str,
+) {
     if top == 0 {
         return;
     }
@@ -326,7 +332,7 @@ async fn print_top_chapters(v: &[&crate::types::Chapter], top: usize, show: bool
             continue;
         }
         println!("\n  {CYAN}{:04} {}{RST}", c.index, c.title);
-        match api.fetch_content(&c.item_id).await {
+        match api.fetch_content(book_id, &c.item_id).await {
             Ok(text) => {
                 let total = text.lines().count();
                 for line in text.lines().take(40) {
@@ -647,10 +653,21 @@ fn print_count(v: &[&crate::types::Chapter], all: &[crate::types::Chapter]) {
 
 /// 书籍详情 JSON（fqapi 直连，同 discover::fetch）。
 pub(crate) async fn detail_json(book_id: &str) -> Option<Value> {
+    // 12j②：TTL 内磁盘命中零网络（detail=公开元数据，进度/书评在 shelf_overview 另取）
+    let ttl = crate::Config::load().cache_ttl;
+    let cp = crate::config::book_cache_file(book_id, "detail.json");
+    if let Some(s) = crate::config::cache_fresh(&cp, ttl) {
+        if let Ok(v) = serde_json::from_str::<Value>(&s) {
+            return Some(v);
+        }
+    }
     // 12j①：10s 超时兜底——裸 get_json 无超时，请求挂死会让预取线程永久
     // block_on → inflight 永不释放 → 预览永久「加载中」
     match crate::fqapi::get_json_timeout(&format!("/api/v1/books/{book_id}"), "", 10_000).await {
-        Ok(v) => Some(v),
+        Ok(v) => {
+            crate::config::cache_write(&cp, &v.to_string()); // 12j②：成功落盘供下次 TTL 命中
+            Some(v)
+        }
         Err(e) => {
             crate::util::note(&format!("  {RED}err{RST} 获取详情失败: {e}")); // 132m③：navui 预取线程不滚屏
             None

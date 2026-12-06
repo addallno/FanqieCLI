@@ -27,6 +27,83 @@ pub fn config_dir() -> PathBuf {
     }
 }
 
+/// 12f（m0488「缓存要待在它应该在的地方」）：缓存根=XDG 规范
+/// `$XDG_CACHE_HOME` 或 `~/.cache` 下的 `fq`（不再混进 config）。
+pub fn cache_root() -> PathBuf {
+    let xdg = std::env::var_os("XDG_CACHE_HOME")
+        .map(PathBuf::from)
+        .filter(|p| p.is_absolute());
+    let base = xdg.unwrap_or_else(|| get_home().join(".cache"));
+    base.join("fq")
+}
+
+/// 12j②（m0559④⑤）：书目元数据缓存路径——`<cache>/{book_id}/{name}` 分书结构
+///（命名系统：detail.json=原始详情 / meta.json=overview 展示文本 / c_{item}.json=章节）。
+pub fn book_cache_file(book_id: &str, name: &str) -> PathBuf {
+    cache_root().join(book_id).join(name)
+}
+
+/// 12j②：无条件读缓存文件（存在且非空）——预览秒开用（stale-while-revalidate：
+/// 先显示旧值、后台网络刷新覆盖）。
+pub fn cache_read(path: &std::path::Path) -> Option<String> {
+    fs::read_to_string(path).ok().filter(|s| !s.is_empty())
+}
+
+/// 12j②：新鲜度读取——mtime 年龄 ≤ ttl 秒且非空才返回（TTL 内零网络）。
+pub fn cache_fresh(path: &std::path::Path, ttl_secs: u64) -> Option<String> {
+    let age = fs::metadata(path)
+        .ok()?
+        .modified()
+        .ok()?
+        .elapsed()
+        .map(|d| d.as_secs())
+        .unwrap_or(u64::MAX);
+    (age <= ttl_secs).then(|| cache_read(path)).flatten()
+}
+
+/// 12j②：写缓存文件（建父目录；空值不写）。
+pub fn cache_write(path: &std::path::Path, text: &str) {
+    if text.is_empty() {
+        return;
+    }
+    if let Some(p) = path.parent() {
+        fs::create_dir_all(p).ok();
+    }
+    fs::write(path, text).ok();
+}
+
+/// 12f：旧 `~/.config/fq/cache` 平铺缓存一次性迁移 → `<cache>/legacy/`（幂等）。
+/// 旧文件只有 item_id 不知所属书 → 只能平铺收容（新写入走 `{book_id}/` 分书结构）。
+pub fn migrate_cache() {
+    let old = config_dir().join("cache");
+    if !old.is_dir() {
+        return;
+    }
+    let entries: Vec<_> = match fs::read_dir(&old) {
+        Ok(rd) => rd.filter_map(|e| e.ok()).collect(),
+        Err(_) => return,
+    };
+    if entries.is_empty() {
+        let _ = fs::remove_dir(&old);
+        return;
+    }
+    let new = cache_root().join("legacy");
+    if fs::create_dir_all(&new).is_err() {
+        return;
+    }
+    for e in entries {
+        let p = e.path();
+        if p.is_file() {
+            let name = e.file_name();
+            let dst = new.join(&name);
+            if !dst.exists() {
+                fs::rename(&p, &dst).ok();
+            }
+        }
+    }
+    let _ = fs::remove_dir(&old); // 非空残留（rename 失败）则留着，不硬删
+}
+
 impl Config {
     pub fn load() -> Self {
         let path = config_dir().join("config.ini");
@@ -164,6 +241,7 @@ impl Config {
         if let Some(a) = aliases_tbl {
             cfg.aliases = a;
         }
+        migrate_cache(); // 12f：旧 config/fq/cache → ~/.cache/fq/legacy（幂等）
         cfg
     }
 
@@ -1128,6 +1206,34 @@ pub fn remove_bookmark(idx: usize) -> Result<(), String> {
 
 #[cfg(test)]
 mod tests {
+
+    /// 12j②：缓存 helper 四件套（tempdir 实测）——路径/写/读/新鲜度。
+    #[test]
+    fn cache_helpers_roundtrip() {
+        use super::{book_cache_file, cache_fresh, cache_read, cache_write};
+        let dir = std::env::temp_dir().join(format!("fq_cache_t_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        // book_cache_file：cache_root/{book}/{name} 分书结构
+        let p = book_cache_file("b123", "detail.json");
+        assert!(p.ends_with("b123/detail.json"), "分书路径: {:?}", p);
+        // 空值不写 + 父目录自动创建
+        cache_write(&dir.join("b1/x.json"), "");
+        assert!(!dir.join("b1/x.json").exists(), "空值不落盘");
+        cache_write(&dir.join("b1/x.json"), "hello");
+        assert_eq!(cache_read(&dir.join("b1/x.json")).as_deref(), Some("hello"));
+        // 不存在/空文件 → None
+        assert!(cache_read(&dir.join("nope")).is_none());
+        std::fs::write(dir.join("e.json"), "").unwrap();
+        assert!(cache_read(&dir.join("e.json")).is_none());
+        // 新鲜度：刚写=新鲜；ttl=0 视为不新鲜（age≥0>0 除外——刚写 age=0 ≤0 成立，
+        // 用超小 ttl 验证旧文件：手动回拨 mtime 不可移植，这里只验正例+缺失文件）
+        assert_eq!(
+            cache_fresh(&dir.join("b1/x.json"), 3600).as_deref(),
+            Some("hello")
+        );
+        assert!(cache_fresh(&dir.join("nope"), 3600).is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn default_aliases_top_level_only() {

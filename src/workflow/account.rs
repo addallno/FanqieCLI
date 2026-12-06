@@ -813,6 +813,13 @@ impl ShelfTree {
             if net.contains_key(id) {
                 return;
             }
+            drop(net);
+            // 12j②：磁盘 meta 先入 net 秒开预览（SWR：先显示旧值，下方仍走网络刷新）
+            let mp = crate::config::book_cache_file(id, "meta.json");
+            if let Some(s) = crate::config::cache_read(&mp) {
+                self.net.lock().unwrap().insert(id.to_string(), s);
+                self.gen.fetch_add(1, Ordering::SeqCst);
+            }
             let mut inf = self.inflight.lock().unwrap();
             if !inf.insert(id.to_string()) {
                 return;
@@ -829,6 +836,8 @@ impl ShelfTree {
         // 独立 OS 线程 + block_on（同 132c：navui 同步阻塞 worker 会饥饿）
         std::thread::spawn(move || {
             let txt = h.block_on(shelf_overview(&bid));
+            // 12j②：overview 展示文本落盘（含 detail+进度+书评=「不只是 overview」的信息集）
+            crate::config::cache_write(&crate::config::book_cache_file(&bid, "meta.json"), &txt);
             net.lock().unwrap().insert(bid.clone(), txt);
             inflight.lock().unwrap().remove(&bid);
             gen.fetch_add(1, Ordering::SeqCst);
