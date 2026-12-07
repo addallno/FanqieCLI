@@ -1378,7 +1378,7 @@ async fn reload(rd: &mut Reader, api: &Client, width: u16) -> Result<(), String>
             .cloned()
             .ok_or_else(|| format!("章 {item} 越界（共 {} 章）", mem.len()))?;
         rd.raw = text;
-        let (lines, imgs) = wrap_with_imgs(&rd.raw, rd.content_width(width));
+        let (lines, imgs) = wrap_with_imgs(&rd.book_id, &rd.raw, rd.content_width(width));
         rd.lines = lines;
         rd.imgs = imgs;
         rd.cursor = 0;
@@ -1391,7 +1391,7 @@ async fn reload(rd: &mut Reader, api: &Client, width: u16) -> Result<(), String>
         let text =
             std::fs::read_to_string(dir.join(&item)).map_err(|e| format!("读 {item}: {e}"))?;
         rd.raw = text;
-        let (lines, imgs) = wrap_with_imgs(&rd.raw, rd.content_width(width));
+        let (lines, imgs) = wrap_with_imgs(&rd.book_id, &rd.raw, rd.content_width(width));
         rd.lines = lines;
         rd.imgs = imgs;
         rd.cursor = 0;
@@ -1422,7 +1422,7 @@ async fn reload(rd: &mut Reader, api: &Client, width: u16) -> Result<(), String>
     match res {
         Ok(html) => {
             rd.raw = api::strip_html_imgs(&html);
-            let (lines, imgs) = wrap_with_imgs(&rd.raw, rd.content_width(width));
+            let (lines, imgs) = wrap_with_imgs(&rd.book_id, &rd.raw, rd.content_width(width));
             rd.lines = lines;
             rd.imgs = imgs;
             rd.cursor = 0;
@@ -1485,14 +1485,18 @@ fn wrap_text(text: &str, width: u16) -> Vec<Line<'static>> {
 
 /// 宽度/zen 变化后按原文重折（不重新请求）。
 fn rewrap(rd: &mut Reader, width: u16) {
-    let (lines, imgs) = wrap_with_imgs(&rd.raw, width);
+    let (lines, imgs) = wrap_with_imgs(&rd.book_id, &rd.raw, width);
     rd.lines = lines;
     rd.imgs = imgs;
     rebuild_paras(rd);
 }
 
 /// 含图片标记的折行：`{{IMG:url}}` 独占行展开为图片块/占位，其余行走 wrap_text。
-fn wrap_with_imgs(text: &str, width: u16) -> (Vec<Line<'static>>, Vec<(usize, usize, String)>) {
+fn wrap_with_imgs(
+    book_id: &str,
+    text: &str,
+    width: u16,
+) -> (Vec<Line<'static>>, Vec<(usize, usize, String)>) {
     let mut out = Vec::new();
     let mut imgs = Vec::new();
     let mut buf = String::new();
@@ -1509,7 +1513,7 @@ fn wrap_with_imgs(text: &str, width: u16) -> (Vec<Line<'static>>, Vec<(usize, us
         {
             flush(&mut buf, &mut out);
             let start = out.len();
-            push_img_block(&mut out, url, width);
+            push_img_block(&mut out, book_id, url, width);
             imgs.push((start, out.len(), url.to_string()));
         } else {
             if !buf.is_empty() {
@@ -1523,9 +1527,9 @@ fn wrap_with_imgs(text: &str, width: u16) -> (Vec<Line<'static>>, Vec<(usize, us
 }
 
 /// 图片块：有外部加载器→下载转 ANSI 行；否则/失败→纯文本占位行。
-fn push_img_block(out: &mut Vec<Line<'static>>, url: &str, width: u16) {
+fn push_img_block(out: &mut Vec<Line<'static>>, book_id: &str, url: &str, width: u16) {
     let h = crate::imgtool::IMG_MAX_H;
-    match crate::imgtool::render(url, width, h) {
+    match crate::imgtool::render(book_id, url, width, h) {
         Some(rows) => {
             out.push(Line::default());
             for row in rows {
@@ -1961,7 +1965,7 @@ fn draw(f: &mut Frame, rd: &Reader) {
         return;
     }
     if let Some(url) = &rd.img_focus {
-        draw_img_focus(f, url, &rd.theme);
+        draw_img_focus(f, &rd.book_id, url, &rd.theme);
         return;
     }
     if rd.zen {
@@ -1972,7 +1976,7 @@ fn draw(f: &mut Frame, rd: &Reader) {
 }
 
 /// 图片聚焦态（77）：全屏放大单图，顶=url、底=返回提示；加载失败→占位行。
-fn draw_img_focus(f: &mut Frame, url: &str, theme: &crate::theme::ThemeColors) {
+fn draw_img_focus(f: &mut Frame, book_id: &str, url: &str, theme: &crate::theme::ThemeColors) {
     let chunks = Layout::default()
         .direction(Direction::Vertical)
         .constraints([
@@ -1989,7 +1993,7 @@ fn draw_img_focus(f: &mut Frame, url: &str, theme: &crate::theme::ThemeColors) {
     let inner_w = chunks[1].width.saturating_sub(2);
     let inner_h = chunks[1].height.saturating_sub(2);
     let block = Block::default().borders(Borders::ALL).title(" 放大 ");
-    if let Some(rows) = crate::imgtool::render(url, inner_w, inner_h) {
+    if let Some(rows) = crate::imgtool::render(book_id, url, inner_w, inner_h) {
         let lines: Vec<Line> = rows.into_iter().map(Line::from).collect();
         f.render_widget(Paragraph::new(lines), block.inner(chunks[1]));
     } else {
@@ -2688,7 +2692,7 @@ mod tests {
     fn wrap_with_imgs_marker_and_text() {
         // 无工具环境（CI）：图片行→占位；普通行照常折行
         let raw = "前文\n{{IMG:/rel/x.png}}\n后文";
-        let (lines, imgs) = wrap_with_imgs(raw, 40);
+        let (lines, imgs) = wrap_with_imgs("b1", raw, 40);
         let joined: String = lines
             .iter()
             .map(|l| l.to_string())
@@ -2706,7 +2710,7 @@ mod tests {
         assert!(*s < *e && *e <= lines.len());
         assert_eq!(lines[*s].to_string(), "[图片: /rel/x.png]");
         // 无标记时与 wrap_text 行数一致
-        let (a, ia) = wrap_with_imgs("甲乙丙\n丁戊", 40);
+        let (a, ia) = wrap_with_imgs("b1", "甲乙丙\n丁戊", 40);
         let b = wrap_text("甲乙丙\n丁戊", 40);
         assert_eq!(a.len(), b.len());
         assert!(ia.is_empty());
@@ -2716,7 +2720,7 @@ mod tests {
     fn img_focus_key_and_draw() {
         let mut rd = Reader::new("书名".into(), Vec::new());
         rd.raw = "前文\n{{IMG:/rel/x.png}}\n后文".to_string();
-        let (lines, imgs) = wrap_with_imgs(&rd.raw, 60);
+        let (lines, imgs) = wrap_with_imgs(&rd.book_id, &rd.raw, 60);
         rd.lines = lines;
         rd.imgs = imgs;
         rd.scroll = 0;
@@ -2747,7 +2751,7 @@ mod tests {
         terminal
             .draw(|f| {
                 if let Some(u) = rd.img_focus.clone() {
-                    draw_img_focus(f, &u, &rd.theme);
+                    draw_img_focus(f, &rd.book_id, &u, &rd.theme);
                 }
             })
             .unwrap();

@@ -28,12 +28,12 @@ pub fn img_tool() -> Option<&'static str> {
     })
 }
 
-/// 缓存路径：temp/fq_img_<url hash>。
-fn cache_path(url: &str) -> PathBuf {
+/// 35b：缓存路径=cache/{book_id}/img/<url hash>（12f 命名体系；temp 旧缓存不迁=易失自清）。
+fn cache_path(book_id: &str, url: &str) -> PathBuf {
     use std::hash::{Hash, Hasher};
     let mut h = std::collections::hash_map::DefaultHasher::new();
     url.hash(&mut h);
-    std::env::temp_dir().join(format!("fq_img_{:016x}", h.finish()))
+    crate::config::book_cache_file(book_id, &format!("img/{:016x}.bin", h.finish()))
 }
 
 /// curl 下载（同 audio.rs 先例）：成功且 >100 字节返回 Ok。
@@ -55,13 +55,16 @@ fn fetch(url: &str, path: &PathBuf) -> Result<(), String> {
 }
 
 /// 渲染图片为 ANSI 行；仅接受 http(s) 绝对地址，其余/失败 → None。
-pub fn render(url: &str, width: u16, height: u16) -> Option<Vec<String>> {
+pub fn render(book_id: &str, url: &str, width: u16, height: u16) -> Option<Vec<String>> {
     if !(url.starts_with("https://") || url.starts_with("http://")) {
         return None;
     }
     let tool = img_tool()?;
-    let cache = cache_path(url);
+    let cache = cache_path(book_id, url);
     if !cache.exists() {
+        if let Some(parent) = cache.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
         fetch(url, &cache).ok()?;
     }
     let wh = format!("{}x{}", width, height);
@@ -125,8 +128,8 @@ mod tests {
 
     #[test]
     fn relative_url_renders_none() {
-        assert!(render("/static/x.png", 40, 10).is_none());
-        assert!(render("ftp://x/y.png", 40, 10).is_none());
+        assert!(render("b1", "/static/x.png", 40, 10).is_none());
+        assert!(render("b1", "ftp://x/y.png", 40, 10).is_none());
     }
 }
 
@@ -139,7 +142,7 @@ mod net_tests {
     #[ignore = "需要网络：真实番茄封面 URL"]
     fn render_real_cover() {
         let url = "https://p3-reading-sign.fqnovelpic.com/novel-pic/9f37f020493b8b927fdeff412075cfed~tplv-snk2bdmkp8-superreso-double-rz:1200:0.image?lk3s=45961287&x-expires=1800767463&x-signature=WgwpOOgd79XsLu9SsQHdsEznzsc%3D";
-        let out = render(url, 60, 10).expect("有 timg/chafa 时应渲染成功");
+        let out = render("b1", url, 60, 10).expect("有 timg/chafa 时应渲染成功");
         assert!(!out.is_empty(), "渲染行不应为空");
         // ANSI 着色行或纯文本行都算成功
         eprintln!(
@@ -153,7 +156,7 @@ mod net_tests {
     #[test]
     fn render_without_tools_returns_none() {
         // 相对地址已在主测试覆盖；此处保证网络失败不 panic
-        let out = render("https://invalid.invalid/x.png", 40, 8);
+        let out = render("b1", "https://invalid.invalid/x.png", 40, 8);
         assert!(out.is_none());
     }
 }
