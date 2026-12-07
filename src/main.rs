@@ -8,6 +8,7 @@ mod helpfile;
 mod imgtool;
 mod store;
 mod theme;
+mod tts;
 mod types;
 mod util;
 mod workflow;

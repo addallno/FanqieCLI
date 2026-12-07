@@ -226,6 +226,7 @@ impl Config {
                         "para_gap" => cfg.ui_para_gap = v.parse().unwrap_or(1),
                         "tail_blank" => cfg.ui_tail_blank = v.parse().unwrap_or(1),
                         "anim_frames" => cfg.ui_anim_frames = v.parse().unwrap_or(3),
+                        "player" => cfg.ui_player = v.into(),
                         "editor" => cfg.ui_editor = v.into(),
                         "preset" => cfg.ui_theme = v.into(),
                         "border" => cfg.theme_border = v.into(),
@@ -705,6 +706,9 @@ pub const KEYS: &[KeyEntry] = &[
     }),
     ("ui.anim_frames", "anim_frames", "ui", Kind::Int, |c| {
         c.ui_anim_frames.to_string()
+    }),
+    ("ui.player", "player", "ui", Kind::Str, |c| {
+        c.ui_player.clone()
     }),
     ("ui.editor", "editor", "ui", Kind::Str, |c| {
         c.ui_editor.clone()

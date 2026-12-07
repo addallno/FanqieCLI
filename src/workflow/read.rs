@@ -61,6 +61,84 @@ enum Focus {
 }
 
 /// TUI 状态。
+/// 33b（m1110/m1223）：TTS 播放态——上栏状态、双 cursor 音频侧。
+pub struct TtsPlay {
+    /// 段索引（0-based，与 paras 段对齐）
+    pub para: usize,
+    /// 总段数
+    pub total: usize,
+    /// 33b-v：当前句所在正文行号（highlight_lines 橙高亮挂点；定位逻辑=时间轴 para→行）
+    pub line: usize,
+    /// 段内已播毫秒（暂停时冻结）
+    pub pos_ms: u64,
+    /// 段总时长毫秒
+    pub dur_ms: u64,
+    /// 暂停中
+    pub paused: bool,
+    /// 33b-vi（m1223④⑤）：跟随态——用户无操作时自动翻页跟随；用户操作打断=false
+    pub follow: bool,
+}
+
+/// 毫秒→mm:ss（上栏/状态用）。
+fn fmt_ms(ms: u64) -> String {
+    let s = ms / 1000;
+    format!("{:02}:{:02}", s / 60, s % 60)
+}
+
+/// 33b-vi：TTS 定时推进（poll 150ms 超时调用）。返回 true=状态变化需重画。
+/// - 进度：pos_ms += tick（暂停冻结 m1223③）；
+/// - 跟随翻页（m1223④）：follow 且当前行不在视窗 → scroll 移到该行页首。
+fn tts_tick(rd: &mut Reader, height: u16) -> bool {
+    const TICK: u64 = 150;
+    let mut changed = false;
+    // 段完→续段/停止（33c spawn 接线前：段尽即停，防假跑）
+    let mut finished = false;
+    if let Some(t) = &mut rd.tts {
+        if !t.paused {
+            t.pos_ms += TICK;
+            if t.pos_ms >= t.dur_ms {
+                finished = true;
+            } else {
+                changed = true;
+            }
+        }
+    }
+    if finished {
+        rd.tts = None;
+        return true;
+    }
+    // 跟随翻页：line 不在视窗 → 页首对齐
+    if let Some(t) = &rd.tts {
+        if t.follow {
+            let view = rd.view_h(height) as usize;
+            let line = t.line;
+            let top = rd.scroll as usize;
+            let bot = top + view;
+            if line < top || line >= bot {
+                // 页首=含该行的页（对齐 GUI 从页首播到页尾再翻页 m1223①）
+                let page = line / view.max(1) * view.max(1);
+                rd.scroll = page.min(rd.lines.len().saturating_sub(view)) as u16;
+                changed = true;
+            }
+        }
+    }
+    changed
+}
+
+impl TtsPlay {
+    /// 上栏后缀（与下栏状态栏对称位）：`▶ 01:23/05:00 段3/106`；暂停=`⏸`。
+    fn title_suffix(&self) -> String {
+        let icon = if self.paused { "⏸" } else { "▶" };
+        format!(
+            "  {icon} {}/{} 段{}/{}",
+            fmt_ms(self.pos_ms),
+            fmt_ms(self.dur_ms),
+            self.para + 1,
+            self.total
+        )
+    }
+}
+
 struct Reader {
     /// 12f：所属书 id（磁盘缓存分书目录用）
     book_id: String,
@@ -87,6 +165,8 @@ struct Reader {
     paras: Vec<Para>,
     /// 段落光标（paras 索引，91）
     cursor: usize,
+    /// 33b：TTS 播放态（None=未播放；音频 cursor 随它走）
+    tts: Option<TtsPlay>,
     /// ?/h 帮助框（批C③）
     help_shown: bool,
     /// TUI 主题（84）：预设+覆盖已解析
@@ -182,6 +262,7 @@ impl Reader {
             imgs: Vec::new(),
             paras: Vec::new(),
             cursor: 0,
+            tts: None,
             editor: None,
             chapter_cache: std::sync::Arc::new(std::sync::Mutex::new(
                 std::collections::HashMap::new(),
@@ -924,43 +1005,56 @@ async fn loop_with(
         let ev = match backlog.pop_front() {
             Some(e) => e,
             None => {
-                let e0 = event::read().map_err(|e| e.to_string())?;
-                // 134q：同批滚轮合并——正文焦点连续滚轮事件 drain 累计，一次
-                // scroll+draw（原逐事件处理 14ms/个 > 事件 3ms 到达 = 队列积压 2s+，
-                // 用户感知「卡」）。异型事件入 backlog 保序（在被吸滚轮之后）。
-                let scroll_dir = |e: &Event| match e {
-                    Event::Mouse(m) => match m.kind {
-                        crossterm::event::MouseEventKind::ScrollUp => Some(-3),
-                        crossterm::event::MouseEventKind::ScrollDown => Some(3),
+                // 33b-vi：TTS 播放中——poll 150ms 超时走 tts_tick（进度/跟随翻页），
+                // 未播放保持原阻塞 read（无空转）。
+                if rd.tts.is_some() {
+                    if event::poll(std::time::Duration::from_millis(150))
+                        .map_err(|e| e.to_string())?
+                    {
+                        event::read().map_err(|e| e.to_string())?
+                    } else {
+                        tts_tick(rd, height);
+                        continue; // 回 loop 顶：scroll 变化走 animate_scroll，未变也无害（draw 幂等）
+                    }
+                } else {
+                    let e0 = event::read().map_err(|e| e.to_string())?;
+                    // 134q：同批滚轮合并——正文焦点连续滚轮事件 drain 累计，一次
+                    // scroll+draw（原逐事件处理 14ms/个 > 事件 3ms 到达 = 队列积压 2s+，
+                    // 用户感知「卡」）。异型事件入 backlog 保序（在被吸滚轮之后）。
+                    let scroll_dir = |e: &Event| match e {
+                        Event::Mouse(m) => match m.kind {
+                            crossterm::event::MouseEventKind::ScrollUp => Some(-3),
+                            crossterm::event::MouseEventKind::ScrollDown => Some(3),
+                            _ => None,
+                        },
                         _ => None,
-                    },
-                    _ => None,
-                };
-                if let Some(d) = scroll_dir(&e0) {
-                    if rd.focus == Focus::Content && !rd.help_shown {
-                        let mut acc = d;
-                        while event::poll(std::time::Duration::ZERO).unwrap_or(false) {
-                            let e = event::read().map_err(|e| e.to_string())?;
-                            let d2 = scroll_dir(&e);
-                            match d2 {
-                                Some(dd) => acc += dd,
-                                None => {
-                                    backlog.push_back(e);
-                                    break;
+                    };
+                    if let Some(d) = scroll_dir(&e0) {
+                        if rd.focus == Focus::Content && !rd.help_shown {
+                            let mut acc = d;
+                            while event::poll(std::time::Duration::ZERO).unwrap_or(false) {
+                                let e = event::read().map_err(|e| e.to_string())?;
+                                let d2 = scroll_dir(&e);
+                                match d2 {
+                                    Some(dd) => acc += dd,
+                                    None => {
+                                        backlog.push_back(e);
+                                        break;
+                                    }
                                 }
                             }
-                        }
-                        scroll_by_clamp(rd, acc, height);
-                        match backlog.pop_front() {
-                            Some(e2) => e2,
-                            None => continue,
+                            scroll_by_clamp(rd, acc, height);
+                            match backlog.pop_front() {
+                                Some(e2) => e2,
+                                None => continue,
+                            }
+                        } else {
+                            e0
                         }
                     } else {
                         e0
                     }
-                } else {
-                    e0
-                }
+                } // 33b：未播放 else 块闭合
             }
         };
         match ev {
@@ -1109,6 +1203,14 @@ fn dispatch_mouse(
 
 /// 执行按键动作；返回 true 表示退出。
 fn apply_action(act: Action, rd: &mut Reader, height: u16) -> bool {
+    // 33b-vi（m1223⑤）：用户任何操作打断 TTS 自动跟随翻页（续播/重播=33c 键绑定豁免）
+    if rd.tts.is_some() && !matches!(act, Action::Quit) {
+        if let Some(t) = &mut rd.tts {
+            if t.follow {
+                t.follow = false;
+            }
+        }
+    }
     match act {
         Action::Quit => return true,
         Action::FocusImg(url) => {
@@ -2052,6 +2154,11 @@ fn draw_zen(f: &mut Frame, rd: &Reader) {
     } else {
         ch_title
     };
+    // 33b：播放状态放上栏（与下栏状态栏对称）
+    let ch_title = match &rd.tts {
+        Some(t) => format!("{ch_title}{}", t.title_suffix()),
+        None => ch_title,
+    };
     let block = Block::default()
         .borders(Borders::ALL)
         .border_style(util::fg_t(rd.theme.border).add_modifier(ratatui::style::Modifier::BOLD))
@@ -2358,6 +2465,11 @@ fn draw_content(f: &mut Frame, rd: &Reader, area: Rect) {
             dim_line(l)
         }
     };
+    // 33b：播放状态放上栏（与下栏状态栏对称）
+    let ch_title = match &rd.tts {
+        Some(t) => format!("{ch_title}{}", t.title_suffix()),
+        None => ch_title,
+    };
     let block = super::panel::panel_block(&ch_title, focused, &rd.theme).title_bottom(status_line);
     // 非焦点面板整体降权（正文行全 DIM），切换时色阶反转即时可见
     let body_style = if focused {
@@ -2441,8 +2553,13 @@ fn draw_help_box(f: &mut Frame, rd: &Reader) {
 }
 
 /// 段落光标高亮（91）：文本段整段换背景色（不同色）；图片段不高亮。
+/// 33b（m1223⑥）：音频 cursor 高亮色=橙系（GUI 番茄橙淡化：亮橙字+暗橙底）。
+const TTS_FG: ratatui::style::Color = ratatui::style::Color::Rgb(255, 165, 0);
+const TTS_BG: ratatui::style::Color = ratatui::style::Color::Rgb(70, 40, 0);
+
 fn highlight_lines(rd: &Reader) -> Vec<Line<'static>> {
     let mut lines = rd.lines.clone();
+    // 用户 cursor 段=灰底（91 段高亮）
     if let Some(p) = rd.paras.get(rd.cursor) {
         if p.kind == ParaKind::Text {
             for l in lines
@@ -2451,6 +2568,25 @@ fn highlight_lines(rd: &Reader) -> Vec<Line<'static>> {
                 .take(p.end.saturating_sub(p.start))
             {
                 *l = l.clone().style(util::bg(DIM));
+            }
+        }
+    }
+    // 33b：TTS cursor 所在行的段=橙高亮；与用户段重合时覆盖（音频色优先 m1223⑥）
+    if let Some(t) = &rd.tts {
+        let para_of_line = rd
+            .paras
+            .iter()
+            .position(|p| t.line >= p.start && t.line < p.end && p.kind == ParaKind::Text);
+        if let Some(pi) = para_of_line {
+            let p = &rd.paras[pi];
+            for l in lines
+                .iter_mut()
+                .skip(p.start)
+                .take(p.end.saturating_sub(p.start))
+            {
+                *l = l
+                    .clone()
+                    .style(ratatui::style::Style::default().bg(TTS_BG).fg(TTS_FG));
             }
         }
     }
@@ -4240,5 +4376,145 @@ mod tests {
         rd.scroll = 0;
         apply_action(Action::Scroll(5), &mut rd, 24);
         assert_eq!(rd.cursor, 0, "小滚动不移光标");
+    }
+}
+
+#[cfg(test)]
+mod tts_title_tests {
+    use super::*;
+
+    #[test]
+    fn tts_suffix_format() {
+        let t = TtsPlay {
+            para: 2,
+            total: 106,
+            line: 0,
+            pos_ms: 83_000,
+            dur_ms: 300_000,
+            paused: false,
+            follow: false,
+        };
+        assert_eq!(t.title_suffix(), "  ▶ 01:23/05:00 段3/106");
+        let p = TtsPlay { paused: true, ..t };
+        assert!(p.title_suffix().starts_with("  ⏸ "));
+        assert_eq!(fmt_ms(0), "00:00");
+        assert_eq!(fmt_ms(65_000), "01:05");
+    }
+}
+
+#[cfg(test)]
+mod tts_highlight_tests {
+    use super::*;
+
+    #[test]
+    fn tts_line_wins_over_user_cursor() {
+        let chs = vec![Chapter {
+            index: 1,
+            item_id: "a".into(),
+            title: "一".into(),
+        }];
+        let mut rd = Reader::new("b".into(), chs);
+        rd.lines = (0..20).map(|i| Line::from(format!("L{i}"))).collect();
+        // 两段：[0..5) [10..20)
+        rd.paras = vec![
+            Para {
+                kind: ParaKind::Text,
+                start: 0,
+                end: 5,
+            },
+            Para {
+                kind: ParaKind::Text,
+                start: 10,
+                end: 20,
+            },
+        ];
+        rd.cursor = 0; // 用户选段0（灰底）
+        rd.tts = Some(TtsPlay {
+            para: 1,
+            total: 2,
+            line: 12,
+            pos_ms: 0,
+            dur_ms: 1000,
+            paused: false,
+            follow: false,
+        });
+        let out = highlight_lines(&rd);
+        // 段1 行=TTS 橙（覆盖一切）
+        let st = out[12].style;
+        assert_eq!(st.bg, Some(TTS_BG), "tts 行橙底");
+        assert_eq!(st.fg, Some(TTS_FG), "tts 行橙字");
+        // 段0=用户灰底
+        assert_eq!(out[0].style.bg, util::bg(DIM).bg);
+        // 中间空行无样式
+        assert_eq!(out[7].style.bg, None);
+    }
+}
+
+#[cfg(test)]
+mod tts_state_tests {
+    use super::*;
+
+    fn rd_with_tts(follow: bool, line: usize) -> Reader {
+        let chs = vec![Chapter {
+            index: 1,
+            item_id: "a".into(),
+            title: "一".into(),
+        }];
+        let mut rd = Reader::new("b".into(), chs);
+        rd.lines = (0..100).map(|i| Line::from(format!("L{i}"))).collect();
+        rd.paras = vec![Para {
+            kind: ParaKind::Text,
+            start: 0,
+            end: 100,
+        }];
+        rd.tts = Some(TtsPlay {
+            para: 0,
+            total: 1,
+            line,
+            pos_ms: 0,
+            dur_ms: 60_000,
+            paused: false,
+            follow,
+        });
+        rd
+    }
+
+    #[test]
+    fn user_action_breaks_follow() {
+        let mut rd = rd_with_tts(true, 50);
+        apply_action(Action::Scroll(3), &mut rd, 24);
+        assert!(!rd.tts.as_ref().unwrap().follow, "用户操作打断跟随 m1223⑤");
+    }
+
+    #[test]
+    fn tick_advances_and_freezes_on_pause() {
+        let mut rd = rd_with_tts(false, 5);
+        tts_tick(&mut rd, 24);
+        assert_eq!(rd.tts.as_ref().unwrap().pos_ms, 150, "进度+150ms");
+        rd.tts.as_mut().unwrap().paused = true;
+        tts_tick(&mut rd, 24);
+        assert_eq!(rd.tts.as_ref().unwrap().pos_ms, 150, "暂停冻结 m1223③");
+    }
+
+    #[test]
+    fn tick_follows_line_to_page() {
+        // view_h(24)=24-3-tail_blank(1)=20 → 行 50 不在视窗（0..20）→ 页首 40（50/20*20）
+        let mut rd = rd_with_tts(true, 50);
+        rd.scroll = 0;
+        tts_tick(&mut rd, 24);
+        assert_eq!(rd.scroll, 40, "跟随翻页对齐页首 m1223①");
+        // follow=false 不动
+        let mut rd = rd_with_tts(false, 50);
+        rd.scroll = 0;
+        tts_tick(&mut rd, 24);
+        assert_eq!(rd.scroll, 0, "打断后不跟随 m1223④");
+    }
+
+    #[test]
+    fn tick_stops_at_segment_end() {
+        let mut rd = rd_with_tts(false, 5);
+        rd.tts.as_mut().unwrap().dur_ms = 100; // 段尽即停（33c 接续段前）
+        tts_tick(&mut rd, 24);
+        assert!(rd.tts.is_none());
     }
 }

@@ -137,6 +137,8 @@ pub struct Config {
     pub ui_img_height: u16,
     /// 34a（m0972 终端版式打底）：段间空行数（1=现行为）
     pub ui_para_gap: usize,
+    /// 33b（m1117）：播放器顺位链（逗号分隔，探测第一个可用；如 `mpv,mpv-legacy`）
+    pub ui_player: String,
     /// 翻页末尾保留空行数（103，1 或 0）
     pub ui_tail_blank: usize,
     /// 过渡动画帧数（103，0=关闭）
@@ -248,6 +250,7 @@ impl Default for Config {
             ui_nav_width: 0,
             ui_img_height: 0,
             ui_para_gap: 1,
+            ui_player: "mpv".into(),
             ui_tail_blank: 1,
             ui_anim_frames: 8, // 12n：3→8（48ms 太短肉眼瞬时，8×16ms≈128ms 才平滑）
             ui_status_book_style: "#5f87ff,reverse".into(),
