@@ -1057,6 +1057,41 @@ fn cut_sentence(paras: &[&str], sp: usize, so: usize, ep: usize, eo: usize) -> O
 }
 
 /// 听书 speech_text → LRC 文本。行格式 `[4450,0]<4450,0,0>文本`（毫秒时间戳）→ `[mm:ss.xx]文本`。
+/// 33a 打底：段 → 句级轴时间区间（TTS 逐段播放的定位基础）。
+/// speech 行格式（12g）：`[start,0]<start,sp,ep>text`——覆盖句=sp<=para<=ep；
+/// 返回 (首覆盖句 start, 段末=下一非覆盖句 start)；末段无后继 → end=None
+/// （上层 fallback 音频总长）。10000 标题段因 sp=10000>para 不参与。
+#[allow(dead_code)] // 33a 打底：33b 播放桩接线后移除
+pub(crate) fn para_time_span(speech: &str, para: usize) -> Option<(u64, Option<u64>)> {
+    let mut seq: Vec<(u64, usize, usize)> = Vec::new();
+    for line in speech.lines() {
+        let Some(a) = line.find('<') else { continue };
+        let inner = &line[a + 1..];
+        let Some(b) = inner.find('>') else { continue };
+        let mut it = inner[..b].split(',');
+        let (Some(s), Some(sp), Some(ep)) = (it.next(), it.next(), it.next()) else {
+            continue;
+        };
+        let (Ok(s), Ok(sp), Ok(ep)) = (s.parse::<u64>(), sp.parse::<usize>(), ep.parse::<usize>())
+        else {
+            continue;
+        };
+        seq.push((s, sp, ep));
+    }
+    if seq.is_empty() {
+        return None;
+    }
+    let mut first: Option<u64> = None;
+    let mut last_i = 0usize;
+    for (i, (s, sp, ep)) in seq.iter().enumerate() {
+        if *sp <= para && para <= *ep {
+            first.get_or_insert(*s);
+            last_i = i;
+        }
+    }
+    first.map(|f| (f, seq.get(last_i + 1).map(|n| n.0)))
+}
+
 pub fn speech_to_lrc(ch: &Chapter, speech: &str) -> String {
     let heading = util::chapter_heading(ch);
     let mut out = format!("[ti:{}]\n[ar:fq]\n", heading);
@@ -1448,6 +1483,21 @@ mod tests {
     use super::*;
 
     /// 134r：真实时长 → 按字数比例铺满；末行时间 ≈ duration、单调递增。
+    #[test]
+    fn para_time_span_aggregates_sentences() {
+        // 33a：段区间=覆盖句首 start ~ 下一非覆盖句 start；末段 end=None
+        let speech =
+            "[0,0]<0,0,0>甲\n[1000,0]<1000,0,0>乙\n[2000,0]<2000,1,1>丙\n[3000,0]<3000,1,1>丁\n";
+        assert_eq!(para_time_span(speech, 0), Some((0, Some(2000))));
+        assert_eq!(para_time_span(speech, 1), Some((2000, None)));
+        // 空/坏行 → None
+        assert_eq!(para_time_span("", 0), None);
+        assert_eq!(para_time_span("garbage\n", 0), None);
+        // 10000 标题段不参与（sp>para 覆盖条件）
+        let t = "[0,0]<0,10000,10000>标题\n[500,0]<500,0,0>正文\n";
+        assert_eq!(para_time_span(t, 0), Some((500, None)));
+    }
+
     #[test]
     fn lrc_duration_spans_full_audio() {
         let ch = Chapter {
