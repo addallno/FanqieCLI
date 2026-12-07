@@ -91,23 +91,30 @@ fn fmt_ms(ms: u64) -> String {
 fn tts_tick(rd: &mut Reader, height: u16) -> bool {
     const TICK: u64 = 150;
     let mut changed = false;
-    // 段完→续段/停止（33c spawn 接线前：段尽即停，防假跑）
-    let mut finished = false;
+    // 进度推进（暂停冻结 m1223③）
     if let Some(t) = &mut rd.tts {
         if !t.paused {
             t.pos_ms += TICK;
-            if t.pos_ms >= t.dur_ms {
-                finished = true;
-            } else {
-                changed = true;
-            }
+            changed = true;
         }
     }
+    // 33c-ii：段尽→续下一段（末段/启动失败停）
+    let finished = rd.tts.as_ref().is_some_and(|t| t.pos_ms >= t.dur_ms);
     if finished {
-        rd.tts = None;
+        let next = rd.tts.as_ref().map(|t| t.para + 1).unwrap_or(0);
+        let total = rd.tts.as_ref().map(|t| t.total).unwrap_or(0);
+        if next < total && tts_start_segment(rd, next, 0) {
+            // 续段成功
+        } else {
+            if let Some(c) = rd.tts_child.as_mut() {
+                let _ = c.kill();
+            }
+            rd.tts_child = None;
+            rd.tts = None;
+        }
         return true;
     }
-    // 跟随翻页：line 不在视窗 → 页首对齐
+    // 跟随翻页：line 不在视窗 → 页首对齐（m1223④）
     if let Some(t) = &rd.tts {
         if t.follow {
             let view = rd.view_h(height) as usize;
@@ -193,6 +200,10 @@ struct Reader {
     editor: Option<String>,
     /// 切章预取缓存：item_id → 原始 HTML（111③ 提速：命中零网络，仅留 cur±3）
     chapter_cache: std::sync::Arc<std::sync::Mutex<std::collections::HashMap<String, String>>>,
+    /// 33c-ii：TTS 槽（speech 行, 音频 URL）——reload 预取填充、TtsPlayFrom 消费
+    tts_slot: std::sync::Arc<std::sync::Mutex<(Option<String>, Option<String>)>>,
+    /// 33c-ii：当前播放 mpv 子进程（暂停/续段/换章 kill）
+    tts_child: Option<std::process::Child>,
     /// 132a 本地书源：Some=章文本所在本地目录（item_id=文件名），None=网络书
     local: Option<std::path::PathBuf>,
     /// 132a-2 epub：内存章源（item_id="1".."N" 下标），Some 时 reload 免目录免网络
@@ -269,6 +280,8 @@ impl Reader {
             chapter_cache: std::sync::Arc::new(std::sync::Mutex::new(
                 std::collections::HashMap::new(),
             )),
+            tts_slot: std::sync::Arc::new(std::sync::Mutex::new((None, None))),
+            tts_child: None,
             local: None,
             local_mem: None,
             status_book_style: ratatui::style::Style::default(),
@@ -1341,13 +1354,25 @@ fn apply_action(act: Action, rd: &mut Reader, height: u16) -> bool {
             }
         }
         Action::TtsToggle => {
-            // 33c：暂停/继续（无播放=无操作；启动接线在 33c-ii）
-            if let Some(t) = &mut rd.tts {
-                t.paused = !t.paused;
+            // 33c：暂停=kill+冻结；继续=从 seg_start+pos 重启（打底：kill 式暂停）
+            match rd.tts.as_mut() {
+                Some(t) if !t.paused => {
+                    if let Some(c) = rd.tts_child.as_mut() {
+                        let _ = c.kill();
+                    }
+                    t.paused = true;
+                }
+                Some(t) => {
+                    let para = t.para;
+                    let off = t.pos_ms;
+                    tts_start_segment(rd, para, off);
+                }
+                None => {}
             }
         }
         Action::TtsPlayFrom => {
-            // 33c：选段播放/打断重播（播放源预取+mpv spawn=33c-ii 接线）
+            // 33c：从光标段播放；播放中=打断重播（m1123⑤）
+            tts_start_segment(rd, rd.cursor, 0);
         }
         Action::Help => {
             rd.help_shown = true;
@@ -1471,9 +1496,91 @@ fn prefetch_neighbors(rd: &Reader, api: &Client) {
     }
 }
 
+/// 33c-ii：预取本章 TTS 槽（speech 行+音频 URL），后台一次填两件。
+/// tone 打底=1（TTS 轨）；本地书源不走此（无 timepoint）。
+fn tts_prefetch(rd: &Reader, api: &Client) {
+    let book = rd.book_id.clone();
+    let item = rd.chs[rd.cur].item_id.clone();
+    let content = rd.raw.clone();
+    let heading = crate::util::chapter_heading(&rd.chs[rd.cur]);
+    let client = api.reqwest_client.clone();
+    let api2 = api.clone();
+    let slot = rd.tts_slot.clone();
+    if let Ok(mut g) = slot.lock() {
+        *g = (None, None); // 清旧章数据，防误播
+    }
+    let slot2 = slot.clone();
+    tokio::spawn(async move {
+        let speech =
+            crate::audio::fetch_timepoint(&client, &book, &item, 1, &content, &heading).await;
+        let url = api2.fetch_audio(&book, &item, 1).await.ok().map(|(u, _)| u);
+        if let Ok(mut g) = slot2.lock() {
+            *g = (speech, url);
+        }
+    });
+}
+
+/// 33c-ii：从 para 段 start_off_ms 偏移启动 mpv 段播（TtsPlayFrom=0、暂停继续=已播偏移）。
+/// 槽未就绪/无段轴/无 mpv → false。
+fn tts_start_segment(rd: &mut Reader, para: usize, start_off_ms: u64) -> bool {
+    let (speech, url) = {
+        let Ok(g) = rd.tts_slot.lock() else {
+            return false;
+        };
+        (g.0.clone(), g.1.clone())
+    };
+    let (Some(speech), Some(url)) = (speech, url) else {
+        return false;
+    };
+    let Some((seg_start, seg_end)) = crate::audio::para_time_span(&speech, para) else {
+        return false;
+    };
+    let Some(p) = rd.paras.get(para) else {
+        return false;
+    };
+    if let Some(c) = rd.tts_child.as_mut() {
+        let _ = c.kill();
+    }
+    // 末段 end=None=播到音频尾（mpv 不传 --end）
+    let abs_start = seg_start.saturating_add(start_off_ms);
+    let abs_start = match seg_end {
+        Some(e) => abs_start.min(e),
+        None => abs_start,
+    };
+    let args = crate::tts::mpv_segment_args(abs_start, seg_end, &url);
+    let Ok(child) = std::process::Command::new("mpv")
+        .args(&args)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+    else {
+        return false;
+    };
+    rd.tts_child = Some(child);
+    rd.tts = Some(TtsPlay {
+        para,
+        total: rd.paras.len(),
+        line: p.start,
+        pos_ms: start_off_ms,
+        dur_ms: match seg_end {
+            Some(e) => e.saturating_sub(seg_start),
+            None => u64::MAX, // 末段：靠 mpv 退出续段
+        },
+        paused: false,
+        follow: true,
+    });
+    true
+}
 /// 加载当前章：取正文（保留 <img>，107⑩）→ 剴 HTML 留图标记 → 按宽度折行。
 async fn reload(rd: &mut Reader, api: &Client, width: u16) -> Result<(), String> {
     let item = rd.chs[rd.cur].item_id.clone();
+    // 33c-ii：换章即停（kill mpv+清播放态）
+    if let Some(c) = rd.tts_child.as_mut() {
+        let _ = c.kill();
+    }
+    rd.tts_child = None;
+    rd.tts = None;
     // 132a 本地书源：父目录+item 即章文件，直读零网络（不预取）
     if let Some(mem) = rd.local_mem.clone() {
         // 132a-2 epub 内存章源：item_id="1".."N" → 下标
@@ -1535,6 +1642,7 @@ async fn reload(rd: &mut Reader, api: &Client, width: u16) -> Result<(), String>
             // 107③：恢复进度/非0 scroll 时光标对齐视窗顶所在段
             //（否则光标滞留段0：首帧无高亮、按键 ensure_cursor_visible 拉回第一页）
             align_cursor_to_view(rd);
+            tts_prefetch(rd, api);
             rd.msg.clear();
             Ok(())
         }
