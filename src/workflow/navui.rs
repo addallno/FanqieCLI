@@ -27,6 +27,14 @@ pub enum Item {
 /// - 纯数字长 id 行 → BLUE；`Enter …`/spinner 提示行 → DIM；其余 → th.content
 pub(crate) fn preview_lines(text: &str, th: &crate::theme::ThemeColors) -> Vec<Line<'static>> {
     let lines: Vec<&str> = text.lines().collect();
+    // 32①：纯列表形态（全部无缩进、无空行、≥2 行）——组书列表等，
+    // 首行不当标题染色、行首空格不保留、不套 th.content 绿（朴素正文色）
+    if lines.len() > 1 && lines.iter().all(|l| !l.is_empty() && !l.starts_with(' ')) {
+        return lines
+            .into_iter()
+            .map(|l| Line::from(Span::raw(l.trim().to_string())))
+            .collect();
+    }
     let mut out: Vec<Line<'static>> = Vec::new();
     let mut header = String::new();
     let mut seen_first = false;
@@ -93,6 +101,32 @@ pub(crate) fn preview_lines(text: &str, th: &crate::theme::ThemeColors) -> Vec<L
     out
 }
 
+/// 32③：段式 overview 文本 → 分节列表——段头（无缩进）+ 其后两空格值行（可多行）。
+/// 空行忽略（段间分隔）；无段头的散值行归空题节（尾部过滤）。
+pub(crate) fn parse_sections(text: &str) -> Vec<(String, String)> {
+    let mut out: Vec<(String, String)> = Vec::new();
+    for l in text.lines() {
+        if l.trim().is_empty() {
+            continue;
+        }
+        if l.starts_with("  ") {
+            let v = l.trim();
+            if let Some(last) = out.last_mut() {
+                if !last.1.is_empty() {
+                    last.1.push('\n');
+                }
+                last.1.push_str(v);
+            } else {
+                out.push((String::new(), v.to_string()));
+            }
+        } else {
+            out.push((l.trim().to_string(), String::new()));
+        }
+    }
+    out.retain(|(t, b)| !t.is_empty() || !b.is_empty());
+    out
+}
+
 /// 可导航数据源：树 + 面包屑 + 预览（调用方实现，UI 不关心数据域）。
 pub trait NavSource {
     /// path 层条目；path 不合法 → Err（由 UI 打印并退出）。
@@ -115,6 +149,16 @@ pub trait NavSource {
     /// 「Reading 49本」——标题自带信息，preview 就不必再打重复头行）。
     fn right_title(&self, _path: &[String], sel: Option<&Item>) -> String {
         self.item_title(sel)
+    }
+
+    /// 32③：详情分节——Some=选中条目可进详情态（Enter 反转），None=旧行为直接打开。
+    /// 约定：首项=("开始阅读", 副文本)、后续=("节名", 节正文)；节正文走 zen 全屏阅读。
+    fn detail_sections(
+        &self,
+        _path: &[String],
+        _sel: Option<&Item>,
+    ) -> Option<Vec<(String, String)>> {
+        None
     }
 
     /// 134b：光标到底触发增量加载（默认无操作）；完成经 revision 自增触发重绘。
@@ -275,6 +319,11 @@ fn loop_with<S: NavSource>(
     let mut gesture = crate::util::GestureAxis::default(); // 134l 方向检测
                                                            // 134k：滚动过渡帧数（ui.anim_frames，0/1=关；同 read 克制原则）
     let anim_frames = crate::Config::load().ui_anim_frames.min(12) as u32;
+    // 32③：详情态三态栈——List（书列表）→ Detail（分节选择）→ Zen（节正文全屏）
+    let mut mode = Mode::List;
+    let mut dsel = 0usize; // 详情分节选中
+    let mut zen_sel = 0usize; // Zen 打开的节索引
+    let mut zen_off = 0u16; // Zen 正文滚动行
     loop {
         let entries = match src.entries(&path) {
             Ok(e) => e,
@@ -293,10 +342,35 @@ fn loop_with<S: NavSource>(
         } else if cursor >= entries.len() {
             cursor = entries.len() - 1;
         }
+        // 32③：每帧取详情分节（List 不取——省分配）；Zen 用 zen_sel 节
+        let dsecs: Vec<(String, String)> = match mode {
+            Mode::List => Vec::new(),
+            Mode::Detail | Mode::Zen => src
+                .detail_sections(&path, entries.get(cursor))
+                .unwrap_or_default(),
+        };
+        if matches!(mode, Mode::Detail) && dsel >= dsecs.len() {
+            dsel = dsecs.len().saturating_sub(1);
+        }
+        let nv = match mode {
+            Mode::List => NavView::List,
+            Mode::Detail => NavView::Detail { secs: &dsecs, dsel },
+            Mode::Zen => {
+                let (t, b) = dsecs
+                    .get(zen_sel)
+                    .map(|(a, c)| (a.as_str(), c.as_str()))
+                    .unwrap_or(("", ""));
+                NavView::Zen {
+                    title: t,
+                    body: b,
+                    off: zen_off,
+                }
+            }
+        };
         // 132m④：帧包同步输出（util::sync_begin → Drop 发 End，防裂行）
         let _sg = crate::util::sync_begin();
         if term
-            .draw(|f| draw(f, &entries, cursor, offset, &path, src, th, show_help))
+            .draw(|f| draw(f, &entries, cursor, offset, &path, src, th, show_help, &nv))
             .is_err()
         {
             return None;
@@ -325,7 +399,7 @@ fn loop_with<S: NavSource>(
                     as usize;
                 let _sg = crate::util::sync_begin();
                 if term
-                    .draw(|f| draw(f, &entries, cursor, o, &path, src, th, show_help))
+                    .draw(|f| draw(f, &entries, cursor, o, &path, src, th, show_help, &nv))
                     .is_err()
                 {
                     return None;
@@ -378,6 +452,22 @@ fn loop_with<S: NavSource>(
             if matches!(m.kind, crossterm::event::MouseEventKind::Up(_)) {
                 gesture.reset();
             }
+            // 32③：详情/Zen 下滚轮=分节移动/正文行滚，其余鼠标动作忽略
+            if mode != Mode::List {
+                let (act, _lc) = mouse_action(&m, nav_w, offset, view, entries.len(), last_click);
+                if let Some(Action::ScrollView(d)) = act {
+                    match mode {
+                        Mode::Detail => {
+                            if !dsecs.is_empty() {
+                                dsel = (dsel as i64 + d).clamp(0, dsecs.len() as i64 - 1) as usize;
+                            }
+                        }
+                        Mode::Zen => zen_off = (zen_off as i64 + d).max(0) as u16,
+                        _ => {}
+                    }
+                }
+                continue;
+            }
             let (act, lc) = mouse_action(&m, nav_w, offset, view, entries.len(), last_click);
             last_click = lc;
             match act {
@@ -408,50 +498,137 @@ fn loop_with<S: NavSource>(
         if k.kind == KeyEventKind::Release {
             continue;
         }
-        match key_action(k.code) {
-            Action::None => {}
-            Action::GotoRow(r) => cursor = r, // 134i：仅鼠标路径产生（键路径防御）
-            Action::ScrollView(d) => apply_scroll(&mut offset, &mut cursor, d, view, entries.len()),
-            Action::Up => cursor = cursor.saturating_sub(1),
-            Action::Down => {
-                if !entries.is_empty() {
-                    cursor = (cursor + 1).min(entries.len() - 1);
+        let act = key_action(k.code);
+        match mode {
+            // 32③：详情态——分节选择（jk 移动、Enter 打开、h/q/Esc 回列表）
+            Mode::Detail => match act {
+                Action::Up => dsel = dsel.saturating_sub(1),
+                Action::Down => {
+                    if !dsecs.is_empty() {
+                        dsel = (dsel + 1).min(dsecs.len() - 1);
+                    }
                 }
-            }
-            Action::Home => cursor = 0,
-            Action::End => cursor = entries.len().saturating_sub(1),
-            Action::Enter => match entries.get(cursor) {
-                Some(Item::Dir(g)) => {
-                    path.push(g.clone());
-                    cursor = 0;
-                    offset = 0;
+                Action::Home => dsel = 0,
+                Action::End => dsel = dsecs.len().saturating_sub(1),
+                Action::ScrollView(d) => {
+                    if !dsecs.is_empty() {
+                        dsel = (dsel as i64 + d).clamp(0, dsecs.len() as i64 - 1) as usize;
+                    }
                 }
-                Some(Item::Leaf { name, value }) => {
-                    return Some(Item::Leaf {
-                        name: name.clone(),
-                        value: value.clone(),
-                    });
+                Action::Enter => {
+                    if dsel == 0 {
+                        // 「开始阅读」= 收编原进书行为（27③ 反转的出口）
+                        if let Some(Item::Leaf { name, value }) = entries.get(cursor) {
+                            return Some(Item::Leaf {
+                                name: name.clone(),
+                                value: value.clone(),
+                            });
+                        }
+                        mode = Mode::List;
+                    } else {
+                        mode = Mode::Zen;
+                        zen_sel = dsel;
+                        zen_off = 0;
+                    }
                 }
-                None => {}
+                Action::Back | Action::Cancel | Action::Close => mode = Mode::List,
+                Action::Help => show_help = !show_help,
+                _ => {}
             },
-            Action::Back => {
-                if !path.is_empty() {
-                    path.pop();
-                    cursor = 0;
-                    offset = 0;
+            // 32③：zen 节阅读——jk/滚轮行滚、h/q/Esc 回详情
+            Mode::Zen => match act {
+                Action::Up => zen_off = zen_off.saturating_sub(1),
+                Action::Down => zen_off = zen_off.saturating_add(1),
+                Action::ScrollView(d) => {
+                    zen_off = (zen_off as i64 + d).max(0) as u16;
                 }
-            }
-            Action::Help => show_help = !show_help,
-            Action::Close => {
-                if show_help {
-                    show_help = false;
-                } else {
-                    return None;
+                Action::Home => zen_off = 0,
+                Action::End => zen_off = u16::MAX,
+                Action::Back | Action::Cancel | Action::Close => mode = Mode::Detail,
+                Action::Help => show_help = !show_help,
+                _ => {}
+            },
+            Mode::List => match act {
+                Action::None => {}
+                Action::GotoRow(r) => cursor = r, // 134i：仅鼠标路径产生（键路径防御）
+                Action::ScrollView(d) => {
+                    apply_scroll(&mut offset, &mut cursor, d, view, entries.len())
                 }
-            }
-            Action::Cancel => return None,
+                Action::Up => cursor = cursor.saturating_sub(1),
+                Action::Down => {
+                    if !entries.is_empty() {
+                        cursor = (cursor + 1).min(entries.len() - 1);
+                    }
+                }
+                Action::Home => cursor = 0,
+                Action::End => cursor = entries.len().saturating_sub(1),
+                Action::Enter => match entries.get(cursor) {
+                    Some(Item::Dir(g)) => {
+                        path.push(g.clone());
+                        cursor = 0;
+                        offset = 0;
+                    }
+                    Some(leaf @ Item::Leaf { .. }) => {
+                        // 32③：可详情的条目（书）→ 进详情态；否则旧行为直接打开
+                        if src.detail_sections(&path, Some(leaf)).is_some() {
+                            mode = Mode::Detail;
+                            dsel = 0;
+                            zen_sel = 0;
+                            zen_off = 0;
+                        } else {
+                            let (name, value) = match leaf {
+                                Item::Leaf { name, value } => (name, value),
+                                _ => unreachable!(),
+                            };
+                            return Some(Item::Leaf {
+                                name: name.clone(),
+                                value: value.clone(),
+                            });
+                        }
+                    }
+                    None => {}
+                },
+                Action::Back => {
+                    if !path.is_empty() {
+                        path.pop();
+                        cursor = 0;
+                        offset = 0;
+                    }
+                }
+                Action::Help => show_help = !show_help,
+                Action::Close => {
+                    if show_help {
+                        show_help = false;
+                    } else {
+                        return None;
+                    }
+                }
+                Action::Cancel => return None,
+            },
         }
     }
+}
+
+/// 32③：navui 三态栈——List 书列表 → Detail 分节选择 → Zen 节正文全屏。
+#[derive(PartialEq, Clone, Copy)]
+enum Mode {
+    List,
+    Detail,
+    Zen,
+}
+
+/// 32③：draw 渲染视图（List=现状两栏；Detail=左分节右正文；Zen=整屏节正文）。
+enum NavView<'a> {
+    List,
+    Detail {
+        secs: &'a [(String, String)],
+        dsel: usize,
+    },
+    Zen {
+        title: &'a str,
+        body: &'a str,
+        off: u16,
+    },
 }
 
 #[allow(clippy::too_many_arguments)] // 132f 加 show_help 后 8 参（先例 api/download/main）
@@ -464,9 +641,9 @@ fn draw<S: NavSource>(
     src: &S,
     th: &crate::theme::ThemeColors,
     show_help: bool,
+    nv: &NavView<'_>,
 ) {
     let area = f.area();
-    // 132j：顶行面包屑已移入两栏 Block 标题，中部占满（底 0/1 帮助行）
     let rows = Layout::default()
         .direction(Direction::Vertical)
         .constraints([
@@ -474,77 +651,181 @@ fn draw<S: NavSource>(
             Constraint::Length(if show_help { 1 } else { 0 }),
         ])
         .split(area);
-    // 底：? 帮助（132f：常显键位栏已删）
     if show_help {
+        let help = match nv {
+            NavView::List => " jk/↑↓ 移动  l/→/Enter 进入·选择  h/← 上级  g/G 首尾  ? 关闭  q 取消",
+            NavView::Detail { .. } => {
+                " 分节: jk/↑↓ 移动  Enter 打开·阅读  h/q/Esc 返回列表  g/G 首尾  ? 关闭"
+            }
+            NavView::Zen { .. } => " 节阅读: jk/↑↓·滚轮 行滚  g/G 首尾  h/q/Esc 返回详情  ? 关闭",
+        };
         f.render_widget(
-            Paragraph::new(" jk/↑↓ 移动  l/→/Enter 进入·选择  h/← 上级  g/G 首尾  ? 关闭  q 取消")
-                .style(Style::default().fg(th.status)),
+            Paragraph::new(help).style(Style::default().fg(th.status)),
             rows[1],
         );
     }
-    // 中部左右：宽 ≥50 两栏（134d：util::nav_width 宽高比缩放），否则单栏列表
     let mid = rows[0];
+    // 32③：Zen——整屏节正文（wrap 美化排版，m0958②）
+    if let NavView::Zen { title, body, off } = nv {
+        f.render_widget(
+            Paragraph::new(*body)
+                .wrap(ratatui::widgets::Wrap { trim: false })
+                .block(crate::workflow::panel::panel_block(title, true, th))
+                .scroll((*off, 0)),
+            mid,
+        );
+        return;
+    }
     let (left, right) = if mid.width >= 50 {
-        // 134e：两栏几何走共享 panel（reader normal 同款）
         let (l, r) = crate::workflow::panel::split_h(mid);
         (l, Some(r))
     } else {
         (mid, None)
     };
-    // 134e：左标题=当前路径（crumb 去尾 /）
     let crumb = src.crumb(path);
     let crumb = crumb.trim_end_matches('/');
-    let sel_title = src.right_title(path, entries.get(cursor)); // 134f 纯条目名 + 27① 计数
-                                                                // 左栏列表（134e：reader draw_toc 同款——手工滚动 Paragraph + toc_line 三态，去 List/ListState）
     let inner_h = left.height.saturating_sub(2) as usize;
-    let lines: Vec<Line> = entries
-        .iter()
-        .enumerate()
-        .skip(offset)
-        .take(inner_h.max(1))
-        .map(|(i, e)| {
-            let mark = if i == cursor { "▸ " } else { "  " };
-            let title = format!("{}{}", mark, src.label(e));
-            let state = if i == cursor {
-                crate::workflow::panel::RowState::Selected
-            } else {
-                crate::workflow::panel::RowState::Normal
-            };
-            // navui 特有 base 色阶：Dir=toc / Leaf=content（左栏恒焦点）
-            let base = match e {
-                Item::Dir(_) => Style::default().fg(th.toc),
-                Item::Leaf { .. } => Style::default().fg(th.content),
-            };
-            // 134f：label 内嵌 SGR（search 作者 DIM）分段——先拆再按状态上色，
-            // 选中行整行统一反选（reader 同款，内嵌 modifier 不穿透）
-            let spans = crate::workflow::panel::spans_with_sgr(&title, base);
-            match state {
-                crate::workflow::panel::RowState::Selected => Line::from(
-                    spans
-                        .into_iter()
-                        .map(|sp| {
-                            Span::styled(sp.content.to_string(), crate::util::rev(th.selected))
-                        })
-                        .collect::<Vec<_>>(),
-                ),
-                _ => Line::from(spans),
+    match nv {
+        NavView::Detail { secs, dsel } => {
+            // 32③/④：详情态=「进入预览对不同条目选择」（m0958③）——
+            // 左栏书列表保持上下文但**变暗**（m0969：右栏可操作才需要层次=焦点右亮左暗）、
+            // 右栏=分节选择（焦点亮框+选中反选行），Enter 分节 → zen 全屏读
+            let lines: Vec<Line> = entries
+                .iter()
+                .enumerate()
+                .skip(offset)
+                .take(inner_h.max(1))
+                .map(|(i, e)| {
+                    let mark = if i == cursor { "▸ " } else { "  " };
+                    let title = format!("{}{}", mark, src.label(e));
+                    let base = match e {
+                        Item::Dir(_) => Style::default().fg(th.toc),
+                        Item::Leaf { .. } => Style::default().fg(th.content),
+                    };
+                    let spans = crate::workflow::panel::spans_with_sgr(&title, base);
+                    Line::from(spans)
+                })
+                .collect();
+            f.render_widget(
+                Paragraph::new(lines).block(crate::workflow::panel::panel_block(crumb, false, th)),
+                left,
+            );
+            if let Some(rp) = right {
+                let sel_title = src.right_title(path, entries.get(cursor));
+                let dlines: Vec<Line> = secs
+                    .iter()
+                    .enumerate()
+                    .take(inner_h.max(1))
+                    .map(|(i, (t, _))| {
+                        let mark = if i == *dsel { "▸ " } else { "  " };
+                        let title = format!("{mark}{t}");
+                        let base = Style::default().fg(th.content);
+                        let spans = crate::workflow::panel::spans_with_sgr(&title, base);
+                        if i == *dsel {
+                            Line::from(
+                                spans
+                                    .into_iter()
+                                    .map(|sp| {
+                                        Span::styled(
+                                            sp.content.to_string(),
+                                            crate::util::rev(th.selected),
+                                        )
+                                    })
+                                    .collect::<Vec<_>>(),
+                            )
+                        } else {
+                            Line::from(spans)
+                        }
+                    })
+                    .collect();
+                f.render_widget(
+                    Paragraph::new(dlines)
+                        .block(crate::workflow::panel::panel_block(&sel_title, true, th)),
+                    rp,
+                );
             }
-        })
-        .collect();
-    f.render_widget(
-        Paragraph::new(lines).block(crate::workflow::panel::panel_block(crumb, true, th)),
-        left,
-    );
-    // 右栏预览（134e：非焦点态 DIM 框——reader Tab 语义：交互在左栏）
-    if let Some(rp) = right {
-        let pv = Paragraph::new(preview_lines(&src.preview(path, entries.get(cursor)), th))
-            .block(crate::workflow::panel::panel_block(&sel_title, false, th));
-        f.render_widget(pv, rp);
+        }
+        NavView::List => {
+            let sel_title = src.right_title(path, entries.get(cursor));
+            let lines: Vec<Line> = entries
+                .iter()
+                .enumerate()
+                .skip(offset)
+                .take(inner_h.max(1))
+                .map(|(i, e)| {
+                    let mark = if i == cursor { "▸ " } else { "  " };
+                    let title = format!("{}{}", mark, src.label(e));
+                    let state = if i == cursor {
+                        crate::workflow::panel::RowState::Selected
+                    } else {
+                        crate::workflow::panel::RowState::Normal
+                    };
+                    let base = match e {
+                        Item::Dir(_) => Style::default().fg(th.toc),
+                        Item::Leaf { .. } => Style::default().fg(th.content),
+                    };
+                    let spans = crate::workflow::panel::spans_with_sgr(&title, base);
+                    match state {
+                        crate::workflow::panel::RowState::Selected => Line::from(
+                            spans
+                                .into_iter()
+                                .map(|sp| {
+                                    Span::styled(
+                                        sp.content.to_string(),
+                                        crate::util::rev(th.selected),
+                                    )
+                                })
+                                .collect::<Vec<_>>(),
+                        ),
+                        _ => Line::from(spans),
+                    }
+                })
+                .collect();
+            f.render_widget(
+                Paragraph::new(lines).block(crate::workflow::panel::panel_block(crumb, true, th)),
+                left,
+            );
+            // 右栏预览（m0969：只读态两栏都亮、右框不暗——内容跟暗漏洞随不暗消失）
+            if let Some(rp) = right {
+                let pv = Paragraph::new(preview_lines(&src.preview(path, entries.get(cursor)), th))
+                    .block(crate::workflow::panel::panel_block(&sel_title, true, th));
+                f.render_widget(pv, rp);
+            }
+        }
+        NavView::Zen { .. } => unreachable!(),
     }
 }
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn parse_sections_splits_overview_segments() {
+        // 32③：段式 overview → 分节（段头+两空格值行、多值行合并、空行忽略）
+        let text = "作者\n  爱潜水的乌贼\n热度\n  9.1分\n  1万热度\n\n简介\n  一段简介\n  第二行\n进度\n  第 10 章（本地）\n";
+        let secs = super::parse_sections(text);
+        assert_eq!(secs.len(), 4);
+        assert_eq!(secs[0], ("作者".to_string(), "爱潜水的乌贼".to_string()));
+        assert_eq!(secs[1], ("热度".to_string(), "9.1分\n1万热度".to_string()));
+        assert_eq!(
+            secs[2],
+            ("简介".to_string(), "一段简介\n第二行".to_string())
+        );
+        assert_eq!(secs[3].0, "进度");
+    }
+
+    #[test]
+    fn preview_lines_plain_list_is_unstyled() {
+        // 32①：纯列表（全部无缩进、无空行）朴素色——无首行 CYAN、无 th.content 绿、无前导空格
+        let th = crate::theme::preset_colors("default");
+        let lines = super::preview_lines("甲书\n乙书\n丙书\n", &th);
+        assert_eq!(lines.len(), 3);
+        for l in &lines {
+            let sp = l.spans.first().unwrap();
+            assert!(sp.style.fg.is_none(), "纯列表行不应着色：{:?}", sp.style.fg);
+            assert!(!sp.content.starts_with(' '), "行首无空格：{:?}", sp.content);
+        }
+    }
+
     #[test]
     fn preview_lines_segment_colors() {
         // 134c：段式分色——段头 CYAN+BOLD、作者 MAGENTA、热度 YELLOW、简介 DIM、Enter DIM
@@ -731,7 +1012,7 @@ mod tests {
         let th = crate::theme::preset_colors("default");
         let src = Fake;
         let entries = src.entries(&[]).unwrap();
-        term.draw(|f| draw(f, &entries, 0, 0, &[], &src, &th, false))
+        term.draw(|f| draw(f, &entries, 0, 0, &[], &src, &th, false, &NavView::List))
             .unwrap();
         let buf = term.backend().buffer();
         // 左框角 (0,0)=┌ 焦点：BOLD
@@ -744,15 +1025,15 @@ mod tests {
         // 左标题 crumb（x=2）应有 rev bg
         let title = &buf[(2u16, 0u16)];
         assert!(title.style().bg.is_some(), "左标题 rev bg");
-        // 右框角 x=nav_width(80,24,0)=28（0-based）非焦点：非 BOLD + DarkGray
+        // 32④（m0969）：只读预览态两框都亮——右框不再整体变暗（层次只在详情态出现）
         let rx = crate::util::nav_width(80, 24, 0);
         let rc = &buf[(rx, 0u16)];
         assert_eq!(rc.symbol(), "┌", "右框角");
         assert!(
-            !rc.style().add_modifier.contains(Modifier::BOLD),
-            "右框非焦点非 BOLD"
+            rc.style().add_modifier.contains(Modifier::BOLD),
+            "右框也亮（不暗）"
         );
-        assert_eq!(rc.style().fg, Some(Color::DarkGray), "右框灰边");
+        assert_ne!(rc.style().fg, Some(Color::DarkGray), "右框非灰边");
         // 选中行 y=1：「▸ 组A」bg=selected（反选）
         let row = &buf[(2u16, 1u16)];
         assert!(row.style().bg.is_some(), "选中行反选 bg");

@@ -1035,6 +1035,27 @@ impl crate::workflow::navui::NavSource for ShelfTree {
         self.item_title(sel)
     }
 
+    /// 32③：选中书 → 详情分节（开始阅读 + overview 段式拆节：作者/热度/简介/进度/书评…）。
+    /// net 未就绪 → 加载节（revision 重画后自动刷新）。
+    fn detail_sections(
+        &self,
+        _path: &[String],
+        sel: Option<&crate::workflow::navui::Item>,
+    ) -> Option<Vec<(String, String)>> {
+        use crate::workflow::navui::Item;
+        let Some(Item::Leaf { name, value }) = sel else {
+            return None;
+        };
+        let mut secs = vec![("开始阅读".to_string(), name.clone())];
+        let net = self.net_text(value);
+        if net.is_empty() {
+            secs.push(("简介".to_string(), "联网加载中…".to_string()));
+        } else {
+            secs.extend(crate::workflow::navui::parse_sections(&net));
+        }
+        Some(secs)
+    }
+
     fn preview(&self, path: &[String], sel: Option<&crate::workflow::navui::Item>) -> String {
         use crate::workflow::navui::Item;
         match sel {
@@ -1050,10 +1071,11 @@ impl crate::workflow::navui::NavSource for ShelfTree {
                 }
             }
             Some(Item::Dir(g)) => {
-                // 27①：组名/本数已上右框标题——列表直接从首行铺满（去重复头行）
+                // 27①：组名/本数已上右框标题；32①：行首不加空格（纯列表分支朴素色生效，
+                // 不再「空一格+绿色」套书名）
                 let mut s = String::new();
                 for (_, name) in self.group_books(g) {
-                    s.push_str(&format!(" {name}\n"));
+                    s.push_str(&format!("{name}\n"));
                 }
                 s
             }
@@ -2444,9 +2466,9 @@ mod tests {
         let dir = crate::workflow::navui::Item::Dir("Reading".into());
         let title = crate::workflow::navui::NavSource::right_title(&t, &[], Some(&dir));
         assert_eq!(title, "Reading 3本", "{title}");
-        // preview 直接从书名首行铺满——不再有「Reading/   3 本」头行
+        // 32①：preview 从书名首行铺满——无头行、行首无空格（纯列表朴素色分支生效）
         let s = crate::workflow::navui::NavSource::preview(&t, &[], Some(&dir));
-        assert!(s.starts_with(" 甲"), "{s:?}");
+        assert!(s.starts_with("甲"), "{s:?}");
         assert!(
             !s.contains("Reading/"),
             "头行已上标题，preview 不重复: {s:?}"

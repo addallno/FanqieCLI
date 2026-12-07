@@ -342,6 +342,42 @@ impl crate::workflow::navui::NavSource for SearchResults {
         )
     }
 
+    /// 32③/m0966：search 书同样可进详情态（与 shelf 同构——同类做法推广）。
+    /// detail 态右栏不渲染 preview → 此处补 touch 触发预取。
+    fn detail_sections(
+        &self,
+        _path: &[String],
+        sel: Option<&crate::workflow::navui::Item>,
+    ) -> Option<Vec<(String, String)>> {
+        let Some(crate::workflow::navui::Item::Leaf { value, .. }) = sel else {
+            return None;
+        };
+        self.touch(value);
+        let mut secs: Vec<(String, String)> = Vec::new();
+        let books = self.all();
+        let title = books
+            .iter()
+            .find(|b| b.book_id == *value)
+            .map(|b| b.title.clone())
+            .unwrap_or_default();
+        secs.push(("开始阅读".to_string(), title));
+        let net = self.net_text(value);
+        if net.is_empty() {
+            let fail = self.failed.lock().unwrap().contains(value);
+            secs.push((
+                "简介".to_string(),
+                if fail {
+                    "详情获取失败（重新搜索可重试）".to_string()
+                } else {
+                    "联网加载中…".to_string()
+                },
+            ));
+        } else {
+            secs.extend(crate::workflow::navui::parse_sections(&net));
+        }
+        Some(secs)
+    }
+
     /// 133b：net 未就绪 = 加载态（navui 150ms tick 重绘 spinner）。
     /// 12j①：失败书不再 spinner（failed→false，预览显示失败提示）。
     fn loading(&self, _path: &[String], sel: Option<&crate::workflow::navui::Item>) -> bool {
