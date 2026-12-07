@@ -265,7 +265,7 @@ impl NavSource for FileTree {
                     nf
                 )
             }
-            Some(Item::Dir(name)) => format!("{IC_DIR} 目录\n\n{}\n\nEnter 进入\nh/← 上级", name),
+            Some(Item::Dir(_)) => format!("{IC_DIR} 目录\n\nEnter 进入\nh/← 上级"),
             Some(Item::Leaf { value, .. }) => {
                 let p = Path::new(value);
                 if p.is_dir() && is_book_dir(p) {

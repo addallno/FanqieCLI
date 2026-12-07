@@ -121,6 +121,9 @@ struct Reader {
     status_book_style: ratatui::style::Style,
     /// 112③ 水平翻页动画挂起：(旧 scroll, 方向±1)——PageFlip/跨章时记，loop 消费
     flip_anim: Option<(u16, i8)>,
+    /// 27③ zen↔normal 挤出过渡挂起：(切换前整帧, 方向 1=进zen/-1=回normal)——
+    /// ToggleZen 时经 sink 探针预捕旧帧，loop 消费走整帧水平滑移（翻页同款变速）
+    zen_anim: Option<(ratatui::buffer::Buffer, i8)>,
 }
 
 /// 按键动作（由 on_key 判定，循环里执行）。
@@ -187,6 +190,7 @@ impl Reader {
             local_mem: None,
             status_book_style: ratatui::style::Style::default(),
             flip_anim: None,
+            zen_anim: None,
             help_shown: false,
             theme: crate::theme::resolve("default", &crate::theme::ThemeOverride::default()),
             help_scroll: 0,
@@ -501,11 +505,16 @@ pub async fn run(book_id: &str, range: Option<&str>, cfg: &Config, title_hint: O
         return;
     }
     let api = Client::from_config(cfg, false);
-    // 132l：navui 交接的会话仍在 alt screen——底行给「获取目录…」过渡反馈
+    // 132l：navui 交接的会话仍在 alt screen——给「获取目录…」过渡反馈
     // （progress 被 TUI_ACTIVE 静默），reader 首帧整屏覆盖，无主屏闪现。
+    // 27②：不写底行（help 行被 2K 清掉=吃行）——写在预览末行
+    // （无 help=预览最后一行内容位、有 help=右框底边，均不占正文行），
+    // x=右栏起点，\x1b[K 只清右半行（左框边保）。
     if crate::util::tui_session_held() {
-        let h = crossterm::terminal::size().map(|(_, h)| h).unwrap_or(24);
-        eprint!("\x1b[{h};1H\x1b[2K\x1b[2m  获取目录…\x1b[0m");
+        let (w, h) = crossterm::terminal::size().unwrap_or((80, 24));
+        let x = nav_w(w).saturating_add(2);
+        let y = h.saturating_sub(1).max(1);
+        eprint!("\x1b[{y};{x}H\x1b[2m  获取目录…\x1b[0m\x1b[K");
         use std::io::Write;
         let _ = std::io::stderr().flush();
     }
@@ -768,6 +777,76 @@ fn animate_page_flip(
     Ok(())
 }
 
+/// 27③ zen↔normal 挤出过渡：整帧水平滑移——进 zen 旧 normal 帧左移出、
+/// zen 帧自右滑入（正文向目录侧推、目录挤出）；回 normal 反向。16ms/帧，
+/// ease-out cubic 变速与翻页同款（flip_off）。帧尺寸与当前终端不符（切换中
+/// resize）→ 直接落终帧，保证兼容。
+fn animate_zen(
+    term: &mut Terminal<CrosstermBackend<&mut Stdout>>,
+    rd: &mut Reader,
+    old_buf: ratatui::buffer::Buffer,
+    dir: i8,
+) -> Result<(), String> {
+    let (tw, th) = crossterm::terminal::size().map_err(|e| e.to_string())?;
+    let rect = Rect::new(0, 0, tw, th);
+    // 终帧（rd 已是切换后状态）
+    let mut probe: Terminal<CrosstermBackend<std::io::Sink>> =
+        Terminal::new(CrosstermBackend::new(std::io::sink())).map_err(|e| e.to_string())?;
+    let mut full_new = ratatui::buffer::Buffer::empty(rect);
+    probe
+        .draw(|f| {
+            draw(f, rd);
+            full_new = f.buffer_mut().clone();
+        })
+        .map_err(|e| e.to_string())?;
+    // 旧帧尺寸与当前不符（切换间隙 resize）→ 兼容路径：直接落终帧
+    if old_buf.area != rect || full_new.area != rect {
+        let _sg = crate::util::sync_begin();
+        term.draw(|f| draw(f, rd)).map_err(|e| e.to_string())?;
+        drop(_sg);
+        return Ok(());
+    }
+    let frames = rd.anim_frames.max(2);
+    let w = tw;
+    for k in 1..frames {
+        let frame_start = std::time::Instant::now();
+        let off = flip_off(w, k, frames);
+        let _sg = crate::util::sync_begin();
+        term.draw(|f| {
+            let buf = f.buffer_mut();
+            buf.content.clone_from(&full_new.content);
+            for y in 0..th {
+                for x in 0..tw {
+                    let src = if dir >= 0 {
+                        // 进 zen：旧帧左移出、新帧自右入（翻页 dir>=0 同款）
+                        if x + off < w {
+                            &old_buf[(x + off, y)]
+                        } else {
+                            &full_new[(x + off - w, y)]
+                        }
+                    } else if x < off {
+                        // 回 normal：新帧自左入、旧帧右移出（翻页 dir<0 同款）
+                        &full_new[(x + w - off, y)]
+                    } else {
+                        &old_buf[(x - off, y)]
+                    };
+                    buf[(x, y)].clone_from(src);
+                }
+            }
+        })
+        .map_err(|e| e.to_string())?;
+        drop(_sg);
+        crate::util::frame_sleep(frame_start);
+        if crate::util::input_pending() {
+            break; // 130：有键排队——中断让位，末帧落终态
+        }
+    }
+    let _sg = crate::util::sync_begin();
+    term.draw(|f| draw(f, rd)).map_err(|e| e.to_string())?;
+    drop(_sg);
+    Ok(())
+}
+
 /// 同步事件循环：draw → 取事件 → 处理；切章时 block_in_place 加载正文。
 async fn loop_with(
     rd: &mut Reader,
@@ -825,8 +904,11 @@ async fn loop_with(
         };
         // 134l-todo：每次渲染前目录视窗兜底（SelMove/点击/GotoSel 后的 offset 同步）
         sync_toc_offset(rd, rd.view_h(height) as usize);
+        // 27③ zen↔normal 挤出过渡（整帧水平滑移，翻页同款 ease-out 变速）
+        if let Some((old_buf, zdir)) = rd.zen_anim.take() {
+            animate_zen(&mut term, rd, old_buf, zdir)?;
         // 112③ 翻页/跨章 → 水平过渡（旧页移出+新页滑入）；滚动 → 103⑮ 垂直小步
-        if let Some((old, dir)) = rd.flip_anim.take() {
+        } else if let Some((old, dir)) = rd.flip_anim.take() {
             if rd.anim_frames > 1 && old != rd.scroll {
                 animate_page_flip(&mut term, rd, old, rd.scroll, dir)?;
             } else {
@@ -1184,6 +1266,26 @@ fn apply_action(act: Action, rd: &mut Reader, height: u16) -> bool {
             }
         }
         Action::ToggleZen => {
+            // 27③：翻转前经 sink 探针捕当前整帧（旧布局），dir：1=进zen / -1=回normal
+            let (tw, th) = crossterm::terminal::size().unwrap_or((80, 24));
+            let mut old: Option<ratatui::buffer::Buffer> = None;
+            if let Ok(mut probe) = Terminal::new(
+                CrosstermBackend::new(std::io::sink()) as CrosstermBackend<std::io::Sink>
+            ) {
+                let mut buf = ratatui::buffer::Buffer::empty(Rect::new(0, 0, tw, th));
+                if probe
+                    .draw(|f| {
+                        draw(f, rd);
+                        buf = f.buffer_mut().clone();
+                    })
+                    .is_ok()
+                {
+                    old = Some(buf);
+                }
+            }
+            if let Some(buf) = old {
+                rd.zen_anim = Some((buf, if rd.zen { -1 } else { 1 }));
+            }
             rd.zen = !rd.zen;
             rd.focus = Focus::Content;
             rewrap(rd, rd.content_width(terminal_width()));

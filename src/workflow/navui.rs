@@ -111,6 +111,12 @@ pub trait NavSource {
         }
     }
 
+    /// 27①：右框最终标题（默认=item_title；源可覆写加计数——shelf 组
+    /// 「Reading 49本」——标题自带信息，preview 就不必再打重复头行）。
+    fn right_title(&self, _path: &[String], sel: Option<&Item>) -> String {
+        self.item_title(sel)
+    }
+
     /// 134b：光标到底触发增量加载（默认无操作）；完成经 revision 自增触发重绘。
     fn load_more(&self) {}
 
@@ -488,8 +494,8 @@ fn draw<S: NavSource>(
     // 134e：左标题=当前路径（crumb 去尾 /）
     let crumb = src.crumb(path);
     let crumb = crumb.trim_end_matches('/');
-    let sel_title = src.item_title(entries.get(cursor)); // 134f：纯条目名（去作者装饰）
-                                                         // 左栏列表（134e：reader draw_toc 同款——手工滚动 Paragraph + toc_line 三态，去 List/ListState）
+    let sel_title = src.right_title(path, entries.get(cursor)); // 134f 纯条目名 + 27① 计数
+                                                                // 左栏列表（134e：reader draw_toc 同款——手工滚动 Paragraph + toc_line 三态，去 List/ListState）
     let inner_h = left.height.saturating_sub(2) as usize;
     let lines: Vec<Line> = entries
         .iter()

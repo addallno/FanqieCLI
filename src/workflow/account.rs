@@ -1027,6 +1027,14 @@ impl crate::workflow::navui::NavSource for ShelfTree {
         }
     }
 
+    /// 27①：组标题带本数（「Reading 49本」）——信息进标题，preview 不再打重复头行。
+    fn right_title(&self, _path: &[String], sel: Option<&crate::workflow::navui::Item>) -> String {
+        if let Some(crate::workflow::navui::Item::Dir(g)) = sel {
+            return format!("{} {}本", g, self.group_books(g).len());
+        }
+        self.item_title(sel)
+    }
+
     fn preview(&self, path: &[String], sel: Option<&crate::workflow::navui::Item>) -> String {
         use crate::workflow::navui::Item;
         match sel {
@@ -1042,9 +1050,9 @@ impl crate::workflow::navui::NavSource for ShelfTree {
                 }
             }
             Some(Item::Dir(g)) => {
-                let books = self.group_books(g);
-                let mut s = format!("{g}/   {} 本\n\n", books.len());
-                for (_, name) in books {
+                // 27①：组名/本数已上右框标题——列表直接从首行铺满（去重复头行）
+                let mut s = String::new();
+                for (_, name) in self.group_books(g) {
                     s.push_str(&format!(" {name}\n"));
                 }
                 s
@@ -2421,5 +2429,36 @@ mod tests {
             &[],
             Some(&item)
         ));
+    }
+
+    /// 27①：组标题带本数（「Reading 49本」），preview 组列表不再打重复头行
+    #[test]
+    fn shelf_group_title_counts_and_preview_fills() {
+        let t = ShelfTree::from_json(&serde_json::json!({
+            "books": [
+                {"book_id": "1", "book_name": "甲", "group": "Reading"},
+                {"book_id": "2", "book_name": "乙", "group": "Reading"},
+                {"book_id": "3", "book_name": "丙", "group": "Reading"}
+            ]
+        }));
+        let dir = crate::workflow::navui::Item::Dir("Reading".into());
+        let title = crate::workflow::navui::NavSource::right_title(&t, &[], Some(&dir));
+        assert_eq!(title, "Reading 3本", "{title}");
+        // preview 直接从书名首行铺满——不再有「Reading/   3 本」头行
+        let s = crate::workflow::navui::NavSource::preview(&t, &[], Some(&dir));
+        assert!(s.starts_with(" 甲"), "{s:?}");
+        assert!(
+            !s.contains("Reading/"),
+            "头行已上标题，preview 不重复: {s:?}"
+        );
+        // Leaf 标题仍走 item_title 默认（纯书名）
+        let leaf = crate::workflow::navui::Item::Leaf {
+            name: "甲".into(),
+            value: "1".into(),
+        };
+        assert_eq!(
+            crate::workflow::navui::NavSource::right_title(&t, &[], Some(&leaf)),
+            "甲"
+        );
     }
 }
