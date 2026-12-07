@@ -207,7 +207,7 @@ impl AudioDownloader {
 ///
 /// 番茄音频解密后仍是 MP4 容器（Opus 编码）；`dl_one` 有 ffmpeg 时会再
 /// 把它转码成 MP3 落盘，`.m4a` 仅在无 ffmpeg/转码失败时作为降级输出。
-fn detect_audio_ext(path: &Path) -> &'static str {
+pub fn detect_audio_ext(path: &Path) -> &'static str {
     let mut buf = [0u8; 12];
     if let Ok(mut f) = fs::File::open(path) {
         if f.read_exact(&mut buf).is_ok() {
@@ -685,7 +685,7 @@ fn decrypt_audio_file(path: &Path, key_hex: &str) -> Result<(), String> {
     fs::write(path, &data).map_err(|e| format!("写回解密文件失败: {}", e))
 }
 
-fn download_file(url: &str, path: &PathBuf, verbose: bool) -> Result<(), String> {
+pub fn download_file(url: &str, path: &PathBuf, verbose: bool) -> Result<(), String> {
     if verbose {
         crate::util::note(&format!("  [verbose] DL {}", &url[..url.len().min(80)]));
     }

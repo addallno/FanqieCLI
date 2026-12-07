@@ -1515,10 +1515,44 @@ fn tts_prefetch(rd: &Reader, api: &Client) {
         let speech =
             crate::audio::fetch_timepoint(&client, &book, &item, 1, &content, &heading).await;
         let url = api2.fetch_audio(&book, &item, 1).await.ok().map(|(u, _)| u);
+        // m1110：拉取同时缓存——URL 拿到后整章后台下载到 cache/{book}/aud/{item}.*，
+        // 下次段播优先本地（下载中 .tmp 不认，仍走 URL 流式）。
+        if let Some(u) = url.clone() {
+            let book2 = book.clone();
+            let item2 = item.clone();
+            tokio::task::spawn_blocking(move || {
+                let dir = crate::config::book_cache_file(&book2, "aud");
+                let has = ["m4a", "mp3", "ogg"]
+                    .iter()
+                    .any(|e| dir.join(format!("{item2}.{e}")).exists());
+                if has {
+                    return;
+                }
+                let _ = std::fs::create_dir_all(&dir);
+                let tmp = dir.join(format!("{item2}.tmp"));
+                if crate::audio::download_file(&u, &tmp, false).is_ok() {
+                    let ext = crate::audio::detect_audio_ext(&tmp);
+                    let _ = std::fs::rename(&tmp, dir.join(format!("{item2}{ext}")));
+                } else {
+                    let _ = std::fs::remove_file(&tmp);
+                }
+            });
+        }
         if let Ok(mut g) = slot2.lock() {
             *g = (speech, url);
         }
     });
+}
+
+/// m1110：TTS 本地缓存优先（prefetch 并行下载落盘后生效）。
+fn tts_local_audio(dir: &std::path::Path, item: &str) -> Option<String> {
+    for ext in [".m4a", ".mp3", ".ogg"] {
+        let p = dir.join(format!("{item}{ext}"));
+        if p.metadata().is_ok_and(|m| m.len() > 0) {
+            return Some(p.to_string_lossy().into());
+        }
+    }
+    None
 }
 
 /// 33c：kill mpv 并收割（防僵尸进程）。
@@ -1557,7 +1591,13 @@ fn tts_start_segment(rd: &mut Reader, para: usize, start_off_ms: u64) -> Result<
         Some(e) => abs_start.min(e),
         None => abs_start,
     };
-    let args = crate::tts::mpv_segment_args(abs_start, seg_end, &url);
+    // m1110：本地缓存优先（prefetch 并行下载落盘后下次生效），无缓存走 URL 流式
+    let target = tts_local_audio(
+        &crate::config::book_cache_file(&rd.book_id, "aud"),
+        &rd.chs[rd.cur].item_id,
+    )
+    .unwrap_or(url);
+    let args = crate::tts::mpv_segment_args(abs_start, seg_end, &target);
     let Ok(child) = std::process::Command::new("mpv")
         .args(&args)
         .stdin(std::process::Stdio::null())
@@ -4520,6 +4560,25 @@ mod tests {
 #[cfg(test)]
 mod tts_title_tests {
     use super::*;
+
+    /// m1110：TTS 本地缓存优先——空目录/空文件不认、按 m4a>mp3>ogg 优先。
+    #[test]
+    fn tts_local_audio_cache_lookup() {
+        let d = std::env::temp_dir().join(format!("fq-ttsla-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        assert!(tts_local_audio(&d, "i1").is_none());
+        std::fs::write(d.join("i1.m4a"), b"").unwrap(); // 空文件不认
+        assert!(tts_local_audio(&d, "i1").is_none());
+        std::fs::write(d.join("i1.mp3"), b"x").unwrap();
+        std::fs::write(d.join("i1.ogg"), b"y").unwrap();
+        let hit = tts_local_audio(&d, "i1").unwrap();
+        assert!(hit.ends_with("i1.mp3"), "m4a 空应跳到 mp3: {hit}");
+        std::fs::write(d.join("i1.m4a"), b"z").unwrap();
+        assert!(tts_local_audio(&d, "i1").unwrap().ends_with("i1.m4a"));
+        assert!(tts_local_audio(&d, "i2").is_none());
+        let _ = std::fs::remove_dir_all(&d);
+    }
 
     #[test]
     fn tts_suffix_format() {
