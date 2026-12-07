@@ -38,6 +38,12 @@ pub fn nav_override() -> u16 {
     *OV.get_or_init(|| crate::Config::load().ui_nav_width)
 }
 
+/// 进程内一次读 `ui.img_height`（0=用 imgtool::IMG_MAX_H 默认 10）——35c 图片高度档位。
+pub fn img_height_override() -> u16 {
+    static OV: std::sync::OnceLock<u16> = std::sync::OnceLock::new();
+    *OV.get_or_init(|| crate::Config::load().ui_img_height)
+}
+
 /// 两栏几何（134d）：左=目录栏（util::nav_width 宽高比缩放），右=其余。
 pub fn split_h(area: Rect) -> (Rect, Rect) {
     let main = Layout::default()

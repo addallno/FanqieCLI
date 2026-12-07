@@ -222,6 +222,7 @@ impl Config {
                         "gutter" => cfg.ui_gutter = v.parse().unwrap_or(1),
                         "scroll_edge" => cfg.ui_scroll_edge = v.parse().unwrap_or(25),
                         "nav_width" => cfg.ui_nav_width = v.parse().unwrap_or(0),
+                        "img_height" => cfg.ui_img_height = v.parse().unwrap_or(0),
                         "tail_blank" => cfg.ui_tail_blank = v.parse().unwrap_or(1),
                         "anim_frames" => cfg.ui_anim_frames = v.parse().unwrap_or(3),
                         "editor" => cfg.ui_editor = v.into(),
@@ -691,6 +692,9 @@ pub const KEYS: &[KeyEntry] = &[
     }),
     ("ui.nav_width", "nav_width", "ui", Kind::Int, |c| {
         c.ui_nav_width.to_string()
+    }),
+    ("ui.img_height", "img_height", "ui", Kind::Int, |c| {
+        c.ui_img_height.to_string()
     }),
     ("ui.tail_blank", "tail_blank", "ui", Kind::Int, |c| {
         c.ui_tail_blank.to_string()
@@ -1278,11 +1282,13 @@ mod tests {
         assert_eq!(c.ui_scroll_edge, 25);
         assert_eq!(c.ui_tail_blank, 1);
         assert_eq!(c.ui_anim_frames, 8); // 12n：默认 3→8
+        assert_eq!(c.ui_img_height, 0); // 35c：0=imgtool 默认档 10
         for k in [
             "ui.gutter",
             "ui.scroll_edge",
             "ui.tail_blank",
             "ui.anim_frames",
+            "ui.img_height",
         ] {
             let e = super::KEYS
                 .iter()

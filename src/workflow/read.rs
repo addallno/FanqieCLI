@@ -1528,7 +1528,13 @@ fn wrap_with_imgs(
 
 /// 图片块：有外部加载器→下载转 ANSI 行；否则/失败→纯文本占位行。
 fn push_img_block(out: &mut Vec<Line<'static>>, book_id: &str, url: &str, width: u16) {
-    let h = crate::imgtool::IMG_MAX_H;
+    // 35c：档位 ui.img_height（0=默认 IMG_MAX_H）；渲染实际行数按需 push=已流式
+    let ov = crate::workflow::panel::img_height_override();
+    let h = if ov > 0 {
+        ov
+    } else {
+        crate::imgtool::IMG_MAX_H
+    };
     match crate::imgtool::render(book_id, url, width, h) {
         Some(rows) => {
             out.push(Line::default());
