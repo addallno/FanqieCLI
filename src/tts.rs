@@ -41,9 +41,15 @@ mod tests {
 
     #[test]
     fn player_chain_splits_and_trims() {
-        let c = crate::Config { ui_player: " mpv , , mpc ,".into(), ..Default::default() };
+        let c = crate::Config {
+            ui_player: " mpv , , mpc ,".into(),
+            ..Default::default()
+        };
         assert_eq!(player_chain(&c), vec!["mpv", "mpc"]);
-        let c = crate::Config { ui_player: "  ".into(), ..Default::default() };
+        let c = crate::Config {
+            ui_player: "  ".into(),
+            ..Default::default()
+        };
         assert!(player_chain(&c).is_empty());
     }
 

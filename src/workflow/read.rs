@@ -218,8 +218,10 @@ enum Action {
     GotoSel,
     /// 段落光标移动（91）：±1 段，端点钳制；图片段可停留
     CursorMove(i32),
-    /// space 查看光标处图片（91）：光标段为图 → 聚焦，否则无操作
-    SpaceImg,
+    /// 33c：暂停/继续 TTS 播放（m1172 拍板 p；无播放=无操作）
+    TtsToggle,
+    /// 33c：从光标选段开始播放；播放中=打断并从新选段重播（m1172 拍板 t/正文Enter）
+    TtsPlayFrom,
     /// 打开 ?/h 帮助框（批C③）
     Help,
     /// 关闭帮助框（批C③）
@@ -1338,13 +1340,14 @@ fn apply_action(act: Action, rd: &mut Reader, height: u16) -> bool {
                     .unwrap_or(rd.paras.len() - 1);
             }
         }
-        Action::SpaceImg => {
-            // 光标段是图片才聚焦（91：space 专用于查看/放大）
-            if let Some(p) = rd.paras.get(rd.cursor) {
-                if let ParaKind::Image(url) = &p.kind {
-                    rd.img_focus = Some(url.clone());
-                }
+        Action::TtsToggle => {
+            // 33c：暂停/继续（无播放=无操作；启动接线在 33c-ii）
+            if let Some(t) = &mut rd.tts {
+                t.paused = !t.paused;
             }
+        }
+        Action::TtsPlayFrom => {
+            // 33c：选段播放/打断重播（播放源预取+mpv spawn=33c-ii 接线）
         }
         Action::Help => {
             rd.help_shown = true;
@@ -2057,12 +2060,13 @@ fn on_key(code: KeyCode, rd: &Reader, height: u16) -> Action {
                 KeyCode::Char('u') => Action::Scroll(-half),
                 KeyCode::Char('g') | KeyCode::Home => Action::Scroll(-(i32::MAX / 2)),
                 KeyCode::Char('G') | KeyCode::End => Action::Scroll(i32::MAX / 2),
-                // 切章（91）：<> 为主，n/p 保留兼容
-                KeyCode::Char('>') | KeyCode::Char('n') => Action::NextCh,
-                KeyCode::Char('<') | KeyCode::Char('p') => Action::PrevCh,
-                // space 查看光标处图片（91）
-                KeyCode::Char(' ') => Action::SpaceImg,
-                KeyCode::Char('t') => Action::FocusToc,
+                // 切章（91）：<> 各司其职（m1178 去 n/p 冗余别名）
+                KeyCode::Char('>') => Action::NextCh,
+                KeyCode::Char('<') => Action::PrevCh,
+                // 33c TTS 键位（m1172-m1178 定稿）：t/Enter 选段播放、p 暂停、T 目录
+                KeyCode::Char('t') | KeyCode::Enter => Action::TtsPlayFrom,
+                KeyCode::Char('p') => Action::TtsToggle,
+                KeyCode::Char('T') => Action::FocusToc,
                 _ => Action::Scroll(0),
             }
         }
@@ -3434,11 +3438,17 @@ mod tests {
             on_key(KeyCode::Up, &rd, h),
             Action::CursorMove(-1)
         ));
-        // <> 切章（n/p 兼容保留）
+        // <> 切章各司其职（m1178 去 n/p 冗余：n 空、p=TtsToggle）
         assert!(matches!(on_key(KeyCode::Char('>'), &rd, h), Action::NextCh));
         assert!(matches!(on_key(KeyCode::Char('<'), &rd, h), Action::PrevCh));
-        assert!(matches!(on_key(KeyCode::Char('n'), &rd, h), Action::NextCh));
-        assert!(matches!(on_key(KeyCode::Char('p'), &rd, h), Action::PrevCh));
+        assert!(matches!(
+            on_key(KeyCode::Char('n'), &rd, h),
+            Action::Scroll(0)
+        ));
+        assert!(matches!(
+            on_key(KeyCode::Char('p'), &rd, h),
+            Action::TtsToggle
+        ));
         // ,. 翻 2/3、1/2 页；左右整页
         assert!(matches!(on_key(KeyCode::Char(','), &rd, h), Action::Scroll(d) if d < 0));
         assert!(matches!(on_key(KeyCode::Char('.'), &rd, h), Action::Scroll(d) if d > 0));
@@ -3450,10 +3460,31 @@ mod tests {
             on_key(KeyCode::Right, &rd, h),
             Action::PageFlip(1)
         ));
-        // space = 查看光标处图片（非切章）
+        // 33c 键位（m1172-m1178）：t/Enter=选段播放、p=暂停、T=目录；space 放大已移除
+        assert!(matches!(
+            on_key(KeyCode::Char('t'), &rd, h),
+            Action::TtsPlayFrom
+        ));
+        assert!(matches!(
+            on_key(KeyCode::Enter, &rd, h),
+            Action::TtsPlayFrom
+        ));
+        assert!(matches!(
+            on_key(KeyCode::Char('p'), &rd, h),
+            Action::TtsToggle
+        ));
+        assert!(matches!(
+            on_key(KeyCode::Char('T'), &rd, h),
+            Action::FocusToc
+        ));
+        // m1178 一键一职：n/p 不再是切章别名
+        assert!(matches!(
+            on_key(KeyCode::Char('n'), &rd, h),
+            Action::Scroll(0)
+        ));
         assert!(matches!(
             on_key(KeyCode::Char(' '), &rd, h),
-            Action::SpaceImg
+            Action::Scroll(0)
         ));
         assert!(matches!(
             on_key(KeyCode::Char('z'), &rd, h),
@@ -3494,26 +3525,6 @@ mod tests {
     }
 
     /// 91：space 光标在图段才聚焦；文本段无操作。
-    #[test]
-    fn space_focuses_cursor_image_only() {
-        let mut rd = Reader::new("t".into(), vec![]);
-        rd.lines = vec![Line::from("a"), Line::from("[图]"), Line::from("b")];
-        rd.imgs = vec![(1, 2, "u://img".to_string())];
-        rebuild_paras(&mut rd);
-        assert_eq!(rd.paras.len(), 3);
-        rd.cursor = 0;
-        // 文本段 space → 无聚焦
-        apply_action(Action::SpaceImg, &mut rd, 24);
-        assert!(rd.img_focus.is_none());
-        // 图段 space → 聚焦
-        rd.cursor = 1;
-        apply_action(Action::SpaceImg, &mut rd, 24);
-        assert_eq!(rd.img_focus.as_deref(), Some("u://img"));
-        // 关图
-        apply_action(Action::CloseImg, &mut rd, 24);
-        assert!(rd.img_focus.is_none());
-    }
-
     /// 91 批B：PageFlip 整页切换且光标段行相对偏移保持。
     #[test]
     fn page_flip_keeps_cursor_offset() {
