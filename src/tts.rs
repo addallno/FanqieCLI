@@ -65,7 +65,12 @@ mod tests {
 /// 33b-ii：`--no-video` 听书纯音频、`--start/--end` 段区间、IPC socket 供暂停/停止。
 /// 33c 键绑定接线后移除 allow（现为框架先行）。
 #[allow(dead_code)]
-pub fn mpv_segment_args(start_ms: u64, end_ms: Option<u64>, target: &str) -> Vec<String> {
+pub fn mpv_segment_args(
+    start_ms: u64,
+    end_ms: Option<u64>,
+    speed: f64,
+    target: &str,
+) -> Vec<String> {
     let mut a = vec![
         "--no-video".to_string(),
         "--really-quiet".to_string(),
@@ -73,6 +78,10 @@ pub fn mpv_segment_args(start_ms: u64, end_ms: Option<u64>, target: &str) -> Vec
     ];
     if let Some(e) = end_ms {
         a.push(format!("--end={:.3}", e as f64 / 1000.0));
+    }
+    // m1279④：播放倍速（时间轴轴外 tick 推进同步 ×speed）
+    if speed > 0.0 && (speed - 1.0).abs() > f64::EPSILON {
+        a.push(format!("--speed={speed}"));
     }
     // IPC socket：暂停/恢复/停止（33c 键绑定用）
     a.push(format!("--input-ipc-server={}", ipc_socket_path()));
@@ -94,14 +103,23 @@ pub fn ipc_socket_path() -> String {
 mod seg_tests {
     use super::*;
 
+    /// m1279④：倍速才 push --speed（1.0 不带）。
+    #[test]
+    fn mpv_speed_arg_conditional() {
+        let a = mpv_segment_args(0, None, 1.5, "u");
+        assert!(a.iter().any(|x| x == "--speed=1.5"), "{a:?}");
+        let b = mpv_segment_args(0, None, 1.0, "u");
+        assert!(!b.iter().any(|x| x.starts_with("--speed")), "{b:?}");
+    }
+
     #[test]
     fn mpv_args_segment_and_streaming() {
-        let a = mpv_segment_args(4_450, Some(21_560), "https://x/y.ogg");
+        let a = mpv_segment_args(4_450, Some(21_560), 1.0, "https://x/y.ogg");
         assert!(a.contains(&"--no-video".to_string()));
         assert!(a.contains(&"--start=4.450".to_string()));
         assert!(a.contains(&"--end=21.560".to_string()));
         assert!(a.last().unwrap() == "https://x/y.ogg"); // 流式 URL 直给=边拉边播
-        let b = mpv_segment_args(0, None, "/cache/aud_1.ogg");
+        let b = mpv_segment_args(0, None, 1.0, "/cache/aud_1.ogg");
         assert!(b.contains(&"--start=0.000".to_string()));
         assert!(!b.iter().any(|x| x.starts_with("--end="))); // 末段 end=None
         assert!(b.last().unwrap() == "/cache/aud_1.ogg");

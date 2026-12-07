@@ -243,7 +243,7 @@ fn patch_opus_sample_entry(data: &mut [u8]) -> bool {
 }
 
 /// 落盘版修复（best-effort）：读文件 → patch → 写回；条件不符零写入。
-fn fix_opus_box(path: &Path) -> Result<bool, String> {
+pub fn fix_opus_box(path: &Path) -> Result<bool, String> {
     let mut data = fs::read(path).map_err(|e| format!("读取文件失败: {}", e))?;
     if !patch_opus_sample_entry(&mut data) {
         return Ok(false);
@@ -672,7 +672,7 @@ async fn dl_one(
 /// CENC 加密音频就地解密（密钥来自 fqapi playinfo 的 `key_hex`）。
 ///
 /// 明文流（`key_hex` 空）或非 mp4 容器直接返回 Ok。
-fn decrypt_audio_file(path: &Path, key_hex: &str) -> Result<(), String> {
+pub fn decrypt_audio_file(path: &Path, key_hex: &str) -> Result<(), String> {
     if key_hex.is_empty() {
         return Ok(());
     }

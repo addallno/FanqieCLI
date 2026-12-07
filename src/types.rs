@@ -97,6 +97,8 @@ pub struct Config {
     pub audio_cover: bool,
     /// m1110：TTS 音频缓存保留天数（cache/{book}/aud 超龄清理；0=不清理）
     pub audio_cache_days: u32,
+    /// m1279④：TTS 播放倍速（mpv --speed；>0，1.0=原速；tick 时间轴同步缩放）
+    pub audio_speed: f64,
     pub custom_commands: std::collections::HashMap<String, String>,
     /// 134j：顶层子命令短别名（短名→全名）；[aliases] 节存在时整表替换代码默认
     pub aliases: std::collections::HashMap<String, String>,
@@ -232,6 +234,7 @@ impl Default for Config {
             audio_mp3: false,
             audio_cover: false,
             audio_cache_days: 30,
+            audio_speed: 1.0,
             custom_commands: std::collections::HashMap::new(),
             aliases: crate::config::default_aliases(),
             info_top_chapters: 10,

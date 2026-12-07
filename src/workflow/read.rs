@@ -77,6 +77,8 @@ pub struct TtsPlay {
     pub paused: bool,
     /// 33b-vi（m1223④⑤）：跟随态——用户无操作时自动翻页跟随；用户操作打断=false
     pub follow: bool,
+    /// m1279④：播放倍速（tick 推进 ×speed，与 mpv --start 音频轴同轴）
+    pub speed: f64,
 }
 
 /// 毫秒→mm:ss（上栏/状态用）。
@@ -94,7 +96,8 @@ fn tts_tick(rd: &mut Reader, height: u16) -> bool {
     // 进度推进（暂停冻结 m1223③）
     if let Some(t) = &mut rd.tts {
         if !t.paused {
-            t.pos_ms += TICK;
+            // m1279④：倍速下墙钟 t → 音频轴位置 t×speed（mpv --start 同轴）
+            t.pos_ms += (TICK as f64 * t.speed) as u64;
             changed = true;
         }
     }
@@ -191,6 +194,10 @@ struct Reader {
     anim_frames: u16,
     /// m1110：TTS 音频缓存保留天数（0=不清理）
     audio_cache_days: u32,
+    /// m1279④：TTS 音色（audio.tone）
+    audio_tone: usize,
+    /// m1279④：TTS 播放倍速（audio.speed；tick 推进 ×speed，音频轴同 mpv --start）
+    audio_speed: f64,
     /// 跨上章后落章尾（103⑥，reload 完成后消费）
     pending_end: bool,
     /// 加载完成后强制全量重绘（107⑤：跨章帧状态行 cell 残留 → clear 重画）
@@ -296,6 +303,8 @@ impl Reader {
             src_file: String::new(),
             anim_frames: 3,
             audio_cache_days: 30,
+            audio_tone: 1,
+            audio_speed: 1.0,
             pending_end: false,
             full_redraw: false,
         }
@@ -447,6 +456,8 @@ pub async fn run_local(path: &std::path::Path, range: Option<&str>, cfg: &Config
     rd.tail_blank = cfg.ui_tail_blank.min(4) as u16;
     rd.anim_frames = cfg.ui_anim_frames.min(12) as u16;
     rd.audio_cache_days = cfg.audio_cache_days;
+    rd.audio_tone = cfg.audio_tone;
+    rd.audio_speed = cfg.audio_speed;
     rd.editor = resolve_editor(cfg);
     rd.cur = start;
     rd.sel = start;
@@ -650,6 +661,8 @@ pub async fn run(book_id: &str, range: Option<&str>, cfg: &Config, title_hint: O
     rd.tail_blank = cfg.ui_tail_blank.min(4) as u16;
     rd.anim_frames = cfg.ui_anim_frames.min(12) as u16;
     rd.audio_cache_days = cfg.audio_cache_days;
+    rd.audio_tone = cfg.audio_tone;
+    rd.audio_speed = cfg.audio_speed;
     rd.editor = resolve_editor(cfg);
     // 106 读方向：云端进度优先（item_id 定章权威），失败/未登录静默回退本地
     let local = store::read_get(book_id);
@@ -1504,7 +1517,7 @@ fn prefetch_neighbors(rd: &Reader, api: &Client) {
 
 /// 33c-ii：预取本章 TTS 槽（speech 行+音频 URL），后台一次填两件。
 /// tone 打底=1（TTS 轨）；本地书源不走此（无 timepoint）。
-fn tts_prefetch(rd: &Reader, api: &Client, cache_days: u32) {
+fn tts_prefetch(rd: &Reader, api: &Client, cache_days: u32, tone: usize) {
     let book = rd.book_id.clone();
     let item = rd.chs[rd.cur].item_id.clone();
     let content = rd.raw.clone();
@@ -1518,15 +1531,20 @@ fn tts_prefetch(rd: &Reader, api: &Client, cache_days: u32) {
     let slot2 = slot.clone();
     tokio::spawn(async move {
         let speech =
-            crate::audio::fetch_timepoint(&client, &book, &item, 1, &content, &heading).await;
-        let url = api2.fetch_audio(&book, &item, 1).await.ok().map(|(u, _)| u);
-        // m1110：拉取同时缓存——URL 拿到后整章后台下载到 cache/{book}/aud/{item}.*，
-        // 下次段播优先本地（下载中 .tmp 不认，仍走 URL 流式）。
-        if let Some(u) = url.clone() {
+            crate::audio::fetch_timepoint(&client, &book, &item, tone, &content, &heading).await;
+        // m1279③：fetch_audio 返回 (url, key_hex)，key 非空=CENC 加密流，mpv 直播=泥石流噪声
+        // → 必须下载+解密落盘后播本地（m1110 缓存即此路径）；key 空（legacy 未加密）可流式。
+        let (audio_url, key_hex) = api2
+            .fetch_audio(&book, &item, tone)
+            .await
+            .unwrap_or((String::new(), String::new()));
+        let url = {
+            let u = audio_url.clone();
+            let k = key_hex.clone();
             let book2 = book.clone();
             let item2 = item.clone();
             let days = cache_days;
-            tokio::task::spawn_blocking(move || {
+            tokio::task::spawn_blocking(move || -> Option<String> {
                 let dir = crate::config::book_cache_file(&book2, "aud");
                 // m1110 按时间清旧：超 cache_days 的缓存删（0=不清理）
                 if days > 0 {
@@ -1542,22 +1560,42 @@ fn tts_prefetch(rd: &Reader, api: &Client, cache_days: u32) {
                         }
                     }
                 }
-                let has = ["m4a", "mp3", "ogg"]
-                    .iter()
-                    .any(|e| dir.join(format!("{item2}.{e}")).exists());
-                if has {
-                    return;
+                // 已有非空缓存→直接可播
+                if let Some(hit) = ["m4a", "mp3", "ogg"].iter().find_map(|e| {
+                    let p = dir.join(format!("{item2}.{e}"));
+                    p.metadata()
+                        .is_ok_and(|m| m.len() > 0)
+                        .then(|| p.to_string_lossy().into_owned())
+                }) {
+                    return Some(hit);
+                }
+                if u.is_empty() {
+                    return None; // fetch_audio 失败
                 }
                 let _ = std::fs::create_dir_all(&dir);
                 let tmp = dir.join(format!("{item2}.tmp"));
-                if crate::audio::download_file(&u, &tmp, false).is_ok() {
-                    let ext = crate::audio::detect_audio_ext(&tmp);
-                    let _ = std::fs::rename(&tmp, dir.join(format!("{item2}{ext}")));
-                } else {
+                if crate::audio::download_file(&u, &tmp, false).is_err() {
                     let _ = std::fs::remove_file(&tmp);
+                    // 下载失败：未加密可退流式 URL；加密退 URL=噪声→不播
+                    return if k.is_empty() { Some(u) } else { None };
                 }
-            });
-        }
+                if !k.is_empty() {
+                    // m1279③：CENC 解密；失败=不播（绝不回退加密流）
+                    if crate::audio::decrypt_audio_file(&tmp, &k).is_err() {
+                        let _ = std::fs::remove_file(&tmp);
+                        return None;
+                    }
+                }
+                let _ = crate::audio::fix_opus_box(&tmp);
+                let ext = crate::audio::detect_audio_ext(&tmp);
+                let dst = dir.join(format!("{item2}{ext}"));
+                let _ = std::fs::rename(&tmp, &dst);
+                Some(dst.to_string_lossy().into_owned())
+            })
+            .await
+            .ok()
+            .flatten()
+        };
         if let Ok(mut g) = slot2.lock() {
             *g = (speech, url);
         }
@@ -1617,7 +1655,7 @@ fn tts_start_segment(rd: &mut Reader, para: usize, start_off_ms: u64) -> Result<
         &rd.chs[rd.cur].item_id,
     )
     .unwrap_or(url);
-    let args = crate::tts::mpv_segment_args(abs_start, seg_end, &target);
+    let args = crate::tts::mpv_segment_args(abs_start, seg_end, rd.audio_speed, &target);
     let Ok(child) = std::process::Command::new("mpv")
         .args(&args)
         .stdin(std::process::Stdio::null())
@@ -1629,6 +1667,7 @@ fn tts_start_segment(rd: &mut Reader, para: usize, start_off_ms: u64) -> Result<
     };
     rd.tts_child = Some(child);
     rd.tts = Some(TtsPlay {
+        speed: rd.audio_speed,
         para,
         total: rd.paras.len(),
         line: p.start,
@@ -1709,7 +1748,7 @@ async fn reload(rd: &mut Reader, api: &Client, width: u16) -> Result<(), String>
             // 107③：恢复进度/非0 scroll 时光标对齐视窗顶所在段
             //（否则光标滞留段0：首帧无高亮、按键 ensure_cursor_visible 拉回第一页）
             align_cursor_to_view(rd);
-            tts_prefetch(rd, api, rd.audio_cache_days);
+            tts_prefetch(rd, api, rd.audio_cache_days, rd.audio_tone);
             rd.msg.clear();
             Ok(())
         }
@@ -2239,6 +2278,8 @@ fn on_key(code: KeyCode, rd: &Reader, height: u16) -> Action {
                 KeyCode::Char('>') => Action::NextCh,
                 KeyCode::Char('<') => Action::PrevCh,
                 // 33c TTS 键位（m1172-m1178 定稿）：t/Enter 选段播放、p 暂停、T 目录
+                // m1279：播放中 space=暂停/继续（播放器惯例；非播放=原滚动）
+                KeyCode::Char(' ') if rd.tts.is_some() => Action::TtsToggle,
                 KeyCode::Char('t') | KeyCode::Enter => Action::TtsPlayFrom,
                 KeyCode::Char('p') => Action::TtsToggle,
                 KeyCode::Char('T') => Action::FocusToc,
@@ -2745,8 +2786,9 @@ fn draw_help_box(f: &mut Frame, rd: &Reader) {
 
 /// 段落光标高亮（91）：文本段整段换背景色（不同色）；图片段不高亮。
 /// 33b（m1223⑥）：音频 cursor 高亮色=橙系（GUI 番茄橙淡化：亮橙字+暗橙底）。
-const TTS_FG: ratatui::style::Color = ratatui::style::Color::Rgb(255, 165, 0);
-const TTS_BG: ratatui::style::Color = ratatui::style::Color::Rgb(70, 40, 0);
+// m1279①：原 255,165,0 偏黄（终端降级更黄）→提高红分量向番茄橙
+const TTS_FG: ratatui::style::Color = ratatui::style::Color::Rgb(255, 110, 20);
+const TTS_BG: ratatui::style::Color = ratatui::style::Color::Rgb(75, 30, 0);
 
 fn highlight_lines(rd: &Reader) -> Vec<Line<'static>> {
     let mut lines = rd.lines.clone();
@@ -4600,9 +4642,44 @@ mod tts_title_tests {
         let _ = std::fs::remove_dir_all(&d);
     }
 
+    /// m1279②④：播放中 space=暂停；倍速 tick 推进 ×speed。
+    #[test]
+    fn tts_space_pause_and_speed_tick() {
+        let chs = vec![Chapter {
+            index: 1,
+            item_id: "a".into(),
+            title: "一".into(),
+        }];
+        let mut rd = Reader::new("b".into(), chs);
+        // 非播放 space=原滚动
+        assert!(matches!(
+            on_key(KeyCode::Char(' '), &rd, 24),
+            Action::Scroll(0)
+        ));
+        rd.tts = Some(TtsPlay {
+            speed: 2.0,
+            para: 0,
+            total: 10,
+            line: 0,
+            pos_ms: 0,
+            dur_ms: 10_000,
+            paused: false,
+            follow: true,
+        });
+        // 播放中 space=TtsToggle（m1279②）
+        assert!(matches!(
+            on_key(KeyCode::Char(' '), &rd, 24),
+            Action::TtsToggle
+        ));
+        // 倍速 2.0：一次 tick pos += 150×2=300（m1279④）
+        tts_tick(&mut rd, 24);
+        assert_eq!(rd.tts.as_ref().unwrap().pos_ms, 300);
+    }
+
     #[test]
     fn tts_suffix_format() {
         let t = TtsPlay {
+            speed: 1.0,
             para: 2,
             total: 106,
             line: 0,
@@ -4647,6 +4724,7 @@ mod tts_highlight_tests {
         ];
         rd.cursor = 0; // 用户选段0（灰底）
         rd.tts = Some(TtsPlay {
+            speed: 1.0,
             para: 1,
             total: 2,
             line: 12,
@@ -4685,6 +4763,7 @@ mod tts_state_tests {
             end: 100,
         }];
         rd.tts = Some(TtsPlay {
+            speed: 1.0,
             para: 0,
             total: 1,
             line,
