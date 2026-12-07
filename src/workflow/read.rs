@@ -103,13 +103,10 @@ fn tts_tick(rd: &mut Reader, height: u16) -> bool {
     if finished {
         let next = rd.tts.as_ref().map(|t| t.para + 1).unwrap_or(0);
         let total = rd.tts.as_ref().map(|t| t.total).unwrap_or(0);
-        if next < total && tts_start_segment(rd, next, 0) {
+        if next < total && tts_start_segment(rd, next, 0).is_ok() {
             // 续段成功
         } else {
-            if let Some(c) = rd.tts_child.as_mut() {
-                let _ = c.kill();
-            }
-            rd.tts_child = None;
+            kill_tts_child(rd);
             rd.tts = None;
         }
         return true;
@@ -1357,22 +1354,26 @@ fn apply_action(act: Action, rd: &mut Reader, height: u16) -> bool {
             // 33c：暂停=kill+冻结；继续=从 seg_start+pos 重启（打底：kill 式暂停）
             match rd.tts.as_mut() {
                 Some(t) if !t.paused => {
-                    if let Some(c) = rd.tts_child.as_mut() {
-                        let _ = c.kill();
+                    kill_tts_child(rd);
+                    if let Some(t) = rd.tts.as_mut() {
+                        t.paused = true;
                     }
-                    t.paused = true;
                 }
                 Some(t) => {
                     let para = t.para;
                     let off = t.pos_ms;
-                    tts_start_segment(rd, para, off);
+                    let _ = tts_start_segment(rd, para, off);
                 }
                 None => {}
             }
         }
         Action::TtsPlayFrom => {
-            // 33c：从光标段播放；播放中=打断重播（m1123⑤）
-            tts_start_segment(rd, rd.cursor, 0);
+            // 33c：从光标段播放；播放中=打断重播（m1223⑤）
+            if let Err(e) = tts_start_segment(rd, rd.cursor, 0) {
+                rd.msg = format!("TTS: {e}");
+            } else {
+                rd.msg.clear();
+            }
         }
         Action::Help => {
             rd.help_shown = true;
@@ -1520,26 +1521,35 @@ fn tts_prefetch(rd: &Reader, api: &Client) {
     });
 }
 
+/// 33c：kill mpv 并收割（防僵尸进程）。
+fn kill_tts_child(rd: &mut Reader) {
+    if let Some(c) = rd.tts_child.as_mut() {
+        let _ = c.kill();
+        let _ = c.wait();
+    }
+    rd.tts_child = None;
+}
 /// 33c-ii：从 para 段 start_off_ms 偏移启动 mpv 段播（TtsPlayFrom=0、暂停继续=已播偏移）。
 /// 槽未就绪/无段轴/无 mpv → false。
-fn tts_start_segment(rd: &mut Reader, para: usize, start_off_ms: u64) -> bool {
+fn tts_start_segment(rd: &mut Reader, para: usize, start_off_ms: u64) -> Result<(), &'static str> {
     let (speech, url) = {
         let Ok(g) = rd.tts_slot.lock() else {
-            return false;
+            return Err("slot locked");
         };
         (g.0.clone(), g.1.clone())
     };
     let (Some(speech), Some(url)) = (speech, url) else {
-        return false;
+        return Err("slot empty (prefetch pending/failed)");
     };
     let Some((seg_start, seg_end)) = crate::audio::para_time_span(&speech, para) else {
-        return false;
+        return Err("no axis for para (title/none)");
     };
     let Some(p) = rd.paras.get(para) else {
-        return false;
+        return Err("para oob");
     };
     if let Some(c) = rd.tts_child.as_mut() {
         let _ = c.kill();
+        let _ = c.wait(); // 收割防僵尸
     }
     // 末段 end=None=播到音频尾（mpv 不传 --end）
     let abs_start = seg_start.saturating_add(start_off_ms);
@@ -1555,7 +1565,7 @@ fn tts_start_segment(rd: &mut Reader, para: usize, start_off_ms: u64) -> bool {
         .stderr(std::process::Stdio::null())
         .spawn()
     else {
-        return false;
+        return Err("mpv spawn failed");
     };
     rd.tts_child = Some(child);
     rd.tts = Some(TtsPlay {
@@ -1570,16 +1580,13 @@ fn tts_start_segment(rd: &mut Reader, para: usize, start_off_ms: u64) -> bool {
         paused: false,
         follow: true,
     });
-    true
+    Ok(())
 }
 /// 加载当前章：取正文（保留 <img>，107⑩）→ 剴 HTML 留图标记 → 按宽度折行。
 async fn reload(rd: &mut Reader, api: &Client, width: u16) -> Result<(), String> {
     let item = rd.chs[rd.cur].item_id.clone();
     // 33c-ii：换章即停（kill mpv+清播放态）
-    if let Some(c) = rd.tts_child.as_mut() {
-        let _ = c.kill();
-    }
-    rd.tts_child = None;
+    kill_tts_child(rd);
     rd.tts = None;
     // 132a 本地书源：父目录+item 即章文件，直读零网络（不预取）
     if let Some(mem) = rd.local_mem.clone() {
