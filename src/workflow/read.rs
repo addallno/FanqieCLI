@@ -189,6 +189,8 @@ struct Reader {
     src_file: String,
     /// 过渡动画帧数（103 ui.anim_frames，0=关）
     anim_frames: u16,
+    /// m1110：TTS 音频缓存保留天数（0=不清理）
+    audio_cache_days: u32,
     /// 跨上章后落章尾（103⑥，reload 完成后消费）
     pending_end: bool,
     /// 加载完成后强制全量重绘（107⑤：跨章帧状态行 cell 残留 → clear 重画）
@@ -293,6 +295,7 @@ impl Reader {
             loading: false,
             src_file: String::new(),
             anim_frames: 3,
+            audio_cache_days: 30,
             pending_end: false,
             full_redraw: false,
         }
@@ -443,6 +446,7 @@ pub async fn run_local(path: &std::path::Path, range: Option<&str>, cfg: &Config
     rd.scroll_edge = cfg.ui_scroll_edge.clamp(5, 45);
     rd.tail_blank = cfg.ui_tail_blank.min(4) as u16;
     rd.anim_frames = cfg.ui_anim_frames.min(12) as u16;
+    rd.audio_cache_days = cfg.audio_cache_days;
     rd.editor = resolve_editor(cfg);
     rd.cur = start;
     rd.sel = start;
@@ -645,6 +649,7 @@ pub async fn run(book_id: &str, range: Option<&str>, cfg: &Config, title_hint: O
     rd.scroll_edge = cfg.ui_scroll_edge.clamp(5, 45);
     rd.tail_blank = cfg.ui_tail_blank.min(4) as u16;
     rd.anim_frames = cfg.ui_anim_frames.min(12) as u16;
+    rd.audio_cache_days = cfg.audio_cache_days;
     rd.editor = resolve_editor(cfg);
     // 106 读方向：云端进度优先（item_id 定章权威），失败/未登录静默回退本地
     let local = store::read_get(book_id);
@@ -1499,7 +1504,7 @@ fn prefetch_neighbors(rd: &Reader, api: &Client) {
 
 /// 33c-ii：预取本章 TTS 槽（speech 行+音频 URL），后台一次填两件。
 /// tone 打底=1（TTS 轨）；本地书源不走此（无 timepoint）。
-fn tts_prefetch(rd: &Reader, api: &Client) {
+fn tts_prefetch(rd: &Reader, api: &Client, cache_days: u32) {
     let book = rd.book_id.clone();
     let item = rd.chs[rd.cur].item_id.clone();
     let content = rd.raw.clone();
@@ -1520,8 +1525,23 @@ fn tts_prefetch(rd: &Reader, api: &Client) {
         if let Some(u) = url.clone() {
             let book2 = book.clone();
             let item2 = item.clone();
+            let days = cache_days;
             tokio::task::spawn_blocking(move || {
                 let dir = crate::config::book_cache_file(&book2, "aud");
+                // m1110 按时间清旧：超 cache_days 的缓存删（0=不清理）
+                if days > 0 {
+                    let cutoff = std::time::SystemTime::now()
+                        .checked_sub(std::time::Duration::from_secs(days as u64 * 86_400));
+                    if let (Ok(rd), Some(ct)) = (std::fs::read_dir(&dir), cutoff) {
+                        for e in rd.flatten() {
+                            if e.metadata()
+                                .is_ok_and(|m| m.is_file() && m.modified().is_ok_and(|t| t < ct))
+                            {
+                                let _ = std::fs::remove_file(e.path());
+                            }
+                        }
+                    }
+                }
                 let has = ["m4a", "mp3", "ogg"]
                     .iter()
                     .any(|e| dir.join(format!("{item2}.{e}")).exists());
@@ -1689,7 +1709,7 @@ async fn reload(rd: &mut Reader, api: &Client, width: u16) -> Result<(), String>
             // 107③：恢复进度/非0 scroll 时光标对齐视窗顶所在段
             //（否则光标滞留段0：首帧无高亮、按键 ensure_cursor_visible 拉回第一页）
             align_cursor_to_view(rd);
-            tts_prefetch(rd, api);
+            tts_prefetch(rd, api, rd.audio_cache_days);
             rd.msg.clear();
             Ok(())
         }

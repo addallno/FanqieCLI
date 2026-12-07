@@ -95,6 +95,8 @@ pub struct Config {
     pub audio_mp3: bool,
     /// 音频嵌入书籍封面到 MP3 ID3 APIC
     pub audio_cover: bool,
+    /// m1110：TTS 音频缓存保留天数（cache/{book}/aud 超龄清理；0=不清理）
+    pub audio_cache_days: u32,
     pub custom_commands: std::collections::HashMap<String, String>,
     /// 134j：顶层子命令短别名（短名→全名）；[aliases] 节存在时整表替换代码默认
     pub aliases: std::collections::HashMap<String, String>,
@@ -229,6 +231,7 @@ impl Default for Config {
             audio_keep_m4a: false,
             audio_mp3: false,
             audio_cover: false,
+            audio_cache_days: 30,
             custom_commands: std::collections::HashMap::new(),
             aliases: crate::config::default_aliases(),
             info_top_chapters: 10,

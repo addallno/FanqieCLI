@@ -618,6 +618,13 @@ pub const KEYS: &[KeyEntry] = &[
     ("audio.cover", "audio_cover", "audio", Kind::Bool, |c| {
         c.audio_cover.to_string()
     }),
+    (
+        "audio.cache_days",
+        "audio_cache_days",
+        "audio",
+        Kind::Int,
+        |c| c.audio_cache_days.to_string(),
+    ),
     ("tts.rate", "tts_rate", "tts", Kind::Str, |c| {
         c.tts_rate.clone()
     }),
@@ -765,6 +772,7 @@ const CONFIG_HELP: &[(&str, &str, &str)] = &[
     ("audio.tone_fallbacks", "音色回退列表", "主音色失败时依次尝试的编号"),
     ("audio.abr", "MP3 压缩码率", "0=不重编码；32/64/128 kbps"),
     ("audio.post_process", "后处理命令模板", "{input} {output} 占位；如 lame --abr 32 {input} {output}"),
+    ("audio.cache_days", "TTS 音频缓存天数", "cache/{book}/aud 超龄文件预取时清理；0=不清理"),
     ("audio.keep_m4a", "保持 m4a 原样", "true=不解码重编码；默认 false 有 ffmpeg 即 remux Ogg；audio --keep-m4a 同义覆盖"),
     ("audio.mp3", "转码 MP3", "true=有 ffmpeg 时 libmp3lame 转码 MP3，iOS/WMP 兜底；默认 false 输出 Ogg Opus；audio --mp3 同义覆盖，与 --keep-m4a 互斥"),
     ("audio.cover", "嵌入书籍封面", "true=新下载 MP3 写入 ID3 APIC；audio --cover 同义覆盖"),
