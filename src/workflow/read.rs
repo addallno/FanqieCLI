@@ -2278,6 +2278,12 @@ fn draw_zen(f: &mut Frame, rd: &Reader) {
         Some(t) => format!("{ch_title}{}", t.title_suffix()),
         None => ch_title,
     };
+    // toast：rd.msg 上栏尾显（33b-iv；原字段只写不显=老 bug 顺带修）
+    let ch_title = if rd.msg.is_empty() {
+        ch_title
+    } else {
+        format!("{ch_title}  ⚠ {}", rd.msg)
+    };
     let block = Block::default()
         .borders(Borders::ALL)
         .border_style(util::fg_t(rd.theme.border).add_modifier(ratatui::style::Modifier::BOLD))
@@ -2588,6 +2594,12 @@ fn draw_content(f: &mut Frame, rd: &Reader, area: Rect) {
     let ch_title = match &rd.tts {
         Some(t) => format!("{ch_title}{}", t.title_suffix()),
         None => ch_title,
+    };
+    // toast：rd.msg 上栏尾显（33b-iv）
+    let ch_title = if rd.msg.is_empty() {
+        ch_title
+    } else {
+        format!("{ch_title}  ⚠ {}", rd.msg)
     };
     let block = super::panel::panel_block(&ch_title, focused, &rd.theme).title_bottom(status_line);
     // 非焦点面板整体降权（正文行全 DIM），切换时色阶反转即时可见
