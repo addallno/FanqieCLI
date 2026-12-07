@@ -223,6 +223,7 @@ impl Config {
                         "scroll_edge" => cfg.ui_scroll_edge = v.parse().unwrap_or(25),
                         "nav_width" => cfg.ui_nav_width = v.parse().unwrap_or(0),
                         "img_height" => cfg.ui_img_height = v.parse().unwrap_or(0),
+                        "para_gap" => cfg.ui_para_gap = v.parse().unwrap_or(1),
                         "tail_blank" => cfg.ui_tail_blank = v.parse().unwrap_or(1),
                         "anim_frames" => cfg.ui_anim_frames = v.parse().unwrap_or(3),
                         "editor" => cfg.ui_editor = v.into(),
@@ -695,6 +696,9 @@ pub const KEYS: &[KeyEntry] = &[
     }),
     ("ui.img_height", "img_height", "ui", Kind::Int, |c| {
         c.ui_img_height.to_string()
+    }),
+    ("ui.para_gap", "para_gap", "ui", Kind::Int, |c| {
+        c.ui_para_gap.to_string()
     }),
     ("ui.tail_blank", "tail_blank", "ui", Kind::Int, |c| {
         c.ui_tail_blank.to_string()

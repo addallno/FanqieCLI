@@ -44,6 +44,12 @@ pub fn img_height_override() -> u16 {
     *OV.get_or_init(|| crate::Config::load().ui_img_height)
 }
 
+/// 进程内一次读 `ui.para_gap`（1=现行为）——34a 段距档位。
+pub fn para_gap_override() -> usize {
+    static OV: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *OV.get_or_init(|| crate::Config::load().ui_para_gap.max(1))
+}
+
 /// 两栏几何（134d）：左=目录栏（util::nav_width 宽高比缩放），右=其余。
 pub fn split_h(area: Rect) -> (Rect, Rect) {
     let main = Layout::default()

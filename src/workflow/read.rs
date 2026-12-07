@@ -1446,20 +1446,28 @@ async fn reload(rd: &mut Reader, api: &Client, width: u16) -> Result<(), String>
 }
 
 /// 正文按显示宽度折行：逐段（\n 分隔）逐字符累加，全角按 2 列计。
-fn wrap_text(text: &str, width: u16) -> Vec<Line<'static>> {
+fn wrap_text(text: &str, width: u16, gap: usize) -> Vec<Line<'static>> {
     let w = width.max(20) as usize;
+    // 34a 段距档位：段间恰好 gap 行空行（gap=1=11 期现行为；收敛算法——
+    // 空段只把尾部空行补足到 gap，源多连换行不叠加）。
+    let gap = gap.max(1);
     let mut out: Vec<Line> = Vec::new();
     for para in text.split('\n') {
         if para.trim().is_empty() {
-            // 11 大屏段间空隙：源含连续空段时（strip_html 对番茄 `<p></p>`
-            // 每段产 `\n\n`，拼出 4 连换行）只保留恰好 1 行空行。
-            if out
-                .last()
-                .is_some_and(|l| l.spans.iter().all(|s| s.content.is_empty()))
-            {
+            let mut cnt = 0usize;
+            for l in out.iter().rev() {
+                if l.spans.iter().all(|s| s.content.is_empty()) {
+                    cnt += 1;
+                } else {
+                    break;
+                }
+            }
+            if cnt >= gap {
                 continue;
             }
-            out.push(Line::default());
+            for _ in cnt..gap {
+                out.push(Line::default());
+            }
             continue;
         }
         // 段首缩进 2 全角=4 半角（m2994 原 2 半角，107⑧ 用户改；段间空行保持恰好 1 行）
@@ -1478,7 +1486,9 @@ fn wrap_text(text: &str, width: u16) -> Vec<Line<'static>> {
         if !cur.is_empty() {
             out.push(Line::from(cur));
         }
-        out.push(Line::default());
+        for _ in 0..gap {
+            out.push(Line::default());
+        }
     }
     out
 }
@@ -1502,7 +1512,11 @@ fn wrap_with_imgs(
     let mut buf = String::new();
     let flush = |buf: &mut String, out: &mut Vec<Line<'static>>| {
         if !buf.is_empty() {
-            out.extend(wrap_text(buf, width));
+            out.extend(wrap_text(
+                buf,
+                width,
+                crate::workflow::panel::para_gap_override(),
+            ));
             buf.clear();
         }
     };
@@ -2717,9 +2731,22 @@ mod tests {
         assert_eq!(lines[*s].to_string(), "[图片: /rel/x.png]");
         // 无标记时与 wrap_text 行数一致
         let (a, ia) = wrap_with_imgs("b1", "甲乙丙\n丁戊", 40);
-        let b = wrap_text("甲乙丙\n丁戊", 40);
+        let b = wrap_text("甲乙丙\n丁戊", 40, 1);
         assert_eq!(a.len(), b.len());
         assert!(ia.is_empty());
+    }
+
+    /// 34a：para_gap=3 段间恰 3 空行（收敛：4 连换行不叠加）。
+    #[test]
+    fn wrap_para_gap_three() {
+        let l3 = wrap_text("段A\n\n\n\n段B", 40, 3);
+        // 段A(1行)+3空行+段B(1行)+3尾空行=8
+        assert_eq!(l3.len(), 8);
+        let l1 = wrap_text("段A\n\n段B", 40, 1);
+        assert_eq!(l1.len(), 4);
+        // 段内多行不受 gap 影响：段A 2 行(宽10) + 3 空 + 段B
+        let l2 = wrap_text("一二三四五六七八九十甲乙\n\n段B", 10, 3);
+        assert_eq!(l2.len(), 2 + 3 + 1 + 3);
     }
 
     #[test]
@@ -2785,11 +2812,11 @@ mod tests {
     #[test]
     fn wrap_chinese_by_width() {
         // 宽度下限 20：宽 10 被抬到 20 列；段首缩进 4 半角 → 4+8*2=20 列
-        let lines = wrap_text("一二三四五六七八九十", 10);
+        let lines = wrap_text("一二三四五六七八九十", 10, 1);
         assert_eq!(lines[0].to_string(), "    一二三四五六七八");
         assert_eq!(lines[1].to_string(), "九十");
         // 真实宽 24：首行 4 缩进+10 字=24；续行 12 字；30 字 = 10+12+8 + 段尾空行
-        let lines = wrap_text(&"一".repeat(30), 24);
+        let lines = wrap_text(&"一".repeat(30), 24, 1);
         assert_eq!(lines.len(), 4);
         assert_eq!(lines[0].to_string(), format!("    {}", "一".repeat(10)));
         assert_eq!(lines[1].to_string(), "一".repeat(12));
@@ -2801,20 +2828,20 @@ mod tests {
     #[test]
     fn wrap_merges_consecutive_blank_lines() {
         // 4 连换行：段间恰 1 空行（末段段尾空行是设计）
-        let lines = wrap_text("段A\n\n\n\n段B", 40);
+        let lines = wrap_text("段A\n\n\n\n段B", 40, 1);
         assert_eq!(lines.len(), 4, "段A+1空行+段B+段尾: {:?}", lines);
         assert_eq!(lines[0].to_string(), "    段A");
         assert_eq!(lines[1].to_string(), "");
         assert_eq!(lines[2].to_string(), "    段B");
         assert_eq!(lines[3].to_string(), "");
         // 单空行段间保持 1 行
-        let lines = wrap_text("段A\n\n段B", 40);
+        let lines = wrap_text("段A\n\n段B", 40, 1);
         assert_eq!(lines.len(), 4);
         // 段尾多空行合并为 1（页尾 tail_blank 由渲染另加）
-        let lines = wrap_text("段A\n\n\n", 40);
+        let lines = wrap_text("段A\n\n\n", 40, 1);
         assert_eq!(lines.len(), 2, "段A+1空行: {:?}", lines);
         // 2 空段（3 连换行）也收口
-        let lines = wrap_text("段A\n\n\n段B", 40);
+        let lines = wrap_text("段A\n\n\n段B", 40, 1);
         assert_eq!(lines.len(), 4);
         assert_eq!(lines[1].to_string(), "");
     }
@@ -2906,7 +2933,7 @@ mod tests {
             },
         ];
         let mut rd = Reader::new("书名".into(), chs);
-        rd.lines = wrap_text("正文测试内容", 40);
+        rd.lines = wrap_text("正文测试内容", 40, 1);
         let mut term = Terminal::new(TestBackend::new(80, 24)).unwrap();
         fn grab(term: &mut Terminal<TestBackend>, rd: &Reader) -> String {
             term.draw(|f| draw(f, rd)).unwrap();
