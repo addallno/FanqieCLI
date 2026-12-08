@@ -62,6 +62,7 @@ enum Focus {
 
 /// TUI 状态。
 /// 33b（m1110/m1223）：TTS 播放态——上栏状态、双 cursor 音频侧。
+#[derive(Clone)]
 pub struct TtsPlay {
     /// 段索引（0-based，与 paras 段对齐）
     pub para: usize,
@@ -136,15 +137,23 @@ impl TtsPlay {
     /// 上栏后缀（与下栏状态栏对称位）：`▶ 01:23/05:00 段3/106`；暂停=`⏸`。
     fn title_suffix(&self) -> String {
         let icon = if self.paused { "⏸" } else { "▶" };
+        // 末段 dur=None→u64::MAX（mpv 播到尾），显示 ∞ 而非溢出乱值（m1393）
+        let dur = if self.dur_ms == u64::MAX {
+            "∞".to_string()
+        } else {
+            fmt_ms(self.dur_ms)
+        };
         format!(
-            "  {icon} {}/{} 段{}/{}",
+            "  {icon} {}/{dur} 段{}/{}",
             fmt_ms(self.pos_ms),
-            fmt_ms(self.dur_ms),
             self.para + 1,
             self.total
         )
     }
 }
+
+/// TTS 预取槽：(speech 行, 音频目标 URL/本地, 真人/原书时长比 ratio)
+type TtsSlot = (Option<String>, Option<String>, f64);
 
 struct Reader {
     /// 12f：所属书 id（磁盘缓存分书目录用）
@@ -207,9 +216,11 @@ struct Reader {
     /// 切章预取缓存：item_id → 原始 HTML（111③ 提速：命中零网络，仅留 cur±3）
     chapter_cache: std::sync::Arc<std::sync::Mutex<std::collections::HashMap<String, String>>>,
     /// 33c-ii：TTS 槽（speech 行, 音频 URL）——reload 预取填充、TtsPlayFrom 消费
-    tts_slot: std::sync::Arc<std::sync::Mutex<(Option<String>, Option<String>)>>,
+    tts_slot: std::sync::Arc<std::sync::Mutex<TtsSlot>>,
     /// m1289：预取失败根因（toast 显示，槽空时给出真凶）
     tts_err: std::sync::Arc<std::sync::Mutex<Option<String>>>,
+    /// 竞态防护：prefetch 代数，晚完成的旧章 spawn 不得覆盖新章槽（34章播成33章根因）
+    tts_gen: std::sync::Arc<std::sync::atomic::AtomicU64>,
     /// 33c-ii：当前播放 mpv 子进程（暂停/续段/换章 kill）
     tts_child: Option<std::process::Child>,
     /// 132a 本地书源：Some=章文本所在本地目录（item_id=文件名），None=网络书
@@ -288,8 +299,9 @@ impl Reader {
             chapter_cache: std::sync::Arc::new(std::sync::Mutex::new(
                 std::collections::HashMap::new(),
             )),
-            tts_slot: std::sync::Arc::new(std::sync::Mutex::new((None, None))),
+            tts_slot: std::sync::Arc::new(std::sync::Mutex::new((None, None, 1.0))),
             tts_err: std::sync::Arc::new(std::sync::Mutex::new(None)),
+            tts_gen: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)),
             tts_child: None,
             local: None,
             local_mem: None,
@@ -1549,9 +1561,11 @@ fn tts_prefetch(rd: &Reader, api: &Client, cache_days: u32, tone: usize) {
     let chapter_title = rd.chs[rd.cur].title.clone();
     let client = api.reqwest_client.clone();
     let api2 = api.clone();
+    let my_gen = rd.tts_gen.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+    let gen = rd.tts_gen.clone();
     let slot = rd.tts_slot.clone();
     if let Ok(mut g) = slot.lock() {
-        *g = (None, None); // 清旧章数据，防误播
+        *g = (None, None, 1.0); // 清旧章数据，防误播
     }
     let slot2 = slot.clone();
     let err = rd.tts_err.clone();
@@ -1562,45 +1576,48 @@ fn tts_prefetch(rd: &Reader, api: &Client, cache_days: u32, tone: usize) {
     tokio::spawn(async move {
         // m1289② 音源优先级：真人讲书 → AI（edge 兜底后续）。
         // 当前书若为文字版，resolve 关联真人版（book_type=1 按收听量选），章按标题映射同章。
+        // m1289② 音源优先级：真人讲书 → AI（edge 兜底后续）。
+        // m1393② 轴音频分离：speech 恒用原书轴（与正文 paras 同源，12g 双轨
+        // rt2→rt1 自动）；真人只换音频，时间按真人/原书 tp 末句 end 比缩放（ratio）。
         let (mut sbook, mut sitem) = (book.clone(), item.clone());
+        let speech =
+            crate::audio::fetch_timepoint(&client, &book, &item, tone, &content, &heading).await;
+        let ai_end = speech.as_deref().and_then(crate::audio::speech_last_ms);
+        let mut ratio = 1.0f64;
+        let mut ra = api2.fetch_audio(&book, &item, tone).await; // 原书音频（回退基准）
         if let Ok(real) = api2.resolve_audio_book(&book, true, false).await {
             if real != book {
-                if let Ok(chs) = api2.fetch_catalog(&real).await {
+                let mapped = api2.fetch_catalog(&real).await.ok().and_then(|chs| {
                     let want = norm_ch_title(&chapter_title);
-                    if let Some(rc) = chs.iter().find(|c| norm_ch_title(&c.title) == want) {
+                    chs.into_iter().find(|c| norm_ch_title(&c.title) == want)
+                });
+                if let Some(rc) = mapped {
+                    let real_ra = api2.fetch_audio(&real, &rc.item_id, tone).await;
+                    if real_ra.is_ok() && speech.is_some() {
+                        let real_sp = crate::audio::fetch_timepoint(
+                            &client,
+                            &real,
+                            &rc.item_id,
+                            tone,
+                            &content,
+                            &heading,
+                        )
+                        .await;
+                        if let (Some(re), Some(ae)) = (
+                            real_sp.as_deref().and_then(crate::audio::speech_last_ms),
+                            ai_end,
+                        ) {
+                            if ae > 0 {
+                                ratio = re as f64 / ae as f64;
+                            }
+                        }
                         sbook = real;
                         sitem = rc.item_id.clone();
+                        ra = real_ra;
                     }
                 }
             }
         }
-        // 真人源需轴+音频双通才锁定，否则回退原书（AI 路径）——优先级链语义
-        let fetch_pair = |sb: &str, si: &str| {
-            let c = client.clone();
-            let b = sb.to_string();
-            let it = si.to_string();
-            let co = content.clone();
-            let h = heading.clone();
-            let a2 = api2.clone();
-            let tn = tone;
-            async move {
-                let sp = crate::audio::fetch_timepoint(&c, &b, &it, tn, &co, &h).await;
-                let ra = a2.fetch_audio(&b, &it, tn).await;
-                (sp, ra)
-            }
-        };
-        let (speech, ra) = if sbook != book {
-            let (sp, r) = fetch_pair(&sbook, &sitem).await;
-            if r.is_ok() && sp.is_some() {
-                (sp, r)
-            } else {
-                sbook = book.clone();
-                sitem = item.clone();
-                fetch_pair(&sbook, &sitem).await
-            }
-        } else {
-            fetch_pair(&sbook, &sitem).await
-        };
         // m1279③：fetch_audio 返回 (url, key_hex)，key 非空=CENC 加密流，mpv 直播=泥石流噪声
         // → 必须下载+解密落盘后播本地（m1110 缓存即此路径）；key 空（legacy 未加密）可流式。
         let mut root_cause = String::new();
@@ -1690,14 +1707,18 @@ fn tts_prefetch(rd: &Reader, api: &Client, cache_days: u32, tone: usize) {
                 } else {
                     format!("{root_cause}; {e}")
                 };
-                if let Ok(mut g) = err2.lock() {
-                    *g = Some(merged);
+                if gen.load(std::sync::atomic::Ordering::SeqCst) == my_gen {
+                    if let Ok(mut g) = err2.lock() {
+                        *g = Some(merged);
+                    }
                 }
                 (speech, None)
             }
         };
-        if let Ok(mut g) = slot2.lock() {
-            *g = (speech, url);
+        if gen.load(std::sync::atomic::Ordering::SeqCst) == my_gen {
+            if let Ok(mut g) = slot2.lock() {
+                *g = (speech, url, ratio);
+            }
         }
     });
 }
@@ -1724,11 +1745,11 @@ fn kill_tts_child(rd: &mut Reader) {
 /// 33c-ii：从 para 段 start_off_ms 偏移启动 mpv 段播（TtsPlayFrom=0、暂停继续=已播偏移）。
 /// 槽未就绪/无段轴/无 mpv → false。
 fn tts_start_segment(rd: &mut Reader, para: usize, start_off_ms: u64) -> Result<(), String> {
-    let (speech, url) = {
+    let (speech, url, ratio) = {
         let Ok(g) = rd.tts_slot.lock() else {
             return Err("slot locked".into());
         };
-        (g.0.clone(), g.1.clone())
+        (g.0.clone(), g.1.clone(), g.2)
     };
     let (Some(speech), Some(url)) = (speech, url) else {
         // m1289：给出根因（fetch_audio/下载/解密/timepoint 无轴），不再一句吞
@@ -1740,7 +1761,9 @@ fn tts_start_segment(rd: &mut Reader, para: usize, start_off_ms: u64) -> Result<
             .unwrap_or_else(|| "预取中（下载/解密音频），稍候再按 t".into());
         return Err(e);
     };
-    let Some((seg_start, seg_end)) = crate::audio::para_time_span(&speech, para) else {
+    // m1393② 差1校正：rd.paras[0]=章节标题行，speech sp=0=正文首段——para 与 sp 恒差 1
+    let Some((seg_start, seg_end)) = crate::audio::para_time_span(&speech, para.saturating_sub(1))
+    else {
         return Err("no axis for para (title/none)".into());
     };
     let Some(p) = rd.paras.get(para) else {
@@ -1751,7 +1774,10 @@ fn tts_start_segment(rd: &mut Reader, para: usize, start_off_ms: u64) -> Result<
         let _ = c.wait(); // 收割防僵尸
     }
     // 末段 end=None=播到音频尾（mpv 不传 --end）
-    let abs_start = seg_start.saturating_add(start_off_ms);
+    // m1393②：轴=原书时间、音频=真人——按 ratio 缩放（纯真人/回退 AI 时 1.0）
+    let scale = |ms: u64| (ms as f64 * ratio).round() as u64;
+    let abs_start = scale(seg_start.saturating_add(start_off_ms));
+    let seg_end = seg_end.map(scale);
     let abs_start = match seg_end {
         Some(e) => abs_start.min(e),
         None => abs_start,
@@ -4806,6 +4832,10 @@ mod tts_title_tests {
             follow: false,
         };
         assert_eq!(t.title_suffix(), "  ▶ 01:23/05:00 段3/106");
+        // 末段 dur=u64::MAX → ∞（m1393 显示溢出修复）
+        let mut t2 = t.clone();
+        t2.dur_ms = u64::MAX;
+        assert!(t2.title_suffix().contains("/∞ 段"));
         let p = TtsPlay { paused: true, ..t };
         assert!(p.title_suffix().starts_with("  ⏸ "));
         assert_eq!(fmt_ms(0), "00:00");

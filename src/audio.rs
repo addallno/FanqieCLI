@@ -987,7 +987,7 @@ pub async fn fetch_timepoint(
 /// 正文分段（para=服务端 `<p idx>` 索引）双形态：
 /// ① HTML strip 源（core_content）：段界 `\n\n`（空 `<p></p>` 的空段滤除后与 idx 对齐）；
 /// ② 纯文本源（legacy/batch，单 `\n` 分段且首行=章节标题）：跳过标题行（=10000 段）后按行对齐。
-fn split_paras<'a>(content: &'a str, heading: &str) -> Vec<&'a str> {
+pub(crate) fn split_paras<'a>(content: &'a str, heading: &str) -> Vec<&'a str> {
     if content.contains("\n\n") {
         content.split("\n\n").filter(|s| !s.is_empty()).collect()
     } else {
@@ -1062,6 +1062,18 @@ fn cut_sentence(paras: &[&str], sp: usize, so: usize, ep: usize, eo: usize) -> O
 /// 返回 (首覆盖句 start, 段末=下一非覆盖句 start)；末段无后继 → end=None
 /// （上层 fallback 音频总长）。10000 标题段因 sp=10000>para 不参与。
 #[allow(dead_code)] // 33a 打底：33b 播放桩接线后移除
+/// speech 行尾最大 start ms（`[ms,0]<ms,sp,ep>text`）——真人/原书 tp 末句 end 比例用。
+pub(crate) fn speech_last_ms(s: &str) -> Option<u64> {
+    s.lines()
+        .filter_map(|l| {
+            let a = l.find('<')?;
+            let inner = &l[a + 1..];
+            let b = inner.find('>')?;
+            inner[..b].split(',').next()?.parse::<u64>().ok()
+        })
+        .max()
+}
+
 pub(crate) fn para_time_span(speech: &str, para: usize) -> Option<(u64, Option<u64>)> {
     let mut seq: Vec<(u64, usize, usize)> = Vec::new();
     for line in speech.lines() {
@@ -1481,6 +1493,15 @@ fn run_edge_tts(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// m1393②：speech 行尾最大 start ms（真人/原书 tp 末句 end 比例）。
+    #[test]
+    fn speech_last_ms_takes_max_start() {
+        let sp = "[100,0]<100,0,0>a\n[5000,0]<5000,3,4>b\n[3000,0]<3000,5,5>c";
+        assert_eq!(speech_last_ms(sp), Some(5000));
+        assert_eq!(speech_last_ms(""), None);
+        assert_eq!(speech_last_ms("garbage"), None);
+    }
 
     /// 134r：真实时长 → 按字数比例铺满；末行时间 ≈ duration、单调递增。
     #[test]
