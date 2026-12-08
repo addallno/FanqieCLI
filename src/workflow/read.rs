@@ -208,6 +208,8 @@ struct Reader {
     chapter_cache: std::sync::Arc<std::sync::Mutex<std::collections::HashMap<String, String>>>,
     /// 33c-ii：TTS 槽（speech 行, 音频 URL）——reload 预取填充、TtsPlayFrom 消费
     tts_slot: std::sync::Arc<std::sync::Mutex<(Option<String>, Option<String>)>>,
+    /// m1289：预取失败根因（toast 显示，槽空时给出真凶）
+    tts_err: std::sync::Arc<std::sync::Mutex<Option<String>>>,
     /// 33c-ii：当前播放 mpv 子进程（暂停/续段/换章 kill）
     tts_child: Option<std::process::Child>,
     /// 132a 本地书源：Some=章文本所在本地目录（item_id=文件名），None=网络书
@@ -287,6 +289,7 @@ impl Reader {
                 std::collections::HashMap::new(),
             )),
             tts_slot: std::sync::Arc::new(std::sync::Mutex::new((None, None))),
+            tts_err: std::sync::Arc::new(std::sync::Mutex::new(None)),
             tts_child: None,
             local: None,
             local_mem: None,
@@ -1529,22 +1532,37 @@ fn tts_prefetch(rd: &Reader, api: &Client, cache_days: u32, tone: usize) {
         *g = (None, None); // 清旧章数据，防误播
     }
     let slot2 = slot.clone();
+    let err = rd.tts_err.clone();
+    if let Ok(mut g) = err.lock() {
+        *g = None;
+    }
+    let err2 = err.clone();
     tokio::spawn(async move {
         let speech =
             crate::audio::fetch_timepoint(&client, &book, &item, tone, &content, &heading).await;
         // m1279③：fetch_audio 返回 (url, key_hex)，key 非空=CENC 加密流，mpv 直播=泥石流噪声
         // → 必须下载+解密落盘后播本地（m1110 缓存即此路径）；key 空（legacy 未加密）可流式。
-        let (audio_url, key_hex) = api2
-            .fetch_audio(&book, &item, tone)
-            .await
-            .unwrap_or((String::new(), String::new()));
+        let mut root_cause = String::new();
+        let (audio_url, key_hex) = match api2.fetch_audio(&book, &item, tone).await {
+            Ok(p) => p,
+            Err(e) => {
+                root_cause = format!("fetch_audio: {e}");
+                (String::new(), String::new())
+            }
+        };
+        if speech.is_none() && root_cause.is_empty() {
+            root_cause = "timepoint 无轴(rt1/rt2 全败)".into();
+        } else if speech.is_none() {
+            root_cause = format!("{root_cause}; timepoint 无轴");
+        }
         let url = {
             let u = audio_url.clone();
             let k = key_hex.clone();
+            let rc = root_cause.clone(); // move closure 吃外层，先复制
             let book2 = book.clone();
             let item2 = item.clone();
             let days = cache_days;
-            tokio::task::spawn_blocking(move || -> Option<String> {
+            tokio::task::spawn_blocking(move || -> Result<String, String> {
                 let dir = crate::config::book_cache_file(&book2, "aud");
                 // m1110 按时间清旧：超 cache_days 的缓存删（0=不清理）
                 if days > 0 {
@@ -1567,34 +1585,55 @@ fn tts_prefetch(rd: &Reader, api: &Client, cache_days: u32, tone: usize) {
                         .is_ok_and(|m| m.len() > 0)
                         .then(|| p.to_string_lossy().into_owned())
                 }) {
-                    return Some(hit);
+                    return Ok(hit);
                 }
                 if u.is_empty() {
-                    return None; // fetch_audio 失败
+                    return Err(if rc.is_empty() {
+                        "audio url empty".into()
+                    } else {
+                        rc.clone()
+                    });
                 }
                 let _ = std::fs::create_dir_all(&dir);
                 let tmp = dir.join(format!("{item2}.tmp"));
-                if crate::audio::download_file(&u, &tmp, false).is_err() {
+                if let Err(de) = crate::audio::download_file(&u, &tmp, false) {
                     let _ = std::fs::remove_file(&tmp);
                     // 下载失败：未加密可退流式 URL；加密退 URL=噪声→不播
-                    return if k.is_empty() { Some(u) } else { None };
+                    return if k.is_empty() {
+                        Ok(u)
+                    } else {
+                        Err(format!("download: {de}"))
+                    };
                 }
                 if !k.is_empty() {
                     // m1279③：CENC 解密；失败=不播（绝不回退加密流）
-                    if crate::audio::decrypt_audio_file(&tmp, &k).is_err() {
+                    if let Err(ee) = crate::audio::decrypt_audio_file(&tmp, &k) {
                         let _ = std::fs::remove_file(&tmp);
-                        return None;
+                        return Err(format!("decrypt: {ee}"));
                     }
                 }
                 let _ = crate::audio::fix_opus_box(&tmp);
                 let ext = crate::audio::detect_audio_ext(&tmp);
                 let dst = dir.join(format!("{item2}{ext}"));
                 let _ = std::fs::rename(&tmp, &dst);
-                Some(dst.to_string_lossy().into_owned())
+                Ok(dst.to_string_lossy().into_owned())
             })
             .await
-            .ok()
-            .flatten()
+            .unwrap_or(Err("spawn failed".into()))
+        };
+        let (speech, url) = match url {
+            Ok(t) => (speech, Some(t)),
+            Err(e) => {
+                let merged = if root_cause.is_empty() || e == root_cause {
+                    e
+                } else {
+                    format!("{root_cause}; {e}")
+                };
+                if let Ok(mut g) = err2.lock() {
+                    *g = Some(merged);
+                }
+                (speech, None)
+            }
         };
         if let Ok(mut g) = slot2.lock() {
             *g = (speech, url);
@@ -1623,21 +1662,28 @@ fn kill_tts_child(rd: &mut Reader) {
 }
 /// 33c-ii：从 para 段 start_off_ms 偏移启动 mpv 段播（TtsPlayFrom=0、暂停继续=已播偏移）。
 /// 槽未就绪/无段轴/无 mpv → false。
-fn tts_start_segment(rd: &mut Reader, para: usize, start_off_ms: u64) -> Result<(), &'static str> {
+fn tts_start_segment(rd: &mut Reader, para: usize, start_off_ms: u64) -> Result<(), String> {
     let (speech, url) = {
         let Ok(g) = rd.tts_slot.lock() else {
-            return Err("slot locked");
+            return Err("slot locked".into());
         };
         (g.0.clone(), g.1.clone())
     };
     let (Some(speech), Some(url)) = (speech, url) else {
-        return Err("slot empty (prefetch pending/failed)");
+        // m1289：给出根因（fetch_audio/下载/解密/timepoint 无轴），不再一句吞
+        let e = rd
+            .tts_err
+            .lock()
+            .ok()
+            .and_then(|g| g.clone())
+            .unwrap_or_else(|| "prefetch pending".into());
+        return Err(e);
     };
     let Some((seg_start, seg_end)) = crate::audio::para_time_span(&speech, para) else {
-        return Err("no axis for para (title/none)");
+        return Err("no axis for para (title/none)".into());
     };
     let Some(p) = rd.paras.get(para) else {
-        return Err("para oob");
+        return Err("para oob".into());
     };
     if let Some(c) = rd.tts_child.as_mut() {
         let _ = c.kill();
@@ -1663,7 +1709,7 @@ fn tts_start_segment(rd: &mut Reader, para: usize, start_off_ms: u64) -> Result<
         .stderr(std::process::Stdio::null())
         .spawn()
     else {
-        return Err("mpv spawn failed");
+        return Err("mpv spawn failed".into());
     };
     rd.tts_child = Some(child);
     rd.tts = Some(TtsPlay {

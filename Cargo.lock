@@ -712,7 +712,7 @@ dependencies = [
 
 [[package]]
 name = "fq"
-version = "0.48.25"
+version = "0.48.26"
 dependencies = [
  "base64 0.22.1",
  "clap",
