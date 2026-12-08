@@ -1520,11 +1520,33 @@ fn prefetch_neighbors(rd: &Reader, api: &Client) {
 
 /// 33c-ii：预取本章 TTS 槽（speech 行+音频 URL），后台一次填两件。
 /// tone 打底=1（TTS 轨）；本地书源不走此（无 timepoint）。
+/// m1289② 章标题归一化：去前导序号（`001.`/`001集 `/`第1章 ` 形态）供文字↔真人版映射。
+fn norm_ch_title(t: &str) -> String {
+    let t = t.trim();
+    let t = t.strip_prefix('第').unwrap_or(t); // 第3章 …
+    let n = t.bytes().take_while(|b| b.is_ascii_digit()).count();
+    if n == 0 {
+        return t.to_string();
+    }
+    let after = &t[n..];
+    let after = after
+        .strip_prefix('.')
+        .or_else(|| after.strip_prefix('集'))
+        .or_else(|| after.strip_prefix('章'))
+        .or_else(|| after.strip_prefix('话'))
+        .map(|s| s.trim_start());
+    match after {
+        Some(s) if !s.is_empty() => s.to_string(),
+        _ => t.to_string(),
+    }
+}
+
 fn tts_prefetch(rd: &Reader, api: &Client, cache_days: u32, tone: usize) {
     let book = rd.book_id.clone();
     let item = rd.chs[rd.cur].item_id.clone();
     let content = rd.raw.clone();
     let heading = crate::util::chapter_heading(&rd.chs[rd.cur]);
+    let chapter_title = rd.chs[rd.cur].title.clone();
     let client = api.reqwest_client.clone();
     let api2 = api.clone();
     let slot = rd.tts_slot.clone();
@@ -1538,12 +1560,51 @@ fn tts_prefetch(rd: &Reader, api: &Client, cache_days: u32, tone: usize) {
     }
     let err2 = err.clone();
     tokio::spawn(async move {
-        let speech =
-            crate::audio::fetch_timepoint(&client, &book, &item, tone, &content, &heading).await;
+        // m1289② 音源优先级：真人讲书 → AI（edge 兜底后续）。
+        // 当前书若为文字版，resolve 关联真人版（book_type=1 按收听量选），章按标题映射同章。
+        let (mut sbook, mut sitem) = (book.clone(), item.clone());
+        if let Ok(real) = api2.resolve_audio_book(&book, true, false).await {
+            if real != book {
+                if let Ok(chs) = api2.fetch_catalog(&real).await {
+                    let want = norm_ch_title(&chapter_title);
+                    if let Some(rc) = chs.iter().find(|c| norm_ch_title(&c.title) == want) {
+                        sbook = real;
+                        sitem = rc.item_id.clone();
+                    }
+                }
+            }
+        }
+        // 真人源需轴+音频双通才锁定，否则回退原书（AI 路径）——优先级链语义
+        let fetch_pair = |sb: &str, si: &str| {
+            let c = client.clone();
+            let b = sb.to_string();
+            let it = si.to_string();
+            let co = content.clone();
+            let h = heading.clone();
+            let a2 = api2.clone();
+            let tn = tone;
+            async move {
+                let sp = crate::audio::fetch_timepoint(&c, &b, &it, tn, &co, &h).await;
+                let ra = a2.fetch_audio(&b, &it, tn).await;
+                (sp, ra)
+            }
+        };
+        let (speech, ra) = if sbook != book {
+            let (sp, r) = fetch_pair(&sbook, &sitem).await;
+            if r.is_ok() && sp.is_some() {
+                (sp, r)
+            } else {
+                sbook = book.clone();
+                sitem = item.clone();
+                fetch_pair(&sbook, &sitem).await
+            }
+        } else {
+            fetch_pair(&sbook, &sitem).await
+        };
         // m1279③：fetch_audio 返回 (url, key_hex)，key 非空=CENC 加密流，mpv 直播=泥石流噪声
         // → 必须下载+解密落盘后播本地（m1110 缓存即此路径）；key 空（legacy 未加密）可流式。
         let mut root_cause = String::new();
-        let (audio_url, key_hex) = match api2.fetch_audio(&book, &item, tone).await {
+        let (audio_url, key_hex) = match ra {
             Ok(p) => p,
             Err(e) => {
                 root_cause = format!("fetch_audio: {e}");
@@ -1559,8 +1620,8 @@ fn tts_prefetch(rd: &Reader, api: &Client, cache_days: u32, tone: usize) {
             let u = audio_url.clone();
             let k = key_hex.clone();
             let rc = root_cause.clone(); // move closure 吃外层，先复制
-            let book2 = book.clone();
-            let item2 = item.clone();
+            let book2 = sbook.clone();
+            let item2 = sitem.clone();
             let days = cache_days;
             tokio::task::spawn_blocking(move || -> Result<String, String> {
                 let dir = crate::config::book_cache_file(&book2, "aud");
@@ -1676,7 +1737,7 @@ fn tts_start_segment(rd: &mut Reader, para: usize, start_off_ms: u64) -> Result<
             .lock()
             .ok()
             .and_then(|g| g.clone())
-            .unwrap_or_else(|| "prefetch pending".into());
+            .unwrap_or_else(|| "预取中（下载/解密音频），稍候再按 t".into());
         return Err(e);
     };
     let Some((seg_start, seg_end)) = crate::audio::para_time_span(&speech, para) else {
@@ -4720,6 +4781,16 @@ mod tts_title_tests {
         // 倍速 2.0：一次 tick pos += 150×2=300（m1279④）
         tts_tick(&mut rd, 24);
         assert_eq!(rd.tts.as_ref().unwrap().pos_ms, 300);
+    }
+
+    /// m1289② 章标题归一化：文字版 001. ↔ 真人版 001集 互配。
+    #[test]
+    fn norm_ch_title_strips_serial_prefix() {
+        assert_eq!(norm_ch_title("001.啊，我干的？"), "啊，我干的？");
+        assert_eq!(norm_ch_title("001集 啊，我干的？"), "啊，我干的？");
+        assert_eq!(norm_ch_title("第3章 白吃白喝"), "白吃白喝");
+        assert_eq!(norm_ch_title("啊，我干的？"), "啊，我干的？"); // 无序号原样
+        assert_eq!(norm_ch_title("3号特工"), "3号特工"); // 数字无分隔=非序号
     }
 
     #[test]
