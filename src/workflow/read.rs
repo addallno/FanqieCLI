@@ -2764,9 +2764,8 @@ fn truncate_width(s: &str, max_w: usize) -> String {
 fn frame_status_line(rd: &Reader, width: u16) -> Line<'static> {
     let (b, fill, p) = frame_status_fit(rd, width);
     Line::from(vec![
-        Span::raw(" "),                        // 115② 左边距 1 空格
-        Span::styled(b, rd.status_book_style), // 115④ config 高亮（默认高亮块）
-        Span::raw(" "),                        // 115② 书名右 1 空格
+        // m1411：书名两旁空格并入高亮块（与上框 ` {章名} ` 结构对齐，空格也有色）
+        Span::styled(format!(" {b} "), rd.status_book_style), // 115④ config 高亮（默认高亮块）
         Span::styled(fill, util::fg_t(rd.theme.border)),
         Span::raw(" "),                               // 填充与进度间 1 空格
         Span::styled(p, util::fg_t(rd.theme.status)), // 115③ `---- 进度 ----` v0.41.0 样式挪右
@@ -3658,23 +3657,25 @@ mod tests {
         rd.status_book_style = crate::util::parse_style_spec("#5f87ff,reverse");
         let line = frame_status_line(&rd, 60);
         let first = line.spans.first().expect("应有首 span");
-        assert_eq!(first.content.as_ref(), " ", "115② 左边距 1 空格");
-        // 书名 span 应带 reverse 高亮（bg=5f87ff）
-        let book = &line.spans[1];
+        // m1411：书名两旁空格并入高亮块（与上框 ` {章名} ` 对齐）
         assert_eq!(
-            book.style.bg,
-            Some(ratatui::style::Color::Rgb(0x5f, 0x87, 0xff)),
-            "书名应高亮块（bg）"
+            first.content.as_ref(),
+            " 测试书名 ",
+            "m1411 书名块含两旁空格"
         );
-        // 115② 书名右 1 空格、③ 进度带 ---- 装饰、⑥① 尾 1 空格、结构=7 span
-        assert_eq!(line.spans[2].content.as_ref(), " ", "书名右 1 空格");
-        assert_eq!(line.spans.len(), 7, "115⑥ 结构应 7 span（含尾空格）");
         assert_eq!(
-            line.spans[6].content.as_ref(),
+            first.style.bg,
+            Some(ratatui::style::Color::Rgb(0x5f, 0x87, 0xff)),
+            "书名块应高亮（bg）"
+        );
+        // ③ 进度带 ---- 装饰、⑥① 尾 1 空格、结构=5 span（原 7→书名两旁空格并入）
+        assert_eq!(line.spans.len(), 5, "m1411 结构应 5 span");
+        assert_eq!(
+            line.spans[4].content.as_ref(),
             " ",
             "115⑥① 进度右 1 空格（贴 ┘ 前）"
         );
-        let p = line.spans[5].content.as_ref();
+        let p = line.spans[3].content.as_ref();
         assert!(
             p.starts_with("---- ") && p.ends_with(" ----"),
             "进度应 ---- 装饰: {p}"
@@ -3741,7 +3742,7 @@ mod tests {
         rebuild_paras(&mut rd);
         let l = frame_status_line(&rd, 60);
         let d = dim_line(l);
-        assert!(d.spans.len() >= 6, "132p 结构不丢 span: {}", d.spans.len());
+        assert!(d.spans.len() >= 5, "132p 结构不丢 span: {}", d.spans.len());
         for (i, s) in d.spans.iter().enumerate() {
             assert!(
                 s.style.add_modifier.contains(ratatui::style::Modifier::DIM),
