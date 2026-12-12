@@ -13,7 +13,7 @@ mod types;
 mod util;
 mod workflow;
 
-use crate::util::{CYAN, DIM, GREEN, RED, RST, TITLE, YELLOW};
+use crate::util::{CYAN, DIM, GREEN, RED, RST};
 use clap::{CommandFactory, FromArgMatches, Parser, Subcommand};
 use std::path::Path;
 use types::Config;
@@ -728,7 +728,7 @@ fn render_flag(sub: &str, flag: &str, d: &FlagDoc) {
     } else {
         flag.to_string()
     };
-    crate::emit_line(&format!("  {CYAN}{usage}{RST}  {YELLOW}{}{RST}", d.brief));
+    crate::emit_line(&format!("  {usage}  {}", d.brief));
     let path = match sub {
         "book" | "audio" | "update" | "tts" => format!("fetch {sub}"),
         _ => sub.to_string(),
@@ -874,7 +874,7 @@ fn emit_rows(rows: &[(String, String)]) {
         + 2;
     for (left, help) in rows {
         let pad = width.saturating_sub(left.chars().count());
-        crate::emit_line(&format!("{CYAN}{left}{RST}{}{help}", " ".repeat(pad)));
+        crate::emit_line(&format!("{left}{}{help}", " ".repeat(pad)));
     }
 }
 
@@ -894,7 +894,7 @@ fn render_options(cmd: &clap::Command) {
     if rows.iter().all(|(l, _)| !l.contains("--help")) {
         rows.push(("  -h, --help ".to_string(), "查看帮助".to_string()));
     }
-    crate::emit_line(&format!("{TITLE}Option(s):{RST}"));
+    crate::emit_line("Option(s):");
     emit_rows(&rows);
 }
 
@@ -920,7 +920,7 @@ fn render_pos_args(cmd: &clap::Command) {
     if rows.is_empty() {
         return;
     }
-    crate::emit_line(&format!("{TITLE}Arguments:{RST}"));
+    crate::emit_line("Arguments:");
     emit_rows(&rows);
 }
 
@@ -933,7 +933,7 @@ fn render_commands(cmd: &clap::Command) {
     if subs.is_empty() {
         return;
     }
-    crate::emit_line(&format!("{TITLE}Subcommand(s):{RST}"));
+    crate::emit_line("Subcommand(s):");
     let width = subs
         .iter()
         .map(|s| s.get_name().chars().count())
@@ -945,7 +945,7 @@ fn render_commands(cmd: &clap::Command) {
         let first = about.lines().next().unwrap_or("").trim();
         let name = s.get_name();
         let pad = width.saturating_sub(name.chars().count());
-        crate::emit_line(&format!("  {CYAN}{name}{RST}{}{first}", " ".repeat(pad)));
+        crate::emit_line(&format!("  {name}{}{first}", " ".repeat(pad)));
     }
 }
 
@@ -954,14 +954,14 @@ fn render_sub_help(path: &[String], examples: bool) {
     // help 子命令自身：clap 内置 help 不在 find_subcommand 注册表，手写渲染。
     if path.len() == 1 && path[0] == "help" {
         // m275：顶部不重复父级简短描述
-        crate::emit_line(&format!("{TITLE}Usage:{RST} fq help [subcommands]"));
+        crate::emit_line("Usage: fq help [subcommands]");
         crate::emit_line("");
-        crate::emit_line(&format!("{TITLE}Arguments:{RST}"));
+        crate::emit_line("Arguments:");
         crate::emit_line("  subcommands   显示关于该命令及其选项的帮助");
         crate::emit_line("");
         render_commands(&Cli::command());
         crate::emit_line("");
-        crate::emit_line(&format!("{TITLE}Option(s):{RST}"));
+        crate::emit_line("Option(s):");
         crate::emit_line("  -h, --help   查看帮助");
         let tail = help_tail_text("help", examples);
         if !tail.is_empty() {
@@ -1001,7 +1001,7 @@ fn render_sub_help(path: &[String], examples: bool) {
         crate::emit_line("");
     }
     let usage = crate::helpfile::usage_of(&cmd, &path.join(" "));
-    crate::emit_line(&format!("{TITLE}Usage:{RST} {usage}"));
+    crate::emit_line(&format!("Usage: {usage}"));
     crate::emit_line("");
     let pos: Vec<&clap::Arg> = cmd.get_positionals().filter(|a| !a.is_hide_set()).collect();
     if !pos.is_empty() {
@@ -1071,36 +1071,30 @@ pub(crate) fn cli_command() -> clap::Command {
 }
 
 /// clap help 段落标题（Usage/Arguments/Options/Commands）统一加粗 + 下划线。
+/// m1403③：help 全量去彩（用户：shelf 帮助不要彩色）——clap 默认样式（无 BOLD/下划线）。
 fn with_help_styles(cmd: clap::Command) -> clap::Command {
-    use clap::builder::styling::{Effects, Style, Styles};
-    let hdr = Style::new().effects(Effects::BOLD | Effects::UNDERLINE);
-    let style = Styles::default().header(hdr).usage(hdr);
-    cmd.styles(style).mut_subcommands(with_help_styles)
+    cmd.mut_subcommands(with_help_styles)
 }
 
 /// 手写顶层 help：子命令按分类顺序平铺（不显示分组标题）+ Options（优先级尾行 m0117 移除）。
 fn render_top_help() {
     let cmd = Cli::command();
-    crate::emit_line(&format!("{CYAN}fq{RST} — 番茄小说下载器"));
+    crate::emit_line("fq — 番茄小说下载器");
     crate::emit_line("");
-    crate::emit_line(&format!("  {DIM}用法: fq <Subcommand(s)> [Option(s)]{RST}"));
+    crate::emit_line("  用法: fq <Subcommand(s)> [Option(s)]");
     crate::emit_line("");
-    crate::emit_line(&format!("{TITLE}Subcommand(s):{RST}"));
+    crate::emit_line("Subcommand(s):");
     // 分类只决定顺序，不再打印组名（用户：按顺序列出即可，看得出用途）
     for (_, subs) in TOP_GROUPS {
         for s in *subs {
             let pad = 9usize.saturating_sub(s.chars().count());
-            crate::emit_line(&format!(
-                "  {CYAN}{s}{RST}{}{}",
-                " ".repeat(pad),
-                sub_about(&cmd, s)
-            ));
+            crate::emit_line(&format!("  {s}{}{}", " ".repeat(pad), sub_about(&cmd, s)));
         }
     }
     crate::emit_line("");
-    crate::emit_line(&format!("{TITLE}Option(s):{RST}"));
+    crate::emit_line("Option(s):");
     for (flag, about) in TOP_OPTIONS {
-        crate::emit_line(&format!("  {CYAN}{flag}{RST}  {about}"));
+        crate::emit_line(&format!("  {flag}  {about}"));
     }
 }
 
@@ -1158,7 +1152,7 @@ fn help_tail_text(name: &str, examples: bool) -> String {
         }
         tail.push_str(ex);
     }
-    tail.replace("Examples:", &format!("{TITLE}Examples:{RST}"))
+    tail // m1403③ 去彩后原 replace 恒等，直接返回
 }
 
 /// 注入 help 底部（clap 路径）：配置对应段恒开；示例段受 `ui.help_examples` 控制（false 关闭）。

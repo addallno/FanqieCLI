@@ -69,6 +69,7 @@ pub fn mpv_segment_args(
     start_ms: u64,
     end_ms: Option<u64>,
     speed: f64,
+    volume: u32,
     target: &str,
 ) -> Vec<String> {
     let mut a = vec![
@@ -83,6 +84,8 @@ pub fn mpv_segment_args(
     if speed > 0.0 && (speed - 1.0).abs() > f64::EPSILON {
         a.push(format!("--speed={speed}"));
     }
+    // m1406⑥：音量（9/0 调整，段重启靠启动参数保持）
+    a.push(format!("--volume={volume}"));
     // IPC socket：暂停/恢复/停止（33c 键绑定用）
     a.push(format!("--input-ipc-server={}", ipc_socket_path()));
     a.push(target.to_string());
@@ -99,6 +102,17 @@ pub fn ipc_socket_path() -> String {
         .into_owned()
 }
 
+/// m1406⑥：经 IPC socket 改 mpv 运行时属性（speed/volume）。
+/// 连接失败=静默（mpv 未起/已退，段重启靠启动参数生效）。
+pub fn mpv_set_prop(prop: &str, val: f64) {
+    use std::io::Write as _;
+    let Ok(mut st) = std::os::unix::net::UnixStream::connect(ipc_socket_path()) else {
+        return;
+    };
+    let _ = st.set_write_timeout(Some(std::time::Duration::from_millis(200)));
+    let _ = writeln!(st, "{{\"command\":[\"set_property\",\"{prop}\",{val}]}}");
+}
+
 #[cfg(test)]
 mod seg_tests {
     use super::*;
@@ -106,20 +120,20 @@ mod seg_tests {
     /// m1279④：倍速才 push --speed（1.0 不带）。
     #[test]
     fn mpv_speed_arg_conditional() {
-        let a = mpv_segment_args(0, None, 1.5, "u");
+        let a = mpv_segment_args(0, None, 1.5, 100, "u");
         assert!(a.iter().any(|x| x == "--speed=1.5"), "{a:?}");
-        let b = mpv_segment_args(0, None, 1.0, "u");
+        let b = mpv_segment_args(0, None, 1.0, 100, "u");
         assert!(!b.iter().any(|x| x.starts_with("--speed")), "{b:?}");
     }
 
     #[test]
     fn mpv_args_segment_and_streaming() {
-        let a = mpv_segment_args(4_450, Some(21_560), 1.0, "https://x/y.ogg");
+        let a = mpv_segment_args(4_450, Some(21_560), 1.0, 100, "https://x/y.ogg");
         assert!(a.contains(&"--no-video".to_string()));
         assert!(a.contains(&"--start=4.450".to_string()));
         assert!(a.contains(&"--end=21.560".to_string()));
         assert!(a.last().unwrap() == "https://x/y.ogg"); // 流式 URL 直给=边拉边播
-        let b = mpv_segment_args(0, None, 1.0, "/cache/aud_1.ogg");
+        let b = mpv_segment_args(0, None, 1.0, 100, "/cache/aud_1.ogg");
         assert!(b.contains(&"--start=0.000".to_string()));
         assert!(!b.iter().any(|x| x.starts_with("--end="))); // 末段 end=None
         assert!(b.last().unwrap() == "/cache/aud_1.ogg");

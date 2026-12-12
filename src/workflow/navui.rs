@@ -195,6 +195,8 @@ pub enum Action {
     Home,
     End,
     Enter,
+    /// m1403④：→ 进预览 cursor（与 Enter 分离——Right 不再等于进详情）
+    Right,
     Back,
     Cancel,
     Help,
@@ -273,7 +275,8 @@ pub fn key_action(key: crossterm::event::KeyCode) -> Action {
         K::Char('k') | K::Up => Action::Up,
         K::Char('g') | K::Home => Action::Home,
         K::Char('G') | K::End => Action::End,
-        K::Char('l') | K::Right | K::Enter => Action::Enter,
+        K::Char('l') | K::Enter => Action::Enter,
+        K::Right => Action::Right, // m1403④：→ 进预览 cursor（Enter=进书/目录）
         K::Char('h') | K::Left | K::Backspace => Action::Back,
         K::Char('?') => Action::Help,
         K::Esc => Action::Close,
@@ -321,6 +324,8 @@ fn loop_with<S: NavSource>(
     let anim_frames = crate::Config::load().ui_anim_frames.min(12) as u32;
     // 32③：详情态三态栈——List（书列表）→ Detail（分节选择）→ Zen（节正文全屏）
     let mut mode = Mode::List;
+    let mut pv_focus = false; // m1403④：预览 cursor 焦点（右栏高亮，样式不变）
+    let mut pv_cursor = 0usize; // 预览高亮行
     let mut dsel = 0usize; // 详情分节选中
     let mut zen_sel = 0usize; // Zen 打开的节索引
     let mut zen_off = 0u16; // Zen 正文滚动行
@@ -353,7 +358,9 @@ fn loop_with<S: NavSource>(
             dsel = dsecs.len().saturating_sub(1);
         }
         let nv = match mode {
-            Mode::List => NavView::List,
+            Mode::List => NavView::List {
+                pv: if pv_focus { Some(pv_cursor) } else { None },
+            },
             Mode::Detail => NavView::Detail { secs: &dsecs, dsel },
             Mode::Zen => {
                 let (t, b) = dsecs
@@ -548,63 +555,90 @@ fn loop_with<S: NavSource>(
                 Action::Help => show_help = !show_help,
                 _ => {}
             },
-            Mode::List => match act {
-                Action::None => {}
-                Action::GotoRow(r) => cursor = r, // 134i：仅鼠标路径产生（键路径防御）
-                Action::ScrollView(d) => {
-                    apply_scroll(&mut offset, &mut cursor, d, view, entries.len())
-                }
-                Action::Up => cursor = cursor.saturating_sub(1),
-                Action::Down => {
-                    if !entries.is_empty() {
-                        cursor = (cursor + 1).min(entries.len() - 1);
-                    }
-                }
-                Action::Home => cursor = 0,
-                Action::End => cursor = entries.len().saturating_sub(1),
-                Action::Enter => match entries.get(cursor) {
-                    Some(Item::Dir(g)) => {
-                        path.push(g.clone());
-                        cursor = 0;
-                        offset = 0;
-                    }
-                    Some(leaf @ Item::Leaf { .. }) => {
-                        // 32③：可详情的条目（书）→ 进详情态；否则旧行为直接打开
-                        if src.detail_sections(&path, Some(leaf)).is_some() {
-                            mode = Mode::Detail;
-                            dsel = 0;
-                            zen_sel = 0;
-                            zen_off = 0;
-                        } else {
-                            let (name, value) = match leaf {
-                                Item::Leaf { name, value } => (name, value),
-                                _ => unreachable!(),
-                            };
-                            return Some(Item::Leaf {
-                                name: name.clone(),
-                                value: value.clone(),
-                            });
+            Mode::List => {
+                // m1403④：预览 cursor 焦点——jk 移高亮（预览样式不变）、Enter 进书、←/Esc 回列表
+                if pv_focus {
+                    let plen = preview_lines(&src.preview(&path, entries.get(cursor)), th).len();
+                    match act {
+                        Action::Down => {
+                            pv_cursor = (pv_cursor + 1).min(plen.saturating_sub(1));
                         }
+                        Action::Up => pv_cursor = pv_cursor.saturating_sub(1),
+                        Action::Home => pv_cursor = 0,
+                        Action::End => pv_cursor = plen.saturating_sub(1),
+                        Action::Enter => {
+                            // 进当前左侧选中项（预览=该条详情）
+                            if let Some(Item::Leaf { name, value }) = entries.get(cursor) {
+                                return Some(Item::Leaf {
+                                    name: name.clone(),
+                                    value: value.clone(),
+                                });
+                            }
+                            pv_focus = false;
+                        }
+                        Action::Back | Action::Cancel | Action::Close => pv_focus = false,
+                        Action::Help => show_help = !show_help,
+                        _ => {}
                     }
-                    None => {}
-                },
-                Action::Back => {
-                    if !path.is_empty() {
-                        path.pop();
-                        cursor = 0;
-                        offset = 0;
+                } else {
+                    match act {
+                        Action::None => {}
+                        Action::GotoRow(r) => cursor = r, // 134i：仅鼠标路径产生（键路径防御）
+                        Action::ScrollView(d) => {
+                            apply_scroll(&mut offset, &mut cursor, d, view, entries.len())
+                        }
+                        Action::Up => cursor = cursor.saturating_sub(1),
+                        Action::Down => {
+                            if !entries.is_empty() {
+                                cursor = (cursor + 1).min(entries.len() - 1);
+                            }
+                        }
+                        Action::Home => cursor = 0,
+                        Action::End => cursor = entries.len().saturating_sub(1),
+                        // m1403④：→ 进预览 cursor（不改窗口样式）；Enter 直接进书（跳分节屏）
+                        Action::Right => {
+                            if !entries.is_empty() {
+                                pv_focus = true;
+                                pv_cursor = 0;
+                            }
+                        }
+                        Action::Enter => match entries.get(cursor) {
+                            Some(Item::Dir(g)) => {
+                                path.push(g.clone());
+                                cursor = 0;
+                                offset = 0;
+                            }
+                            Some(leaf @ Item::Leaf { .. }) => {
+                                let (name, value) = match leaf {
+                                    Item::Leaf { name, value } => (name, value),
+                                    _ => unreachable!(),
+                                };
+                                return Some(Item::Leaf {
+                                    name: name.clone(),
+                                    value: value.clone(),
+                                });
+                            }
+                            None => {}
+                        },
+                        Action::Back => {
+                            if !path.is_empty() {
+                                path.pop();
+                                cursor = 0;
+                                offset = 0;
+                            }
+                        }
+                        Action::Help => show_help = !show_help,
+                        Action::Close => {
+                            if show_help {
+                                show_help = false;
+                            } else {
+                                return None;
+                            }
+                        }
+                        Action::Cancel => return None,
                     }
                 }
-                Action::Help => show_help = !show_help,
-                Action::Close => {
-                    if show_help {
-                        show_help = false;
-                    } else {
-                        return None;
-                    }
-                }
-                Action::Cancel => return None,
-            },
+            }
         }
     }
 }
@@ -619,7 +653,8 @@ enum Mode {
 
 /// 32③：draw 渲染视图（List=现状两栏；Detail=左分节右正文；Zen=整屏节正文）。
 enum NavView<'a> {
-    List,
+    /// m1403④：pv=预览高亮行（Some=预览 cursor 焦点）
+    List { pv: Option<usize> },
     Detail {
         secs: &'a [(String, String)],
         dsel: usize,
@@ -653,7 +688,9 @@ fn draw<S: NavSource>(
         .split(area);
     if show_help {
         let help = match nv {
-            NavView::List => " jk/↑↓ 移动  l/→/Enter 进入·选择  h/← 上级  g/G 首尾  ? 关闭  q 取消",
+            NavView::List { .. } => {
+                " jk/↑↓ 移动  → 预览  l/Enter 进入  h/← 上级  g/G 首尾  ? 关闭  q 取消"
+            }
             NavView::Detail { .. } => {
                 " 分节: jk/↑↓ 移动  Enter 打开·阅读  h/q/Esc 返回列表  g/G 首尾  ? 关闭"
             }
@@ -745,7 +782,7 @@ fn draw<S: NavSource>(
                 );
             }
         }
-        NavView::List => {
+        NavView::List { pv } => {
             let sel_title = src.right_title(path, entries.get(cursor));
             let lines: Vec<Line> = entries
                 .iter()
@@ -787,9 +824,28 @@ fn draw<S: NavSource>(
             );
             // 右栏预览（m0969：只读态两栏都亮、右框不暗——内容跟暗漏洞随不暗消失）
             if let Some(rp) = right {
-                let pv = Paragraph::new(preview_lines(&src.preview(path, entries.get(cursor)), th))
+                // m1403④：预览 cursor 高亮（样式不变，仅选中行反色）
+                let plines: Vec<Line> = preview_lines(&src.preview(path, entries.get(cursor)), th)
+                    .into_iter()
+                    .enumerate()
+                    .map(|(i, l)| match pv {
+                        Some(pc) if i == *pc => Line::from(
+                            l.spans
+                                .into_iter()
+                                .map(|sp| {
+                                    Span::styled(
+                                        sp.content.to_string(),
+                                        crate::util::rev(th.selected),
+                                    )
+                                })
+                                .collect::<Vec<_>>(),
+                        ),
+                        _ => l,
+                    })
+                    .collect();
+                let pvw = Paragraph::new(plines)
                     .block(crate::workflow::panel::panel_block(&sel_title, true, th));
-                f.render_widget(pv, rp);
+                f.render_widget(pvw, rp);
             }
         }
         NavView::Zen { .. } => unreachable!(),
@@ -1012,8 +1068,20 @@ mod tests {
         let th = crate::theme::preset_colors("default");
         let src = Fake;
         let entries = src.entries(&[]).unwrap();
-        term.draw(|f| draw(f, &entries, 0, 0, &[], &src, &th, false, &NavView::List))
-            .unwrap();
+        term.draw(|f| {
+            draw(
+                f,
+                &entries,
+                0,
+                0,
+                &[],
+                &src,
+                &th,
+                false,
+                &NavView::List { pv: None },
+            )
+        })
+        .unwrap();
         let buf = term.backend().buffer();
         // 左框角 (0,0)=┌ 焦点：BOLD
         let lc = &buf[(0u16, 0u16)];
@@ -1086,7 +1154,8 @@ mod tests {
         assert_eq!(key_action(KeyCode::Char('g')), Action::Home);
         assert_eq!(key_action(KeyCode::Char('G')), Action::End);
         assert_eq!(key_action(KeyCode::Char('l')), Action::Enter);
-        assert_eq!(key_action(KeyCode::Right), Action::Enter);
+        // m1403④：→ 进预览 cursor（与 Enter 进入分离）
+        assert_eq!(key_action(KeyCode::Right), Action::Right);
         assert_eq!(key_action(KeyCode::Enter), Action::Enter);
         assert_eq!(key_action(KeyCode::Char('h')), Action::Back);
         assert_eq!(key_action(KeyCode::Backspace), Action::Back);

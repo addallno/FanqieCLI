@@ -28,7 +28,7 @@ use std::io::{IsTerminal, Stdout};
 
 #[allow(dead_code)] // 批C③ ?/h 帮助框将使用
 const HELP: &str =
-    "j/k 段光标 · ,. 翻页 · <> 章节 · space 看图 · Tab 目录 · z zen · ? 帮助 · q 退出";
+    "j/k 段光标 · ,. 翻页 · <> 章节 · space 看图 · Tab 目录 · z zen · t/Enter 播放 · () 段跳 · [] 倍速 · 9/0 音量 · ? 帮助 · q 退出";
 #[allow(dead_code)] // 批C③ 将使用
 const HELP_NAV: &str = "j/k 选择 · Enter 跳转 · Tab/Esc 回正文 · q 退出";
 /// 左目录面板宽度（132i m0502：随屏宽档位自适应，非定宽；80 列=28 与旧定宽一致）
@@ -152,6 +152,21 @@ impl TtsPlay {
     }
 }
 
+/// m1403①：TTS 浮动栏（上边框内首行右对齐、dash 包围，参照下栏 status bar）；
+/// 非 TTS 态=None 不画，边框回原样。toast（rd.msg）并入浮动段防 title 超宽截断。
+fn tts_float_line(rd: &Reader) -> Option<Line<'static>> {
+    let t = rd.tts.as_ref()?;
+    // 复用 title_suffix（`  ▶ …`），dash 包围成浮动栏
+    let mut s = format!("──{} ──", t.title_suffix());
+    if !rd.msg.is_empty() {
+        s.push_str(&format!("  ⚠ {}", rd.msg));
+    }
+    Some(Line::from(Span::styled(
+        s,
+        ratatui::style::Style::default().fg(TTS_FG).bg(TTS_BG),
+    )))
+}
+
 /// TTS 预取槽：(speech 行, 音频目标 URL/本地, 真人/原书时长比 ratio)
 type TtsSlot = (Option<String>, Option<String>, f64);
 
@@ -207,6 +222,8 @@ struct Reader {
     audio_tone: usize,
     /// m1279④：TTS 播放倍速（audio.speed；tick 推进 ×speed，音频轴同 mpv --start）
     audio_speed: f64,
+    /// m1406⑥：音量 0..=100（9/0 调整，mpv --volume 启动参数保持）
+    tts_volume: u32,
     /// 跨上章后落章尾（103⑥，reload 完成后消费）
     pending_end: bool,
     /// 加载完成后强制全量重绘（107⑤：跨章帧状态行 cell 残留 → clear 重画）
@@ -252,6 +269,14 @@ enum Action {
     TtsToggle,
     /// 33c：从光标选段开始播放；播放中=打断并从新选段重播（m1172 拍板 t/正文Enter）
     TtsPlayFrom,
+    /// m1403②：t 播放中=退出 TTS（再按 t 重新打开）
+    TtsStop,
+    /// m1406⑥：音频上/下一段（( ）；未播放=从光标段开播
+    TtsSeek(i32),
+    /// m1406⑥：倍速 ±0.25（[ ]）
+    SpeedAdj(i32),
+    /// m1406⑥：音量 ±5（9 0）
+    VolAdj(i32),
     /// 打开 ?/h 帮助框（批C③）
     Help,
     /// 关闭帮助框（批C③）
@@ -320,6 +345,7 @@ impl Reader {
             audio_cache_days: 30,
             audio_tone: 1,
             audio_speed: 1.0,
+            tts_volume: 100,
             pending_end: false,
             full_redraw: false,
         }
@@ -1408,6 +1434,39 @@ fn apply_action(act: Action, rd: &mut Reader, height: u16) -> bool {
                 rd.msg.clear();
             }
         }
+        Action::TtsStop => {
+            // m1403②：退出 TTS（t 再按=重新打开）
+            kill_tts_child(rd);
+            rd.tts = None;
+        }
+        Action::TtsSeek(d) => {
+            // m1406⑥：音频上/下一段；未播放=从光标段开播
+            let base = rd.tts.as_ref().map(|t| t.para).unwrap_or(rd.cursor);
+            let last = rd.paras.len().saturating_sub(1) as i64;
+            let target = (base as i64 + i64::from(d)).clamp(0, last) as usize;
+            if let Err(e) = tts_start_segment(rd, target, 0) {
+                rd.msg = format!("TTS: {e}");
+            } else {
+                rd.msg.clear();
+            }
+        }
+        Action::SpeedAdj(d) => {
+            // m1406⑥：倍速 ±0.25（clamp 0.25..4.0）；运行中 IPC 同步 mpv
+            let new = (rd.audio_speed + f64::from(d) * 0.25).clamp(0.25, 4.0);
+            rd.audio_speed = new;
+            if let Some(t) = rd.tts.as_mut() {
+                t.speed = new;
+            }
+            crate::tts::mpv_set_prop("speed", new);
+            rd.msg = format!("TTS: 倍速 {new:.2}×");
+        }
+        Action::VolAdj(d) => {
+            // m1406⑥：音量 ±5（clamp 0..=100）；启动参数保持段间，IPC 即时生效
+            let new = (i64::from(rd.tts_volume) + i64::from(d) * 5).clamp(0, 100) as u32;
+            rd.tts_volume = new;
+            crate::tts::mpv_set_prop("volume", f64::from(new));
+            rd.msg = format!("TTS: 音量 {new}");
+        }
         Action::Help => {
             rd.help_shown = true;
             rd.help_scroll = 0;
@@ -1788,7 +1847,8 @@ fn tts_start_segment(rd: &mut Reader, para: usize, start_off_ms: u64) -> Result<
         &rd.chs[rd.cur].item_id,
     )
     .unwrap_or(url);
-    let args = crate::tts::mpv_segment_args(abs_start, seg_end, rd.audio_speed, &target);
+    let args =
+        crate::tts::mpv_segment_args(abs_start, seg_end, rd.audio_speed, rd.tts_volume, &target);
     let Ok(child) = std::process::Command::new("mpv")
         .args(&args)
         .stdin(std::process::Stdio::null())
@@ -2410,12 +2470,21 @@ fn on_key(code: KeyCode, rd: &Reader, height: u16) -> Action {
                 // 切章（91）：<> 各司其职（m1178 去 n/p 冗余别名）
                 KeyCode::Char('>') => Action::NextCh,
                 KeyCode::Char('<') => Action::PrevCh,
-                // 33c TTS 键位（m1172-m1178 定稿）：t/Enter 选段播放、p 暂停、T 目录
+                // 33c TTS 键位（m1172-m1178 定稿）：Enter 选段播放、p 暂停、T 目录
                 // m1279：播放中 space=暂停/继续（播放器惯例；非播放=原滚动）
+                // m1403②：t 播放中=退出 TTS（再按重新打开）；未播放 t=开播
                 KeyCode::Char(' ') if rd.tts.is_some() => Action::TtsToggle,
+                KeyCode::Char('t') if rd.tts.is_some() => Action::TtsStop,
                 KeyCode::Char('t') | KeyCode::Enter => Action::TtsPlayFrom,
                 KeyCode::Char('p') => Action::TtsToggle,
                 KeyCode::Char('T') => Action::FocusToc,
+                // m1406⑥：段跳 ()、倍速 []、音量 9/0
+                KeyCode::Char('(') => Action::TtsSeek(-1),
+                KeyCode::Char(')') => Action::TtsSeek(1),
+                KeyCode::Char('[') => Action::SpeedAdj(-1),
+                KeyCode::Char(']') => Action::SpeedAdj(1),
+                KeyCode::Char('9') => Action::VolAdj(-1),
+                KeyCode::Char('0') => Action::VolAdj(1),
                 _ => Action::Scroll(0),
             }
         }
@@ -2507,13 +2576,9 @@ fn draw_zen(f: &mut Frame, rd: &Reader) {
     } else {
         ch_title
     };
-    // 33b：播放状态放上栏（与下栏状态栏对称）
-    let ch_title = match &rd.tts {
-        Some(t) => format!("{ch_title}{}", t.title_suffix()),
-        None => ch_title,
-    };
-    // toast：rd.msg 上栏尾显（33b-iv；原字段只写不显=老 bug 顺带修）
-    let ch_title = if rd.msg.is_empty() {
+    // m1403①：TTS 状态挪上边框内浮动栏（title 回原样）；toast 仅非 TTS 时进 title
+    // （TTS 态 msg 并入浮动段——防 title+suffix 超宽截断）
+    let ch_title = if rd.msg.is_empty() || rd.tts.is_some() {
         ch_title
     } else {
         format!("{ch_title}  ⚠ {}", rd.msg)
@@ -2527,6 +2592,19 @@ fn draw_zen(f: &mut Frame, rd: &Reader) {
         ))
         .title_bottom(frame_status_line(rd, area.width.saturating_sub(2)));
     let inner = block.inner(area);
+    // m1403①：上呼吸行=TTS 浮动栏（非 TTS 不画=原样）
+    if let Some(fl) = tts_float_line(rd) {
+        let row = Rect {
+            x: inner.x,
+            y: inner.y,
+            width: inner.width,
+            height: 1,
+        };
+        f.render_widget(
+            Paragraph::new(fl).alignment(ratatui::layout::Alignment::Right),
+            row,
+        );
+    }
     // 上 1 行、下 1 行；宽 = 内宽 - 2（右留 2，与 content_width zen 一致）
     let body = Rect {
         x: inner.x.saturating_add(rd.gutter),
@@ -2824,13 +2902,8 @@ fn draw_content(f: &mut Frame, rd: &Reader, area: Rect) {
             dim_line(l)
         }
     };
-    // 33b：播放状态放上栏（与下栏状态栏对称）
-    let ch_title = match &rd.tts {
-        Some(t) => format!("{ch_title}{}", t.title_suffix()),
-        None => ch_title,
-    };
-    // toast：rd.msg 上栏尾显（33b-iv）
-    let ch_title = if rd.msg.is_empty() {
+    // m1403①：TTS 状态挪上边框内浮动栏；msg 仅非 TTS 时进 title（TTS 态进浮动段）
+    let ch_title = if rd.msg.is_empty() || rd.tts.is_some() {
         ch_title
     } else {
         format!("{ch_title}  ⚠ {}", rd.msg)
@@ -2852,6 +2925,19 @@ fn draw_content(f: &mut Frame, rd: &Reader, area: Rect) {
     };
     // 正文：顶行状态已挪底框（107⑨），原位置渲染正文；顶框下留 1 行呼吸，
     // 页尾空行走 ui.tail_blank（103⑪：末行距下框 N 行）
+    // m1403①：顶呼吸行=TTS 浮动栏（非 TTS 不画=原样）
+    if let Some(fl) = tts_float_line(rd) {
+        let row = Rect {
+            x: inner.x,
+            y: inner.y,
+            width: inner.width,
+            height: 1,
+        };
+        f.render_widget(
+            Paragraph::new(fl).alignment(ratatui::layout::Alignment::Right),
+            row,
+        );
+    }
     let mut para_area = inner;
     para_area.y = inner.y + 1;
     para_area.height = inner.height.saturating_sub(1).max(1);
@@ -3854,6 +3940,55 @@ mod tests {
         ));
         assert!(matches!(on_key(KeyCode::Tab, &rd, h), Action::ToggleFocus));
         assert!(matches!(on_key(KeyCode::Esc, &rd, h), Action::FocusToc));
+        // m1403②⑥：t 未播放=开播、播放中=退出；Enter 开播/重播；() 段跳、[] 倍速、9/0 音量
+        assert!(matches!(
+            on_key(KeyCode::Char('t'), &rd, h),
+            Action::TtsPlayFrom
+        ));
+        assert!(matches!(
+            on_key(KeyCode::Char('('), &rd, h),
+            Action::TtsSeek(-1)
+        ));
+        assert!(matches!(
+            on_key(KeyCode::Char(')'), &rd, h),
+            Action::TtsSeek(1)
+        ));
+        assert!(matches!(
+            on_key(KeyCode::Char('['), &rd, h),
+            Action::SpeedAdj(-1)
+        ));
+        assert!(matches!(
+            on_key(KeyCode::Char(']'), &rd, h),
+            Action::SpeedAdj(1)
+        ));
+        assert!(matches!(
+            on_key(KeyCode::Char('9'), &rd, h),
+            Action::VolAdj(-1)
+        ));
+        assert!(matches!(
+            on_key(KeyCode::Char('0'), &rd, h),
+            Action::VolAdj(1)
+        ));
+        // 播放中 t=退出 TTS
+        let mut rd2 = Reader::new("t".into(), vec![]);
+        rd2.tts = Some(TtsPlay {
+            speed: 1.0,
+            para: 0,
+            total: 1,
+            line: 0,
+            pos_ms: 0,
+            dur_ms: 1000,
+            paused: false,
+            follow: true,
+        });
+        assert!(matches!(
+            on_key(KeyCode::Char('t'), &rd2, h),
+            Action::TtsStop
+        ));
+        assert!(matches!(
+            on_key(KeyCode::Enter, &rd2, h),
+            Action::TtsPlayFrom
+        ));
     }
 
     /// 91：段落切分——文本段按空行分，图区间独立成段。
