@@ -195,6 +195,9 @@ pub enum Action {
     Home,
     End,
     Enter,
+    /// m1413：Enter 直接打开——List 态 Leaf=进书（用户拍板「选中书 Enter 进书」）、
+    /// Dir=进组；Detail 态=原 Enter 语义（开始阅读/展开节）。`l`/`→`=Enter（深入）。
+    Open,
     Back,
     Cancel,
     Help,
@@ -273,7 +276,9 @@ pub fn key_action(key: crossterm::event::KeyCode) -> Action {
         K::Char('k') | K::Up => Action::Up,
         K::Char('g') | K::Home => Action::Home,
         K::Char('G') | K::End => Action::End,
-        K::Char('l') | K::Right | K::Enter => Action::Enter,
+        K::Char('l') | K::Right => Action::Enter,
+        // m1413：Enter 直接打开（List=进书，与鼠标双击对齐；Detail=原语义）
+        K::Enter => Action::Open,
         K::Char('h') | K::Left | K::Backspace => Action::Back,
         K::Char('?') => Action::Help,
         K::Esc => Action::Close,
@@ -518,7 +523,7 @@ fn loop_with<S: NavSource>(
                         dsel = (dsel as i64 + d).clamp(0, dsecs.len() as i64 - 1) as usize;
                     }
                 }
-                Action::Enter => {
+                Action::Enter | Action::Open => {
                     if dsel == 0 {
                         // 「开始阅读」= 收编原进书行为（27③ 反转的出口）
                         if let Some(Item::Leaf { name, value }) = entries.get(cursor) {
@@ -565,6 +570,22 @@ fn loop_with<S: NavSource>(
                 }
                 Action::Home => cursor = 0,
                 Action::End => cursor = entries.len().saturating_sub(1),
+                // m1413：Enter 直接打开——Leaf=进书（用户拍板）、Dir=进组
+                Action::Open => match entries.get(cursor) {
+                    Some(Item::Dir(g)) => {
+                        path.push(g.clone());
+                        cursor = 0;
+                        offset = 0;
+                    }
+                    Some(Item::Leaf { name, value }) => {
+                        return Some(Item::Leaf {
+                            name: name.clone(),
+                            value: value.clone(),
+                        });
+                    }
+                    None => {}
+                },
+                // `l`/`→` 深入：Dir=进组、可详情的书=进详情态（板块展开入口）
                 Action::Enter => match entries.get(cursor) {
                     Some(Item::Dir(g)) => {
                         path.push(g.clone());
@@ -572,7 +593,6 @@ fn loop_with<S: NavSource>(
                         offset = 0;
                     }
                     Some(leaf @ Item::Leaf { .. }) => {
-                        // 32③：可详情的条目（书）→ 进详情态；否则旧行为直接打开
                         if src.detail_sections(&path, Some(leaf)).is_some() {
                             mode = Mode::Detail;
                             dsel = 0;
@@ -656,9 +676,12 @@ fn draw<S: NavSource>(
         .split(area);
     if show_help {
         let help = match nv {
-            NavView::List => " jk/↑↓ 移动  l/→/Enter 进入·选择  h/← 上级  g/G 首尾  ? 关闭  q 取消",
+            // m1413：Enter=直接打开（书→阅读器），l/→=深入（组/详情分节）
+            NavView::List => {
+                " jk/↑↓ 移动  Enter 打开  l/→ 详情·进入  h/← 上级  g/G 首尾  ? 关闭  q 取消"
+            }
             NavView::Detail { .. } => {
-                " 分节: jk/↑↓ 移动  Enter 打开·阅读  h/q/Esc 返回列表  g/G 首尾  ? 关闭"
+                " 分节: jk/↑↓ 移动  Enter 开始阅读·展开板块  h/q/Esc 返回列表  g/G 首尾  ? 关闭"
             }
             NavView::Zen { .. } => " 节阅读: jk/↑↓·滚轮 行滚  g/G 首尾  h/q/Esc 返回详情  ? 关闭",
         };
@@ -1090,7 +1113,9 @@ mod tests {
         assert_eq!(key_action(KeyCode::Char('G')), Action::End);
         assert_eq!(key_action(KeyCode::Char('l')), Action::Enter);
         assert_eq!(key_action(KeyCode::Right), Action::Enter);
-        assert_eq!(key_action(KeyCode::Enter), Action::Enter);
+        // m1413：Enter=直接打开（List 进书）、l/Right=深入（进详情）
+        assert_eq!(key_action(KeyCode::Enter), Action::Open);
+        assert_eq!(key_action(KeyCode::Char('l')), Action::Enter);
         assert_eq!(key_action(KeyCode::Char('h')), Action::Back);
         assert_eq!(key_action(KeyCode::Backspace), Action::Back);
         assert_eq!(key_action(KeyCode::Char('q')), Action::Cancel);

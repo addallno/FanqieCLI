@@ -156,11 +156,14 @@ pub struct SearchResults {
     inflight: Arc<Mutex<HashSet<String>>>,
     /// 12j①：预取失败书（空串不落 net——否则 loading 恒真永久转+挡住重试）
     failed: Arc<Mutex<HashSet<String>>>,
+    /// 132：完整书评按需拉取（Detail 展开触发；shelf 同款共享结构）
+    cmt: crate::workflow::account::FullCmt,
     gen: Arc<AtomicU64>,
 }
 
 impl SearchResults {
     pub fn new(keyword: &str, books: Vec<Book>, start_page: usize) -> Self {
+        let gen = Arc::new(AtomicU64::new(0));
         Self {
             keyword: keyword.to_string(),
             books,
@@ -171,7 +174,8 @@ impl SearchResults {
             net: Arc::new(Mutex::new(HashMap::new())),
             inflight: Arc::new(Mutex::new(HashSet::new())),
             failed: Arc::new(Mutex::new(HashSet::new())),
-            gen: Arc::new(AtomicU64::new(0)),
+            cmt: crate::workflow::account::FullCmt::new(gen.clone()),
+            gen,
         }
     }
 
@@ -374,6 +378,20 @@ impl crate::workflow::navui::NavSource for SearchResults {
             ));
         } else {
             secs.extend(crate::workflow::navui::parse_sections(&net));
+        }
+        // 132：进 Detail 按需预取完整书评——到位后 gen++ 重绘；书评节缺失则补、有则换
+        self.cmt.touch(value);
+        if let Some(full) = self.cmt.get(value) {
+            let mut hit = false;
+            for (t, b) in secs.iter_mut() {
+                if t == "书评" {
+                    *b = full.clone();
+                    hit = true;
+                }
+            }
+            if !hit {
+                secs.push(("书评".to_string(), full));
+            }
         }
         Some(secs)
     }

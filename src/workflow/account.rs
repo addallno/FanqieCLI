@@ -757,6 +757,8 @@ pub struct ShelfTree {
     books: Vec<Vec<(String, String)>>,
     /// 133d：book_id → 预取 overview 文本（detail+进度+书评拼装）
     net: Arc<Mutex<HashMap<String, String>>>,
+    /// 132：完整书评按需拉取（Detail 展开触发，替换 overview 截断版）
+    cmt: FullCmt,
     inflight: Arc<Mutex<HashSet<String>>>,
     /// 预取完成代——navui poll 检测变化重绘
     gen: Arc<AtomicU64>,
@@ -793,13 +795,15 @@ impl ShelfTree {
                 }
             }
         }
+        let gen0 = Arc::new(AtomicU64::new(0));
         Self {
             ungrouped,
             groups,
             books,
             net: Arc::new(Mutex::new(HashMap::new())),
+            cmt: FullCmt::new(gen0.clone()),
             inflight: Arc::new(Mutex::new(HashSet::new())),
-            gen: Arc::new(AtomicU64::new(0)),
+            gen: gen0,
         }
     }
 
@@ -927,6 +931,104 @@ async fn shelf_overview(book_id: &str) -> String {
     out
 }
 
+/// 132：完整书评按需拉取（shelf/search 两源共享）——进 Detail 触发独立线程
+/// block_on 拉 reviews(count=50)，成功存 map + gen++（navui revision 联动重绘）；
+/// 静默失败（保留 overview 截断版/无书评节）。
+pub(crate) struct FullCmt {
+    map: Arc<Mutex<HashMap<String, String>>>,
+    inflight: Arc<Mutex<HashSet<String>>>,
+    gen: Arc<AtomicU64>,
+}
+
+impl FullCmt {
+    pub(crate) fn new(gen: Arc<AtomicU64>) -> Self {
+        Self {
+            map: Arc::new(Mutex::new(HashMap::new())),
+            inflight: Arc::new(Mutex::new(HashSet::new())),
+            gen,
+        }
+    }
+
+    /// 预取（每书至多一次；Handle 须在事件循环线程取——同 touch 模式）。
+    pub(crate) fn touch(&self, id: &str) {
+        if id.is_empty()
+            || self.map.lock().unwrap().contains_key(id)
+            || !self.inflight.lock().unwrap().insert(id.to_string())
+        {
+            return;
+        }
+        let map = self.map.clone();
+        let inflight = self.inflight.clone();
+        let gen = self.gen.clone();
+        let bid = id.to_string();
+        let Ok(h) = tokio::runtime::Handle::try_current() else {
+            inflight.lock().unwrap().remove(&bid);
+            return;
+        };
+        std::thread::spawn(move || {
+            // count=50：详情页书评量级
+            if let Ok(v) = h.block_on(crate::fqapi::get_json(
+                &format!("/api/v1/books/{bid}/reviews"),
+                "count=50&offset=0",
+            )) {
+                let txt = comments_full(&v);
+                if !txt.is_empty() {
+                    map.lock().unwrap().insert(bid.clone(), txt);
+                }
+            }
+            inflight.lock().unwrap().remove(&bid);
+            gen.fetch_add(1, Ordering::SeqCst);
+        });
+    }
+
+    pub(crate) fn get(&self, id: &str) -> Option<String> {
+        self.map.lock().unwrap().get(id).cloned()
+    }
+}
+
+/// 132：完整书评（纯函数）——data_list 全量渲染：每条「  user：\n  content（保留换行）\n」，
+/// 不截断（Detail Zen 展开用）；空/坏结构 → 空串（调用方保留 overview 截断版）。
+pub(crate) fn comments_full(v: &Value) -> String {
+    let Some(items) = v.pointer("/data/data_list").and_then(|x| x.as_array()) else {
+        return String::new();
+    };
+    let mut out = String::new();
+    let mut n = 0;
+    for item in items {
+        let Some(c) = item.get("comment") else {
+            continue;
+        };
+        let user = c
+            .pointer("/common/user_info/base_info/user_name")
+            .or_else(|| c.pointer("/common/user_info/user_name"))
+            .and_then(|x| x.as_str())
+            .filter(|s| !s.is_empty())
+            .unwrap_or("匿名");
+        let content = c
+            .pointer("/common/content/text")
+            .or_else(|| c.get("content"))
+            .and_then(|x| x.as_str())
+            .unwrap_or("");
+        if content.trim().is_empty() {
+            continue;
+        }
+        // 保留换行（多行评论逐行缩进）；条数上限 50（与 count 对齐）
+        out.push_str(&format!("  {user}：\n"));
+        for line in content.lines() {
+            out.push_str(&format!("    {line}\n"));
+        }
+        n += 1;
+        if n >= 50 {
+            break;
+        }
+    }
+    if n > 0 {
+        out
+    } else {
+        String::new()
+    }
+}
+
 /// 进度行（纯函数，单测）：cur=0-based 章位置 → 「第{cur+1}/{total}章 {title}（src）」。
 pub(crate) fn progress_line(cur: Option<usize>, total: usize, title: &str, src: &str) -> String {
     match cur {
@@ -1052,6 +1154,20 @@ impl crate::workflow::navui::NavSource for ShelfTree {
             secs.push(("简介".to_string(), "联网加载中…".to_string()));
         } else {
             secs.extend(crate::workflow::navui::parse_sections(&net));
+        }
+        // 132：进 Detail 按需预取完整书评（到位后 gen++ 重绘；有书评节则替换截断版）
+        self.cmt.touch(value);
+        if let Some(full) = self.cmt.get(value) {
+            let mut hit = false;
+            for (t, b) in secs.iter_mut() {
+                if t == "书评" {
+                    *b = full.clone();
+                    hit = true;
+                }
+            }
+            if !hit {
+                secs.push(("书评".to_string(), full));
+            }
         }
         Some(secs)
     }
@@ -2396,6 +2512,30 @@ mod tests {
         assert!(s.starts_with("进度"));
         let none = progress_line(None, 0, "", "");
         assert_eq!(none, "进度\n  未开始\n");
+    }
+
+    /// 132：完整书评——全量条目、保留换行（逐行缩进）、不截断。
+    #[test]
+    fn comments_full_keeps_all_and_newlines() {
+        let long = "很".repeat(120);
+        let v = serde_json::json!({"data":{"data_list":[
+            {"comment":{"common":{
+                "content":{"text": format!("第一行\n第二行{long}")},
+                "user_info":{"user_name":"用户A"}}}},
+            {"comment":{"common":{
+                "content":{"text":"短评"},
+                "user_info":{"user_name":"用户B"}}}}
+        ]}});
+        let s = comments_full(&v);
+        assert!(s.contains("用户A："), "含用户A");
+        assert!(
+            s.contains("\n    第一行\n    第二行"),
+            "换行保留+缩进: {s:?}"
+        );
+        assert!(s.contains("用户B："), "全量条目（不只2条）");
+        assert!(!s.contains('…'), "不截断");
+        assert!(s.contains(&long), "长评全文保留");
+        assert_eq!(comments_full(&serde_json::json!({})), "", "坏结构→空");
     }
 
     #[test]
