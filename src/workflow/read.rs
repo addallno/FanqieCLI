@@ -1073,7 +1073,7 @@ async fn loop_with(
         }
         drop(_full_sg);
         shown = rd.scroll;
-        let ev = match backlog.pop_front() {
+        let ev = match crate::util::take_pending_event().or_else(|| backlog.pop_front()) {
             Some(e) => e,
             None => {
                 // 33b-vi：TTS 播放中——poll 150ms 超时走 tts_tick（进度/跟随翻页），

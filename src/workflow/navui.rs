@@ -421,6 +421,9 @@ fn loop_with<S: NavSource>(
         // 132c：联网 overview 预取完成后自动重绘（不按键也刷新 preview）
         let rev0 = src.revision();
         let ev = loop {
+            if let Some(e) = crate::util::take_pending_event() {
+                break Some(e); // m1405：动画期间暂存事件优先
+            }
             match event::poll(std::time::Duration::from_millis(150)) {
                 Ok(true) => break event::read().ok(),
                 Ok(false) => {

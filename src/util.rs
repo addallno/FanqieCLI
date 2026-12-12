@@ -791,8 +791,35 @@ pub fn scroll_lerp_ease(old: u64, new: u64, k: u32, frames: u32) -> u64 {
 }
 
 /// 134k：帧间排队输入检测（poll 只查不消费）——连按时让位动画（130 思路共享）。
+/// m1405（平板无动画根因）：动画期间暂存的非实时事件——主循环经
+/// `take_pending_event` 优先消费，保序不丢键。
+static PENDING_EV: std::sync::Mutex<std::collections::VecDeque<crossterm::event::Event>> =
+    std::sync::Mutex::new(std::collections::VecDeque::new());
+
+/// 取出动画期间暂存的事件（与 backlog 交叉时 backlog 更早、优先）。
+pub fn take_pending_event() -> Option<crossterm::event::Event> {
+    PENDING_EV.lock().ok()?.pop_front()
+}
+
+/// 134k：动画让位检查。m1405 修复——队列事件全部 drain：
+/// - Mouse（触摸手势 Drag/Up 积压）**暂存不打断**：否则手势翻页动画首帧即断
+///   （平板「完全没动画」根因）；动画后回主循环消费，手势轨迹保序。
+/// - 非 Mouse（Key/Resize）暂存并返回 true：连按翻页让位语义保留。
 pub fn input_pending() -> bool {
-    crossterm::event::poll(std::time::Duration::ZERO).unwrap_or(false)
+    let mut yield_now = false;
+    while crossterm::event::poll(std::time::Duration::ZERO).unwrap_or(false) {
+        match crossterm::event::read() {
+            Ok(ev @ crossterm::event::Event::Mouse(_)) => {
+                let _ = PENDING_EV.lock().map(|mut q| q.push_back(ev));
+            }
+            Ok(ev) => {
+                let _ = PENDING_EV.lock().map(|mut q| q.push_back(ev));
+                yield_now = true;
+            }
+            Err(_) => break,
+        }
+    }
+    yield_now
 }
 
 /// 134k：帧预算 sleep——draw 计入 16ms 内，剩余才睡（122② 思路共享）。
