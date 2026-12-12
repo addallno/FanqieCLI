@@ -180,11 +180,15 @@ fn tts_bar_line(rd: &Reader, avail: u16) -> Option<Line<'static>> {
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_millis())
         .unwrap_or(0) as u64;
-    let body = marquee(&content, avail.saturating_sub(6).max(4), now_ms / 60);
-    Some(Line::from(Span::styled(
-        format!("---- {body} ----"),
-        util::fg_t(rd.theme.status),
-    )))
+    // 预算：body + 10（`---- ` 与 ` ----` 两组 dash4+空格1）+ 两端交接空格 2 = +12；
+    // status 同款（fill与进度间、进度贴┘前各 1 空格，用户拍板「dash 和 box 的
+    // 交接处…应该有一个空格」）。真机打点曾算 +8 致满格时 bw 超预算盖章名。
+    let body = marquee(&content, avail.saturating_sub(12).max(4), now_ms / 60);
+    Some(Line::from(vec![
+        Span::raw(" "),
+        Span::styled(format!("---- {body} ----"), util::fg_t(rd.theme.status)),
+        Span::raw(" "),
+    ]))
 }
 
 /// m1413：滚动窗口——文本显示宽 > avail 时按列循环滚动（offset=列相位，
@@ -859,7 +863,7 @@ fn content_rect(area: Rect, rd: &Reader) -> Rect {
             height: inner.height.saturating_sub(2).max(1),
         }
     } else {
-        let (_, area) = super::panel::split_h(area); // 134e：共享两栏几何
+        let (_, area) = crate::workflow::panel::split_h(area); // 134e：共享两栏几何
         let mut inner = area;
         inner.x += 1 + rd.gutter;
         inner.y += 1;
@@ -2609,7 +2613,7 @@ fn draw_img_focus(f: &mut Frame, book_id: &str, url: &str, theme: &crate::theme:
 /// 普通模式：上=分栏（左目录+右正文），下=3 行帮助栏。
 fn draw_normal(f: &mut Frame, rd: &Reader) {
     // 85：非 zen 去底部 3 行帮助栏，两栏铺满（132i 目录宽随屏宽分档）
-    let (left, right) = super::panel::split_h(f.area()); // 134e：共享两栏几何
+    let (left, right) = crate::workflow::panel::split_h(f.area()); // 134e：共享两栏几何
     draw_toc(f, rd, left);
     draw_content(f, rd, right);
 }
@@ -2664,7 +2668,8 @@ fn draw_zen(f: &mut Frame, rd: &Reader) {
             .saturating_sub(6 + Span::raw(ch_title.clone()).width() as u16),
     ) {
         let bw = bar.width() as u16;
-        let x = area.right().saturating_sub(2 + bw);
+        // 右端交接空格贴 ┐ 前（bar 尾空格=right()-2、┐=right()-1）
+        let x = area.right().saturating_sub(1 + bw);
         f.render_widget(
             Paragraph::new(bar),
             Rect {
@@ -3001,7 +3006,8 @@ fn draw_content(f: &mut Frame, rd: &Reader, area: Rect) {
             .saturating_sub(6 + Span::raw(ch_title.clone()).width() as u16),
     ) {
         let bw = bar.width() as u16;
-        let x = area.right().saturating_sub(2 + bw);
+        // 右端交接空格贴 ┐ 前（bar 尾空格=right()-2、┐=right()-1）
+        let x = area.right().saturating_sub(1 + bw);
         f.render_widget(
             Paragraph::new(bar),
             Rect {
@@ -3752,10 +3758,12 @@ mod tests {
         assert!(st.spans[0].content.contains("测试书名"), "书名保留");
         // 顶框右上角 bar：status 同款 ---- 包围 + toast（去 TTS: 前缀）
         let bar = tts_bar_line(&rd, 40).expect("TTS 态应有顶框 bar");
-        let t = bar.spans[0].content.as_ref();
+        // 三 span：交接空格 + ---- 包围 + 交接空格（status 同款结构）
+        let t: String = bar.spans.iter().map(|s| s.content.as_ref()).collect();
+        assert_eq!(bar.spans.len(), 3, "bar 应 3 span（空格+主体+空格）");
         assert!(
-            t.starts_with("---- ") && t.ends_with(" ----"),
-            "bar 应 ---- 包围: {t}"
+            t.starts_with(" ---- ") && t.ends_with(" ---- "),
+            "bar 应 ---- 包围且两端交接空格: {t:?}"
         );
         assert!(t.contains("⚠ 倍速 1.25×"), "bar 应含 toast: {t}");
         // 非 TTS：无 bar
@@ -3764,6 +3772,7 @@ mod tests {
     }
 
     #[test]
+
     fn frame_status_line_padding_and_style() {
         let chs = vec![Chapter {
             index: 1,
