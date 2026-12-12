@@ -152,14 +152,23 @@ impl TtsPlay {
     }
 }
 
-/// m1403①：TTS 浮动栏（上边框内首行右对齐、dash 包围，参照下栏 status bar）；
-/// 非 TTS 态=None 不画，边框回原样。toast（rd.msg）并入浮动段防 title 超宽截断。
-fn tts_float_line(rd: &Reader) -> Option<Line<'static>> {
-    let t = rd.tts.as_ref()?;
-    // 复用 title_suffix（`  ▶ …`），dash 包围成浮动栏
-    let mut s = format!("──{} ──", t.title_suffix());
-    if !rd.msg.is_empty() {
-        s.push_str(&format!("  ⚠ {}", rd.msg));
+/// m1411②：TTS 状态 bar——**嵌顶框框线行右端**（仿底框 status bar、上下对称，
+/// 用户拍板「not a bar like the one down the screen → move to right side」）。
+/// 显示条件：TTS 播放中（进度段+toast）或 TTS 类 toast（msg 以 TTS 开头，起播
+/// 失败/倍速/音量——原进 title 被用户判「part of the chapter title」）；
+/// 非 TTS 态=None 不画=框线原样。
+fn tts_bar(rd: &Reader) -> Option<Line<'static>> {
+    let mut s = String::new();
+    if let Some(t) = rd.tts.as_ref() {
+        s.push_str(&format!("──{} ──", t.title_suffix()));
+        if !rd.msg.is_empty() {
+            s.push_str(&format!("  ⚠ {}", rd.msg));
+        }
+    } else if rd.msg.starts_with("TTS") {
+        s.push_str(&format!("──⚠ {} ──", rd.msg));
+    }
+    if s.is_empty() {
+        return None;
     }
     Some(Line::from(Span::styled(
         s,
@@ -1438,6 +1447,10 @@ fn apply_action(act: Action, rd: &mut Reader, height: u16) -> bool {
             // m1403②：退出 TTS（t 再按=重新打开）
             kill_tts_child(rd);
             rd.tts = None;
+            // m1411②：退出即清 TTS toast（msg 无 TTL，否则 bar 残留倍速/音量提示）
+            if rd.msg.starts_with("TTS") {
+                rd.msg.clear();
+            }
         }
         Action::TtsSeek(d) => {
             // m1406⑥：音频上/下一段；未播放=从光标段开播
@@ -2578,7 +2591,7 @@ fn draw_zen(f: &mut Frame, rd: &Reader) {
     };
     // m1403①：TTS 状态挪上边框内浮动栏（title 回原样）；toast 仅非 TTS 时进 title
     // （TTS 态 msg 并入浮动段——防 title+suffix 超宽截断）
-    let ch_title = if rd.msg.is_empty() || rd.tts.is_some() {
+    let ch_title = if rd.msg.is_empty() || rd.tts.is_some() || rd.msg.starts_with("TTS") {
         ch_title
     } else {
         format!("{ch_title}  ⚠ {}", rd.msg)
@@ -2592,19 +2605,6 @@ fn draw_zen(f: &mut Frame, rd: &Reader) {
         ))
         .title_bottom(frame_status_line(rd, area.width.saturating_sub(2)));
     let inner = block.inner(area);
-    // m1403①：上呼吸行=TTS 浮动栏（非 TTS 不画=原样）
-    if let Some(fl) = tts_float_line(rd) {
-        let row = Rect {
-            x: inner.x,
-            y: inner.y,
-            width: inner.width,
-            height: 1,
-        };
-        f.render_widget(
-            Paragraph::new(fl).alignment(ratatui::layout::Alignment::Right),
-            row,
-        );
-    }
     // 上 1 行、下 1 行；宽 = 内宽 - 2（右留 2，与 content_width zen 一致）
     let body = Rect {
         x: inner.x.saturating_add(rd.gutter),
@@ -2617,6 +2617,20 @@ fn draw_zen(f: &mut Frame, rd: &Reader) {
         body,
     );
     f.render_widget(block, area);
+    // m1411②：TTS bar 嵌顶框框线行右端（覆盖──，距┐1 空格=与底框进度对称）
+    if let Some(bar) = tts_bar(rd) {
+        let bw = bar.width() as u16;
+        let x = area.right().saturating_sub(2 + bw);
+        f.render_widget(
+            Paragraph::new(bar),
+            Rect {
+                x,
+                y: area.top(),
+                width: bw,
+                height: 1,
+            },
+        );
+    }
 }
 
 /// 行号语义（107②→111①）：光标段**末行**/总行——读到哪=段末；
@@ -2902,7 +2916,7 @@ fn draw_content(f: &mut Frame, rd: &Reader, area: Rect) {
         }
     };
     // m1403①：TTS 状态挪上边框内浮动栏；msg 仅非 TTS 时进 title（TTS 态进浮动段）
-    let ch_title = if rd.msg.is_empty() || rd.tts.is_some() {
+    let ch_title = if rd.msg.is_empty() || rd.tts.is_some() || rd.msg.starts_with("TTS") {
         ch_title
     } else {
         format!("{ch_title}  ⚠ {}", rd.msg)
@@ -2924,19 +2938,6 @@ fn draw_content(f: &mut Frame, rd: &Reader, area: Rect) {
     };
     // 正文：顶行状态已挪底框（107⑨），原位置渲染正文；顶框下留 1 行呼吸，
     // 页尾空行走 ui.tail_blank（103⑪：末行距下框 N 行）
-    // m1403①：顶呼吸行=TTS 浮动栏（非 TTS 不画=原样）
-    if let Some(fl) = tts_float_line(rd) {
-        let row = Rect {
-            x: inner.x,
-            y: inner.y,
-            width: inner.width,
-            height: 1,
-        };
-        f.render_widget(
-            Paragraph::new(fl).alignment(ratatui::layout::Alignment::Right),
-            row,
-        );
-    }
     let mut para_area = inner;
     para_area.y = inner.y + 1;
     para_area.height = inner.height.saturating_sub(1).max(1);
@@ -2948,6 +2949,20 @@ fn draw_content(f: &mut Frame, rd: &Reader, area: Rect) {
         para_area,
     );
     f.render_widget(block, area);
+    // m1411②：TTS bar 嵌顶框框线行右端（覆盖──，距┐1 空格=与底框进度对称）
+    if let Some(bar) = tts_bar(rd) {
+        let bw = bar.width() as u16;
+        let x = area.right().saturating_sub(2 + bw);
+        f.render_widget(
+            Paragraph::new(bar),
+            Rect {
+                x,
+                y: area.top(),
+                width: bw,
+                height: 1,
+            },
+        );
+    }
 }
 
 /// ?/h 全屏帮助框（批C③，m0137）：一个大框叙述 UI；键位明细只在
