@@ -819,6 +819,11 @@ impl Client {
                 self.audio_legacy(item_id, tone)
                     .await
                     .map(|u| (u, String::new()))
+                    .map_err(|legacy| {
+                        // m1412：透传主通道真原因（原仅 -v 可见，用户平板排障
+                        // 必须跑 -v 才知道 fqapi 为何失败）
+                        format!("主通道: {e}；降级: {legacy}")
+                    })
             }
         }
     }

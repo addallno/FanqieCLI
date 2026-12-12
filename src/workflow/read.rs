@@ -2619,7 +2619,8 @@ fn draw_zen(f: &mut Frame, rd: &Reader) {
     f.render_widget(block, area);
     // m1411②：TTS bar 嵌顶框框线行右端（覆盖──，距┐1 空格=与底框进度对称）
     if let Some(bar) = tts_bar(rd) {
-        let bw = bar.width() as u16;
+        // m1412：限宽防超长错误 toast 盖住章标题（Paragraph 从左画=头部保留尾截）
+        let bw = (bar.width() as u16).min(area.width.saturating_sub(4));
         let x = area.right().saturating_sub(2 + bw);
         f.render_widget(
             Paragraph::new(bar),
@@ -2951,7 +2952,8 @@ fn draw_content(f: &mut Frame, rd: &Reader, area: Rect) {
     f.render_widget(block, area);
     // m1411②：TTS bar 嵌顶框框线行右端（覆盖──，距┐1 空格=与底框进度对称）
     if let Some(bar) = tts_bar(rd) {
-        let bw = bar.width() as u16;
+        // m1412：限宽防超长错误 toast 盖住章标题（Paragraph 从左画=头部保留尾截）
+        let bw = (bar.width() as u16).min(area.width.saturating_sub(4));
         let x = area.right().saturating_sub(2 + bw);
         f.render_widget(
             Paragraph::new(bar),

@@ -390,7 +390,14 @@
 132. **🐛 预览评论永远 overview 截断样式（m1411 用户 bug）** — 用户原话：「他的评论显示无论什么时候都只会显示成overview样式的，被截断的不平整的一条评论的样子，尽管这条评论可能很长」——根因=shelf_overview 的 comments_text 只取 `/reviews` 前 2 条×80 字+换行拍平（`replace('\n'," ")`）；完整评论走 `fq info comments`（discover::comments books/{id}/reviews）。修复方向=预取时存全量评论 JSON（或展开时按需拉取），预览摘要保持现状、**展开详情显示完整多行评论+可滚动**。与 131② 预览展开设计关联，一并重议后实现。
 133. **🎨 底框书名两旁空格上色（m1411 用户）** — 用户原话：「对于阅读一本书时下方的书名的显示，它两旁的空格应该也是有颜色的，也就是和上方显示章节名是对齐的」——frame_status_line 原 `raw(" ")+书名+raw(" ")` 三 span 无色 → **已改** `styled(" {书名} ", status_book_style)` 整块（与上框 ` {章名} ` 结构对齐），测试同步 7→5 span。**随 v0.48.31 发版**。
     - **v0.48.31 发版完成证据**：commit d46f82a（回滚39④+书名色）→bump 712bba8→tag→CI run 48941641553 RC=0→release sha `b36f17076da3f667e4d5fa65aa58311e0a13f5f4bdaef04471f000b38621f994`→47.95 `~/cmd/fq` sha 字节对+`fq 0.48.31`✓（教训：`timeout N gh release download` 被杀会留 1.18MB 截断文件且管道掩盖退出码——**download 后必须 stat 大小对 15019592**）。**平板部署失败=已离网**（47.95 侧 ping No route to host，用户预告30分钟窗口已过）——平板现为 v0.48.30（含动画修复），回滚+书名色待下次同局域网 scp 补。
+135. **🐛 平板 TTS fetch_audio 失败（m1412 用户反馈，原话截断）**：
+    - 用户在平板实测按 t：`──⚠ TTS: fetch_audio: 重试2次后失败: 请求失败: error sending request for url (http://101.35.133.34:…`——音频拉取请求失败（IP 101.35.133.34 腾讯云），本机/平板网络差异（HTTP 明文/超时/DNS/该节点不可达）待查。
+    - 状态：[ ] 排查 fetch_audio URL 与重试逻辑 → 本机 curl 复现 → 定位平板侧网络差异 → 修。
+    - **已查明（m1412 本机证据）**：①`101.35.133.34:5000` 第三方源**整体挂了**（本机 ping 100% loss、TCP Trying 后不通）——config `audio_content_url` 唯一第三方源，降级必死；②本机 TTS 正常开播（tmux bar `▶ 00:05/∞`）= fqapi 主通道（进程内直连官方，`/api/v1/audio/books/{b}/chapters/{i}`，无 cookie）活着；③平板报错停在 101 = **平板上 fqapi 主通道也失败**才降级，真原因被 verbose 吞（`log_fallback` 仅 -v 打印）。
+    - **行动**：a) fetch_audio 错误透传主通道原因（非 -v 也能看到 fqapi 失败真因）→ 发版；b) 平板上线后让用户跑 `fq view <id> -r 34-34 -v` 按 t 贴 `[verbose] fqapi audio 失败` 行 → 定位平板侧根因（网络/时间戳/设备池候选）。
+
 134. **🔍 TTS 浮动栏「新版本没有」待确认（m1411 用户反馈）** — 用户原话：「这是我之前对tts浮动栏的要求，但似乎新版本中并没有。就是说它应该是上下是对称的」——本机 tmux 实测 v0.48.30 工作区**浮动栏存在**（播放中第2行右 `── ▶ 00:04/∞ 段111/111 ──`、非 TTS 回原样）；「上下对称」=上框内 dash 浮动段与下框 status bar 呼应（现设计即此）。待用户确认：① 测的设备/版本（平板已部署 v0.48.30）② 是否按 t 开播成功 ③ 「对称」是否要求位置调整（如挪到顶框 title 行右端）。键位确认（m1411 重申）：Enter=打断重播、t=退出/再按重开——**已实现且实测过**（v0.48.29 ②）。
+    - **根因+修复（m1411 英文反馈「pressing t shows as part of the chapter title / not a bar like the one down the screen / move to right side」）**：①TTS toast（msg 以 TTS 开头）原进 title=「part of chapter title」；②浮动栏在内容区行2≠「像底框那样的 bar」。**修复（commit 81164cc，v0.48.32）**：`tts_float_line→tts_bar`——bar **嵌顶框框线行右端**（block render 后覆盖──、距┐1空格，仿底框 status 上下对称）；TTS 类 msg 不进 title 改走 bar；TtsStop 退出即清 TTS toast（原 msg 无 TTL 残留）。tmux 实测：开播 `┌ 034.章名─  ▶ 00:05/∞ 段111/111 ──┐`、倍速 toast 并入 bar、t 退出回原样。键位（Enter/t）确认已实现。
 
 ## 附录：自 OpenCode config TODO 合并（2026-12-12）
 
