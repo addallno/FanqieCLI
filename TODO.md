@@ -397,6 +397,7 @@
     - **行动**：a) fetch_audio 错误透传主通道原因（非 -v 也能看到 fqapi 失败真因）→ 发版；b) 平板上线后让用户跑 `fq view <id> -r 34-34 -v` 按 t 贴 `[verbose] fqapi audio 失败` 行 → 定位平板侧根因（网络/时间戳/设备池候选）。
 
 134. **🔍 TTS 浮动栏「新版本没有」待确认（m1411 用户反馈）** — 用户原话：「这是我之前对tts浮动栏的要求，但似乎新版本中并没有。就是说它应该是上下是对称的」——本机 tmux 实测 v0.48.30 工作区**浮动栏存在**（播放中第2行右 `── ▶ 00:04/∞ 段111/111 ──`、非 TTS 回原样）；「上下对称」=上框内 dash 浮动段与下框 status bar 呼应（现设计即此）。待用户确认：① 测的设备/版本（平板已部署 v0.48.30）② 是否按 t 开播成功 ③ 「对称」是否要求位置调整（如挪到顶框 title 行右端）。键位确认（m1411 重申）：Enter=打断重播、t=退出/再按重开——**已实现且实测过**（v0.48.29 ②）。
+    - **设计修正（m1413 用户给设计图拍板）**：bar 应在**底框 status 进度位**（`└ 书名 ── -- 1/1章 · 148/163行 -- ┘` 同款 dash 靠右嵌框线），非顶框——m1411② 做到顶框=理解偏。**实现（commit 9361031，v0.48.34）**：`tts_bar→tts_bar_content` 进 `frame_status_line` 进度位替换；超长报错 **marquee 限宽滚动**（60ms/列时间相位，非截断）；fill 按 bar 实宽重算防 ┘ 截断；TTS 错误态 150ms 周期重绘驱动滚动。+2 单测，tmux 四态实测 ✓。
     - **根因+修复（m1411 英文反馈「pressing t shows as part of the chapter title / not a bar like the one down the screen / move to right side」）**：①TTS toast（msg 以 TTS 开头）原进 title=「part of chapter title」；②浮动栏在内容区行2≠「像底框那样的 bar」。**修复（commit 81164cc，v0.48.32）**：`tts_float_line→tts_bar`——bar **嵌顶框框线行右端**（block render 后覆盖──、距┐1空格，仿底框 status 上下对称）；TTS 类 msg 不进 title 改走 bar；TtsStop 退出即清 TTS toast（原 msg 无 TTL 残留）。tmux 实测：开播 `┌ 034.章名─  ▶ 00:05/∞ 段111/111 ──┐`、倍速 toast 并入 bar、t 退出回原样。键位（Enter/t）确认已实现。
 
 ## 附录：自 OpenCode config TODO 合并（2026-12-12）

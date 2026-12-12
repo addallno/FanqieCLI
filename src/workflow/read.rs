@@ -171,6 +171,22 @@ fn tts_bar_content(rd: &Reader) -> Option<String> {
     (!s.is_empty()).then_some(s)
 }
 
+/// m1414：顶框右上角 TTS bar——用户拍板「move it at the right corner, and use
+/// the same style characters」：status 同款 ASCII dash `---- … ----` 包围、
+/// 靠右贴 ┐（距框线 2 空隙），超宽 marquee 滚动。avail=顶框可用宽（扣章名）。
+fn tts_bar_line(rd: &Reader, avail: u16) -> Option<Line<'static>> {
+    let content = tts_bar_content(rd)?;
+    let now_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis())
+        .unwrap_or(0) as u64;
+    let body = marquee(&content, avail.saturating_sub(6).max(4), now_ms / 60);
+    Some(Line::from(Span::styled(
+        format!("---- {body} ----"),
+        util::fg_t(rd.theme.status),
+    )))
+}
+
 /// m1413：滚动窗口——文本显示宽 > avail 时按列循环滚动（offset=列相位，
 /// 调用方用时间推移），否则原样返回。双份拼接 + " · " 间隔保证循环连续。
 fn marquee(text: &str, avail: u16, offset: u64) -> String {
@@ -2640,6 +2656,25 @@ fn draw_zen(f: &mut Frame, rd: &Reader) {
         body,
     );
     f.render_widget(block, area);
+    // m1414：顶框右上角 TTS bar（---- 风格，avail 扣章名防撞）
+    if let Some(bar) = tts_bar_line(
+        rd,
+        // 6 = 框线2 + title前后空格2 + 间隙2（panel_block title 渲染为 ` {t} `）
+        area.width
+            .saturating_sub(6 + Span::raw(ch_title.clone()).width() as u16),
+    ) {
+        let bw = bar.width() as u16;
+        let x = area.right().saturating_sub(2 + bw);
+        f.render_widget(
+            Paragraph::new(bar),
+            Rect {
+                x,
+                y: area.top(),
+                width: bw,
+                height: 1,
+            },
+        );
+    }
 }
 
 /// 行号语义（107②→111①）：光标段**末行**/总行——读到哪=段末；
@@ -2785,23 +2820,7 @@ fn truncate_width(s: &str, max_w: usize) -> String {
 /// 底框状态行（109）：左书名（亮蓝——用户 m0443 初提蓝色、避开 title 青/selected 品红/status 黄）
 /// + 中─填充（border）+ 右进度（status）。
 fn frame_status_line(rd: &Reader, width: u16) -> Line<'static> {
-    let (b, mut fill, mut p) = frame_status_fit(rd, width);
-    // m1413：TTS 活跃 → 进度位换 TTS bar（底框右端，dash 包围仿 status）；
-    // 超宽走 marquee 滚动（60ms/列，时间相位零状态）。
-    // fill 须按 bar 实宽重算——fit 的 fill 按原进度估，bar 更宽会超框被 ┘ 截断
-    // （预算同 fit：width-4 = 书名wb + fill + 2空格 + p）。
-    if let Some(content) = tts_bar_content(rd) {
-        let wb = Span::raw(format!(" {b} ")).width() as u16;
-        let now_ms = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_millis())
-            .unwrap_or(0) as u64;
-        let p_budget = width.saturating_sub(4 + wb + 2);
-        let body = marquee(&content, p_budget.saturating_sub(6).max(4), now_ms / 60);
-        let p_w = 6 + Span::raw(body.clone()).width() as u16;
-        fill = fill_dots(width.saturating_sub(4 + wb + 2 + p_w) as usize);
-        p = format!("---- {body} ----");
-    }
+    let (b, fill, p) = frame_status_fit(rd, width);
     Line::from(vec![
         // m1411：书名两旁空格并入高亮块（与上框 ` {章名} ` 结构对齐，空格也有色）
         Span::styled(format!(" {b} "), rd.status_book_style), // 115④ config 高亮（默认高亮块）
@@ -2974,6 +2993,25 @@ fn draw_content(f: &mut Frame, rd: &Reader, area: Rect) {
         para_area,
     );
     f.render_widget(block, area);
+    // m1414：顶框右上角 TTS bar（---- 风格，avail 扣章名防撞）
+    if let Some(bar) = tts_bar_line(
+        rd,
+        // 6 = 框线2 + title前后空格2 + 间隙2（panel_block title 渲染为 ` {t} `）
+        area.width
+            .saturating_sub(6 + Span::raw(ch_title.clone()).width() as u16),
+    ) {
+        let bw = bar.width() as u16;
+        let x = area.right().saturating_sub(2 + bw);
+        f.render_widget(
+            Paragraph::new(bar),
+            Rect {
+                x,
+                y: area.top(),
+                width: bw,
+                height: 1,
+            },
+        );
+    }
 }
 
 /// ?/h 全屏帮助框（批C③，m0137）：一个大框叙述 UI；键位明细只在
@@ -3703,19 +3741,26 @@ mod tests {
         // 非 TTS：原进度
         let plain = frame_status_line(&rd, 60);
         assert!(!plain.spans[3].content.contains("⚠"), "非 TTS 不应有 bar");
-        // TTS toast：进度位换 bar
+        // m1414：TTS 时 status 仍是章行进度（bar 挪顶框右上角，不占底框）
         rd.msg = "TTS: 倍速 1.25×".into();
-        let bar = frame_status_line(&rd, 60);
-        let p = bar.spans[3].content.as_ref();
+        let st = frame_status_line(&rd, 60);
         assert!(
-            p.starts_with("---- ") && p.ends_with(" ----"),
-            "bar 应 dash 包围: {p}"
+            !st.spans[3].content.contains("⚠"),
+            "status 不应含 bar: {}",
+            st.spans[3].content
         );
+        assert!(st.spans[0].content.contains("测试书名"), "书名保留");
+        // 顶框右上角 bar：status 同款 ---- 包围 + toast（去 TTS: 前缀）
+        let bar = tts_bar_line(&rd, 40).expect("TTS 态应有顶框 bar");
+        let t = bar.spans[0].content.as_ref();
         assert!(
-            p.contains("⚠ 倍速 1.25×"),
-            "bar 应含 toast（去 TTS: 前缀）: {p}"
+            t.starts_with("---- ") && t.ends_with(" ----"),
+            "bar 应 ---- 包围: {t}"
         );
-        assert!(bar.spans[0].content.contains("测试书名"), "书名保留");
+        assert!(t.contains("⚠ 倍速 1.25×"), "bar 应含 toast: {t}");
+        // 非 TTS：无 bar
+        rd.msg.clear();
+        assert!(tts_bar_line(&rd, 40).is_none(), "非 TTS 无 bar");
     }
 
     #[test]
