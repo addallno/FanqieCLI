@@ -669,6 +669,15 @@ async fn dl_one(
     Err(last_err)
 }
 
+/// 缓存文件是否仍是密文（TODO 136：m1279 修复前的历史版本曾把未解密密文
+/// 落盘，缓存命中只查非空就直接播=杂音——命中密文一律删掉重拉）。
+/// 读失败按非密文处理（让后续下载/播放路径自己报错）。
+pub fn cache_ciphertext(path: &std::path::Path) -> bool {
+    std::fs::read(path)
+        .map(|d| fqapi_core::endpoints::video::needs_cenc_decrypt(&d))
+        .unwrap_or(false)
+}
+
 /// CENC 加密音频就地解密（密钥来自 fqapi playinfo 的 `key_hex`）。
 ///
 /// 明文流（`key_hex` 空）或非 mp4 容器直接返回 Ok。
@@ -1493,6 +1502,20 @@ fn run_edge_tts(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 136：缓存密文检测——明文/缺失 → false（不误删正常缓存）。
+    /// 密文→true 正例由真实下载文件实证（needs_cenc_decrypt 同函数在解密链
+    /// 对 sinf=1 真文件返回 true）；手造 stsd/enca box 树过重不入单测。
+    #[test]
+    fn cache_ciphertext_keeps_plain_and_missing() {
+        let dir = std::env::temp_dir().join(format!("fq_cmt_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let plain = dir.join("b.m4a");
+        std::fs::write(&plain, b"\x00\x00\x00\x18ftypmp42\x00\x00\x00\x00mp42isom").unwrap();
+        assert!(!cache_ciphertext(&plain), "明文应判非密文（防误删）");
+        assert!(!cache_ciphertext(&dir.join("missing.m4a")), "不存在→false");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     /// m1393②：speech 行尾最大 start ms（真人/原书 tp 末句 end 比例）。
     #[test]

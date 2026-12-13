@@ -1771,14 +1771,18 @@ fn tts_prefetch(rd: &Reader, api: &Client, cache_days: u32, tone: usize) {
                         }
                     }
                 }
-                // 已有非空缓存→直接可播
+                // 已有非空缓存→直接可播；但密文缓存（历史版本遗留）删掉重拉（136）
                 if let Some(hit) = ["m4a", "mp3", "ogg"].iter().find_map(|e| {
                     let p = dir.join(format!("{item2}.{e}"));
                     p.metadata()
                         .is_ok_and(|m| m.len() > 0)
                         .then(|| p.to_string_lossy().into_owned())
                 }) {
-                    return Ok(hit);
+                    if crate::audio::cache_ciphertext(std::path::Path::new(&hit)) {
+                        let _ = std::fs::remove_file(&hit);
+                    } else {
+                        return Ok(hit);
+                    }
                 }
                 if u.is_empty() {
                     return Err(if rc.is_empty() {
@@ -1843,6 +1847,11 @@ fn tts_local_audio(dir: &std::path::Path, item: &str) -> Option<String> {
     for ext in [".m4a", ".mp3", ".ogg"] {
         let p = dir.join(format!("{item}{ext}"));
         if p.metadata().is_ok_and(|m| m.len() > 0) {
+            // 136：密文缓存（历史版本遗留未解密）删除并跳过——绝不播杂音
+            if crate::audio::cache_ciphertext(&p) {
+                let _ = std::fs::remove_file(&p);
+                continue;
+            }
             return Some(p.to_string_lossy().into());
         }
     }
