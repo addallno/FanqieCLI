@@ -599,8 +599,26 @@ impl Client {
     }
 
     async fn core_content(&self, book_id: &str, item_id: &str) -> Result<String, String> {
-        // 正文短超时：单章数据量小，10s 不到即视为失败走降级
-        let v = core_json_ms(&format!("/api/v1/chapters/{}", item_id), "", 10_000).await?;
+        // 正文短超时：单章数据量小，10s 不到即视为失败走降级；
+        // book_id 透传（137）：core 内 fallback（full mget / 解密兜底）需要它。
+        let v = match core_json_ms(
+            &format!("/api/v1/chapters/{}", item_id),
+            &format!("book_id={book_id}"),
+            10_000,
+        )
+        .await
+        {
+            Ok(v) => v,
+            Err(e) => {
+                // 137：full/v 单域名（reading.snssdk.com）失败/空回时先走
+                // novelfm-hl mget（异域名，匿名可用，TODO24 实测），别直接降级第三方死源。
+                let q = format!("book_id={book_id}&item_ids={item_id}");
+                match core_json_ms("/api/v1/chapters/full", &q, 10_000).await {
+                    Ok(v2) if find_str(&v2, &["content"]).is_some() => v2,
+                    _ => return Err(e),
+                }
+            }
+        };
         let content = find_str(&v, &["content"]).ok_or("未获取到正文")?;
         if self.cache_enabled {
             let dir = self.cache_dir.join(book_id); // 12f：按书分目录
