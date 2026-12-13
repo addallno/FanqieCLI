@@ -32,17 +32,34 @@ async fn handle_single(
     book_id_hint: &str,
 ) -> ApiResult<Value> {
     let up = Upstream::new(ctx.up.clone());
-    let (raw, dev) = up
-        .raw_with_device(&UpstreamRequestSpec {
-            mode: UpstreamMode::DeviceSigned,
-            raw_url: Some(build_content_url(item_id, api_type)),
-            headers: dragon_read_headers(),
-            ..Default::default()
-        })
-        .await?;
-
-    let mut payload: Value = serde_json::from_slice(&raw)
-        .map_err(|e| ApiError::Internal(format!("parse upstream json: {e}")))?;
+    // full 域名（reading.snssdk.com）单点：平板实测该网络出口对签名请求回
+    // 空 200（parse EOF）——失败/坏体一律换 batch 域名（api5 fqnovel）兜底。
+    let spec = UpstreamRequestSpec {
+        mode: UpstreamMode::DeviceSigned,
+        raw_url: Some(build_content_url(item_id, api_type)),
+        headers: dragon_read_headers(),
+        ..Default::default()
+    };
+    let (raw, dev) = match up.raw_with_device(&spec).await {
+        Ok(x) => x,
+        Err(e) => {
+            if api_type == "full" {
+                log::warn!("content full request failed ({e}), fallback batch");
+                return handle_batch(ctx, item_id, book_id_hint).await;
+            }
+            return Err(e);
+        }
+    };
+    let mut payload: Value = match serde_json::from_slice(&raw) {
+        Ok(v) => v,
+        Err(e) => {
+            if api_type == "full" {
+                log::warn!("content full parse failed ({e}), fallback batch");
+                return handle_batch(ctx, item_id, book_id_hint).await;
+            }
+            return Err(ApiError::Internal(format!("parse upstream json: {e}")));
+        }
+    };
     drop(raw);
     let content = payload
         .get("data")
