@@ -981,21 +981,35 @@ pub async fn fetch_timepoint(
                 .send()
                 .await
             else {
+                // 138 取证（m1426）：组合失败入 rust.log
+                log::warn!("timepoint {host} rt{rt} book={book_id}: send fail");
                 continue; // 网络失败试下一组合
             };
             let Ok(txt) = resp.text().await else {
+                log::warn!("timepoint {host} rt{rt} book={book_id}: body read fail");
                 continue;
             };
             let Ok(v) = serde_json::from_str::<serde_json::Value>(&txt) else {
-                continue; // 非 JSON（错误页/空 body）试下一组合
+                // 空 body/错误页（坏节点 EOF 实锤点）
+                log::warn!(
+                    "timepoint {host} rt{rt} book={book_id}: non-json ({}B): {:.80}",
+                    txt.len(),
+                    txt
+                );
+                continue;
             };
             if v.get("code").and_then(|c| c.as_i64()) == Some(0) {
                 return timepoint_to_speech(&v, content, heading);
             }
             // code≠0（101041 AUDIO_SYNC_NOT_SUPPORT / 101042 NOT_READY /
             // 101049 TTS_MAY_HASNT_PRODUCT…）→ 试下一组合
+            log::warn!(
+                "timepoint {host} rt{rt} book={book_id}: code {}",
+                v.get("code").and_then(|c| c.as_i64()).unwrap_or(-1)
+            );
         }
     }
+    log::warn!("timepoint ALL-FAIL book={book_id} item={item_id} tone={tone}");
     None
 }
 

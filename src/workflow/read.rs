@@ -127,14 +127,31 @@ fn tts_tick(rd: &mut Reader, height: u16) -> bool {
             }
         }
     }
-    // 33c-ii：段尽→续下一段（末段/启动失败停）
-    let finished = rd.tts.as_ref().is_some_and(|t| t.pos_ms >= t.dur_ms);
-    if finished {
+    // 153（m1426）：mpv 自然退出=段播完——末段 dur=u64::MAX tick 永不触发，
+    // 原「靠 mpv 退出续段」无监听=152 死代码根因；try_wait 收割到已退出即 finished。
+    let mpv_done = rd
+        .tts_child
+        .as_mut()
+        .is_some_and(|c| c.try_wait().ok().flatten().is_some());
+    // 33c-ii：段尽→续下一段（mpv 退出或 tick 到时）
+    let finished = mpv_done || rd.tts.as_ref().is_some_and(|t| t.pos_ms >= t.dur_ms);
+    if finished && rd.tts.is_some() {
         let next = rd.tts.as_ref().map(|t| t.para + 1).unwrap_or(0);
         let total = rd.tts.as_ref().map(|t| t.total).unwrap_or(0);
-        if next < total && tts_start_segment(rd, next, 0).is_ok() {
-            // 续段成功
-        } else if next >= total && rd.cur + 1 < rd.chs.len() {
+        if next < total {
+            // 139（m1425）：无轴段（省略号行）启动失败 → 逐段跳过，全败才停
+            let mut n = next;
+            while n < total {
+                if tts_start_segment(rd, n, 0).is_ok() {
+                    break;
+                }
+                n += 1;
+            }
+            if n >= total {
+                kill_tts_child(rd);
+                rd.tts = None;
+            }
+        } else if rd.cur + 1 < rd.chs.len() {
             // 152（m1425）：末段播完有下章 → 自动切下章，load+prefetch 就绪后
             // 由上方 tts_auto_next 重试起播段 0（连续听书）
             kill_tts_child(rd);
@@ -1861,6 +1878,10 @@ fn tts_prefetch(rd: &Reader, api: &Client, cache_days: u32, tone: usize) {
             root_cause = "timepoint 无轴(rt1/rt2 全败)".into();
         } else if speech.is_none() {
             root_cause = format!("{root_cause}; timepoint 无轴");
+        }
+        // 138 取证（m1426）：预取双失败根因入 rust.log（UI marquee 截断看不全）
+        if !root_cause.is_empty() {
+            log::warn!("tts prefetch fail book={book} item={item}: {root_cause}");
         }
         let url = {
             let u = audio_url.clone();
@@ -5586,6 +5607,60 @@ mod tts_state_tests {
         rd.cur = 0;
         tts_tick(&mut rd, 24);
         assert!(rd.tts_auto_next.is_none(), "用户切走自动失效");
+    }
+
+    /// 153（m1426）：mpv 自然退出（用立即退出的 true 模拟段播完）触发段尽——
+    /// 末段 dur=u64::MAX 时 tick 不触发，必须靠 try_wait。
+    #[test]
+    fn tick_mpv_exit_triggers_finish() {
+        // 单章：mpv 退出 → 停（现状路径）
+        let mut rd = rd_with_tts(false, 5);
+        rd.tts.as_mut().unwrap().dur_ms = u64::MAX; // 末段：tick 永不触发
+        rd.tts_child = Some(std::process::Command::new("true").spawn().unwrap());
+        std::thread::sleep(std::time::Duration::from_millis(50)); // 等进程退出
+        tts_tick(&mut rd, 24);
+        assert!(rd.tts.is_none(), "mpv 退出应触发段尽并停（单章）");
+        assert!(rd.tts_child.is_none(), "child 已收割");
+
+        // 多章：mpv 退出 → 自动切下章 + 续播标记（152 路径激活）
+        let chs = (0..2)
+            .map(|i| Chapter {
+                index: i + 1,
+                item_id: format!("c{i}"),
+                title: format!("第{}章", i + 1),
+            })
+            .collect();
+        let mut rd = Reader::new("b".into(), chs);
+        rd.lines = (0..100).map(|i| Line::from(format!("L{i}"))).collect();
+        rebuild_paras(&mut rd);
+        rd.tts = Some(TtsPlay {
+            speed: 1.0,
+            para: 0,
+            total: 1,
+            line: 0,
+            pos_ms: 0,
+            dur_ms: u64::MAX,
+            paused: false,
+            follow: false,
+        });
+        rd.tts_child = Some(std::process::Command::new("true").spawn().unwrap());
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        tts_tick(&mut rd, 24);
+        assert_eq!(rd.cur, 1, "mpv 退出自动切下章");
+        assert_eq!(rd.tts_auto_next, Some((200, 1)), "续播标记激活");
+        assert!(rd.need_load);
+    }
+
+    /// 139（m1425）：续段时无轴段（start 全败）→ 跳过循环全败才停，不卡中间。
+    #[test]
+    fn tick_skip_unplayable_segments() {
+        let mut rd = rd_with_tts(false, 5);
+        // slot 空 → start_segment 对任何段都失败（模拟全章无轴）
+        rd.tts.as_mut().unwrap().para = 0;
+        rd.tts.as_mut().unwrap().total = 5;
+        rd.tts.as_mut().unwrap().dur_ms = 100; // tick 触发 finished
+        tts_tick(&mut rd, 24);
+        assert!(rd.tts.is_none(), "全败跳过后停（不卡在失败段）");
     }
 
     /// 151（m1425）：加载期动作白名单——退出/视图/TTS 控制放行，
