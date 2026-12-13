@@ -393,6 +393,11 @@
     - **v0.48.31 发版完成证据**：commit d46f82a（回滚39④+书名色）→bump 712bba8→tag→CI run 48941641553 RC=0→release sha `b36f17076da3f667e4d5fa65aa58311e0a13f5f4bdaef04471f000b38621f994`→47.95 `~/cmd/fq` sha 字节对+`fq 0.48.31`✓（教训：`timeout N gh release download` 被杀会留 1.18MB 截断文件且管道掩盖退出码——**download 后必须 stat 大小对 15019592**）。**平板部署失败=已离网**（47.95 侧 ping No route to host，用户预告30分钟窗口已过）——平板现为 v0.48.30（含动画修复），回滚+书名色待下次同局域网 scp 补。
 152. **⚡ TTS 章末自动续播下一章（m1425 用户）** — 「tts 播放到一章的最末尾时，如果还有下一章，那么就自动从下一章的开头开始播放」——末段播完（para+1==total 且有下章）→ 自动 load 下章 + tts_prefetch + 从段 0 起播（follow 态连续听书）；无下章维持现状（停/回开头待定=停）。`[x]` ✅ 待批次发版（tts_tick 自动切章+标记重试起播，(n,want) 目标校验）
 
+157. **🐛 @history 只显示 book id 无法识别（m1428 用户）** — 「@history show just book id instead of name, that how can I recongnize the one I need to find?」——历史列表显示纯 book id，需带书名（id+书名 或书名为主 id 为辅）；查 history 存储是否含 title，无则存入/查 shelf 缓存补名。`[x]` ✅ 待批次发版（上游防御取名+shelf 快照/书签本地补名，仍空回退 id）
+156. **🐛 TTS 两设备均不稳定（m1428 用户泛反馈）** — 「tts on two of my devices all behave unstable」——无具体症状；153/154/155 修复（mpv 退出监听/变速假设/预取等待）待双端复验，复发需具体现象（卡/停/无声/报错文本）+ rust.log。**进展（m1428）**：用户确认两设备均不稳定但无细节；153/154/155 三修复已上线待复验。`[ ]`
+
+155. **⚡ 按 t 预取等待态：盲文加载动画+自动起播（m1427 用户）** — 「I wish it not tips me prefetching and wait to press t, but give a progress bar with braille loading style, and auto play after fetching, after I pressed t.」——按 t 时槽未就绪：不再提示「稍候再按 t」，改为 bar 显示 braille spinner 动画（⠋⠙⠹… loading 风格）+「预取音频中…」，预取完成**自动起播**（复用 152 tts_auto_next 标记，目标=当前章）；预取失败仍显示根因。真字节进度条若需再迭代（下载进度未暴露共享态）。`[x]` ✅ 待批次发版（槽空+预取中→等待标记400t+braille spinner，就绪自动起播；根因/本地书照旧报错）
+
 154. **🐛 v0.48.41 变速失效（m1426 用户）** — 「it cannot change speed now」——[`]/`]` 按下 speed 不变或 bar 无反馈；v0.48.41 改动涉及 tts_bar_content（142 图标）/SpeedAdj 未动，需 diff 定位回归点（或 mpv_set_prop("speed") 失效）。**假设（m1426）**：SpeedAdj 分支 diff 未动（完好），疑用户处于末段 mpv 已死态——IPC 无目标故表象变速失效；153 修复后复验，仍坏再独立查 IPC。`[ ]`
 153. **🐛 v0.48.41 自动换章仍不生效（m1426 用户）** — 「it still cannot auto change the chapter to the next for tts」——152 已上线仍不换章：疑末段 dur_ms=u64::MAX（mpv 播到尾，靠 mpv 退出续段而非 tick pos_ms>=dur_ms）→ finished 永不触发 → 152 分支进不去；需找 mpv 退出监听路径并把 152 挂上。`[x]` ✅ 待批次发版（tts_tick mpv try_wait 监听——末段 dur=MAX 唯一触发点，152 分支由此激活）
 

@@ -108,18 +108,25 @@ fn tts_tick(rd: &mut Reader, height: u16) -> bool {
         if rd.cur != want {
             rd.tts_auto_next = None;
         } else if rd.tts.is_none() && !rd.loading {
+            // 155：等待态推进 braille spinner 相位（bar 每帧取 loading_ticks）
+            rd.loading_ticks = rd.loading_ticks.wrapping_add(1);
             match tts_start_segment(rd, 0, 0) {
                 Ok(()) => {
                     rd.tts_auto_next = None;
+                    rd.msg.clear();
                     changed = true;
                 }
                 Err(e) => {
                     // prefetch 已失败（tts_err 写入根因）或重试耗尽 → 放弃并提示
                     let prefetched_failed =
                         rd.tts_err.lock().ok().and_then(|g| g.clone()).is_some();
-                    if prefetched_failed || n == 0 {
+                    if prefetched_failed {
                         rd.tts_auto_next = None;
                         rd.msg = format!("TTS: {e}");
+                    } else if n == 0 {
+                        // 155：超时（预取迟迟未完成）——占位文案无意义，给明确超时
+                        rd.tts_auto_next = None;
+                        rd.msg = "TTS: 音频预取超时（60s）".into();
                     } else {
                         rd.tts_auto_next = Some((n - 1, want));
                     }
@@ -229,6 +236,14 @@ fn tts_bar_content(rd: &Reader) -> Option<String> {
         if !toast.is_empty() {
             s.push_str(&format!(" ·{mark}{toast}"));
         }
+    } else if rd.tts_auto_next.is_some() {
+        // 155（m1427）：按 t 后预取等待态——braille spinner 动画（loading_ticks
+        // 相位，tts_tick 推进）+ 文案，替代「稍候再按 t」；就绪自动起播。
+        const SPIN: [char; 10] = ['⠋', '⠙', '⠹', '⠸', '⠼', '⠴', '⠦', '⠧', '⠇', '⠏'];
+        s.push_str(&format!(
+            "{} 预取音频中…",
+            SPIN[(rd.loading_ticks as usize) % SPIN.len()]
+        ));
     } else if rd.msg.starts_with("TTS") {
         s.push_str(&format!("{}{toast}", mark.trim_start()));
     }
@@ -1599,7 +1614,21 @@ fn apply_action(act: Action, rd: &mut Reader, height: u16) -> bool {
             // 33c：从光标段播放；播放中=打断重播（m1223⑤）
             rd.tts_auto_next = None; // 152：用户主动开播，取消自动续播等待
             if let Err(e) = tts_start_segment(rd, rd.cursor, 0) {
-                rd.msg = format!("TTS: {e}");
+                // 155（m1427）：槽空且预取未出根因 → 等待自动起播（盲文 spinner），
+                // 不再提示「稍候再按 t」；本地书（无预取）与真失败照旧报错。
+                let prefetching = rd.tts_err.lock().ok().and_then(|g| g.clone()).is_none();
+                let slot_empty = rd
+                    .tts_slot
+                    .lock()
+                    .map(|g| g.0.is_none() || g.1.is_none())
+                    .unwrap_or(false);
+                let local_book = rd.local.is_some() || rd.local_mem.is_some();
+                if slot_empty && prefetching && !local_book {
+                    rd.tts_auto_next = Some((400, rd.cur)); // 60s @150ms
+                    rd.msg = "TTS: 预取音频中…".into(); // 触发 150ms tick 路径
+                } else {
+                    rd.msg = format!("TTS: {e}");
+                }
             } else {
                 rd.msg.clear();
             }
@@ -5661,6 +5690,51 @@ mod tts_state_tests {
         rd.tts.as_mut().unwrap().dur_ms = 100; // tick 触发 finished
         tts_tick(&mut rd, 24);
         assert!(rd.tts.is_none(), "全败跳过后停（不卡在失败段）");
+    }
+
+    /// 155（m1427）：按 t 槽空+预取中 → 等待自动起播（标记+文案），不提示重按；
+    /// 预取已出根因/本地书 → 照旧报错。
+    #[test]
+    fn tts_play_from_waits_for_prefetch() {
+        let mut rd = rd_with_tts(false, 5);
+        rd.tts = None;
+        rd.tts_slot.lock().unwrap().0 = None; // 槽空
+        rd.tts_err.lock().unwrap().clone_from(&None); // 预取未出根因
+        apply_action(Action::TtsPlayFrom, &mut rd, 24);
+        assert_eq!(rd.tts_auto_next, Some((400, 0)), "槽空+预取中 → 等待标记");
+        assert!(
+            rd.msg.contains("预取音频中"),
+            "文案不再提示重按: {}",
+            rd.msg
+        );
+
+        // 预取已失败（err 有根因）→ 报错无标记
+        let mut rd2 = rd_with_tts(false, 5);
+        rd2.tts = None;
+        rd2.tts_slot.lock().unwrap().0 = None;
+        *rd2.tts_err.lock().unwrap() = Some("fetch_audio: boom".into());
+        apply_action(Action::TtsPlayFrom, &mut rd2, 24);
+        assert!(rd2.tts_auto_next.is_none(), "真失败不等待");
+        assert!(
+            rd2.msg.contains("fetch_audio: boom"),
+            "显示根因: {}",
+            rd2.msg
+        );
+    }
+
+    /// 155：bar 等待态显示 braille spinner + 文案。
+    #[test]
+    fn tts_bar_waiting_spinner() {
+        let mut rd = rd_with_tts(false, 5);
+        rd.tts = None;
+        rd.tts_auto_next = Some((400, 0));
+        rd.msg = "TTS: 预取音频中…".into();
+        let bar = tts_bar_content(&rd).expect("等待态应有 bar");
+        assert!(bar.contains("预取音频中"), "bar 文案: {bar}");
+        assert!(
+            bar.chars().any(|c| ('\u{2800}'..='\u{28ff}').contains(&c)),
+            "braille spinner 字符: {bar}"
+        );
     }
 
     /// 151（m1425）：加载期动作白名单——退出/视图/TTS 控制放行，

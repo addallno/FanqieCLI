@@ -1758,7 +1758,7 @@ pub async fn alias_list(section: &str) -> Result<Vec<(String, String)>, String> 
             let Some(arr) = find_history_arr(&v) else {
                 return Err("history 结构未知".into());
             };
-            let mut items: Vec<(u64, String)> = arr
+            let mut items: Vec<(u64, String, String)> = arr
                 .iter()
                 .filter_map(|it| {
                     let id = it
@@ -1774,13 +1774,35 @@ pub async fn alias_list(section: &str) -> Result<Vec<(String, String)>, String> 
                         .get("read_timestamp_ms")
                         .and_then(|x| x.as_u64())
                         .unwrap_or(0);
-                    Some((ts, id))
+                    // 157（m1428）：上游 item 若自带书名直接用（防御性取字段）
+                    let name = it
+                        .get("book_name")
+                        .or_else(|| it.get("book_name_str"))
+                        .or_else(|| it.get("title"))
+                        .and_then(|x| x.as_str())
+                        .unwrap_or("")
+                        .to_string();
+                    Some((ts, id, name))
                 })
                 .collect();
-            items.sort_by_key(|(ts, _)| std::cmp::Reverse(*ts));
+            items.sort_by_key(|(ts, _, _)| std::cmp::Reverse(*ts));
+            // 157：本地补名链——shelf 快照 → 书签；仍空由调用方回退 book_id
+            let snap = snap_name_map();
+            let bm: HashMap<String, String> = crate::store::bookmarks().into_iter().collect();
             Ok(items
                 .into_iter()
-                .map(|(_, id)| (id, String::new()))
+                .map(|(_, id, name)| {
+                    let name = if !name.is_empty() {
+                        name
+                    } else {
+                        snap.get(&id)
+                            .map(|(n, _)| n.clone())
+                            .filter(|n| !n.is_empty())
+                            .or_else(|| bm.get(&id).cloned())
+                            .unwrap_or_default()
+                    };
+                    (id, name)
+                })
                 .collect())
         }
         "shelf" => {
