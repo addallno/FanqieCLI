@@ -965,30 +965,36 @@ pub async fn fetch_timepoint(
     );
     let common =
         fqapi_core::endpoints::book::DIRECTORY_READING_QUERY_SUFFIX.replace("{device_id}", &dev);
-    for rt in [2u8, 1u8] {
-        let url = format!(
-            "https://reading.snssdk.com/reading/reader/audio/timepoint/\
-             ?book_id={book_id}&item_id={item_id}&req_type={rt}&tone_id={tone}{common}"
-        );
-        let Ok(resp) = client
-            .get(&url)
-            .header("X-Xs-From-Web", "0")
-            .header(reqwest::header::USER_AGENT, "okhttp/5.0.0-alpha.2")
-            .send()
-            .await
-        else {
-            continue; // 网络失败试另一轨
-        };
-        let Ok(txt) = resp.text().await else {
-            continue;
-        };
-        let Ok(v) = serde_json::from_str::<serde_json::Value>(&txt) else {
-            continue; // 非 JSON（错误页）试另一轨
-        };
-        if v.get("code").and_then(|c| c.as_i64()) == Some(0) {
-            return timepoint_to_speech(&v, content, heading);
+    // 137续：reading.snssdk.com 多 IP 轮询，坏节点（如 36.158）对请求回空 body——
+    // reqwest 视为成功响应不换 IP，应用层只能换域名重试。api5 fqnovel 同 path
+    // 实测 code:0 完整轴（2026-12-13 平板诊断）。
+    for host in ["reading.snssdk.com", "api5-normal-sinfonlineb.fqnovel.com"] {
+        for rt in [2u8, 1u8] {
+            let url = format!(
+                "https://{host}/reading/reader/audio/timepoint/\
+                 ?book_id={book_id}&item_id={item_id}&req_type={rt}&tone_id={tone}{common}"
+            );
+            let Ok(resp) = client
+                .get(&url)
+                .header("X-Xs-From-Web", "0")
+                .header(reqwest::header::USER_AGENT, "okhttp/5.0.0-alpha.2")
+                .send()
+                .await
+            else {
+                continue; // 网络失败试下一组合
+            };
+            let Ok(txt) = resp.text().await else {
+                continue;
+            };
+            let Ok(v) = serde_json::from_str::<serde_json::Value>(&txt) else {
+                continue; // 非 JSON（错误页/空 body）试下一组合
+            };
+            if v.get("code").and_then(|c| c.as_i64()) == Some(0) {
+                return timepoint_to_speech(&v, content, heading);
+            }
+            // code≠0（101041 AUDIO_SYNC_NOT_SUPPORT / 101042 NOT_READY /
+            // 101049 TTS_MAY_HASNT_PRODUCT…）→ 试下一组合
         }
-        // code≠0（101041 AUDIO_SYNC_NOT_SUPPORT / 101049 TTS_MAY_HASNT_PRODUCT…）→ 试另一轨
     }
     None
 }

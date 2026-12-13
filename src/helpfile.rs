@@ -342,6 +342,7 @@ fn view_tui_section() -> String {
     < > 或 n p       上一章 / 下一章
     d u              半页滚动
     g G              章首 / 章尾
+    r                回到正在听的段所在页（TTS 播放中；光标与进度脱节时归位）
     Tab / t / Esc    目录面板，Enter 跳转选中章
   查看
     space            放大光标处图片

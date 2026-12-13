@@ -391,6 +391,28 @@
 132. **🐛 预览评论永远 overview 截断样式（m1411 用户 bug）** — 用户原话：「他的评论显示无论什么时候都只会显示成overview样式的，被截断的不平整的一条评论的样子，尽管这条评论可能很长」——根因=shelf_overview 的 comments_text 只取 `/reviews` 前 2 条×80 字+换行拍平（`replace('\n'," ")`）；完整评论走 `fq info comments`（discover::comments books/{id}/reviews）。修复方向=预取时存全量评论 JSON（或展开时按需拉取），预览摘要保持现状、**展开详情显示完整多行评论+可滚动**。与 131② 预览展开设计关联，一并重议后实现。**完成（v0.48.37 批）**：FullCmt 共享结构（shelf+search 双源）展开时按需拉 `reviews count=50` → `comments_full`（全量条目+逐行缩进+不截断），有书评节则替换、无则补；tmux 实测 Zen 多用户完整多行评论。`[x]` ✅ v0.48.37
 133. **🎨 底框书名两旁空格上色（m1411 用户）** — 用户原话：「对于阅读一本书时下方的书名的显示，它两旁的空格应该也是有颜色的，也就是和上方显示章节名是对齐的」——frame_status_line 原 `raw(" ")+书名+raw(" ")` 三 span 无色 → **已改** `styled(" {书名} ", status_book_style)` 整块（与上框 ` {章名} ` 结构对齐），测试同步 7→5 span。**随 v0.48.31 发版**。
     - **v0.48.31 发版完成证据**：commit d46f82a（回滚39④+书名色）→bump 712bba8→tag→CI run 48941641553 RC=0→release sha `b36f17076da3f667e4d5fa65aa58311e0a13f5f4bdaef04471f000b38621f994`→47.95 `~/cmd/fq` sha 字节对+`fq 0.48.31`✓（教训：`timeout N gh release download` 被杀会留 1.18MB 截断文件且管道掩盖退出码——**download 后必须 stat 大小对 15019592**）。**平板部署失败=已离网**（47.95 侧 ping No route to host，用户预告30分钟窗口已过）——平板现为 v0.48.30（含动画修复），回滚+书名色待下次同局域网 scp 补。
+152. **⚡ TTS 章末自动续播下一章（m1425 用户）** — 「tts 播放到一章的最末尾时，如果还有下一章，那么就自动从下一章的开头开始播放」——末段播完（para+1==total 且有下章）→ 自动 load 下章 + tts_prefetch + 从段 0 起播（follow 态连续听书）；无下章维持现状（停/回开头待定=停）。`[x]` ✅ 待批次发版（tts_tick 自动切章+标记重试起播，(n,want) 目标校验）
+
+151. **🐛 章节加载中 UI 卡死（m1425 用户）** — 「当它正在加载时（章节标题旁显示加载中），没有完成加载时会卡死，直到加载到内容或者失败」——loading 期间事件循环被同步网络等待阻塞，按键/绘制全停；需加载改异步让出（或至少 poll 事件+绘制保持响应）。`[x]` ✅ 待批次发版（select+事件泵+白名单 loading_action_safe，⠹ spinner 动画）
+150. **🐛 「熔断」真因=正文加载重试 2 次全失败（m1425 用户报错到手）** — 书《救命！穿进漫画被迫美强惨续命》213 章：`⚠ 加载失败: 重试2次后失败: 请求失败: error s…`（框截断）——= read.rs load Err 分支（util::with_retry_async max=2 → api::http_get `请求失败: {reqwest}`）。reqwest `error sending request`=连接/TLS 层失败，与 135 坏 IP 节点同方向（core_content 链 mget 也连不上）。**进展（m1425 批）**：apply_chapter_res Err 分支已加 `log::warn!`（主 crate 新依赖 log 0.4）——完整 url 入 rust.log，复发即可取证端点；修复本体（多域名/重试策略）待 url 取证后再定。另《阻止女主灭世》76 章显示「预取中（下载/解密音频），稍候再按 t」=音频槽未就绪提示（非故障）。`[ ]`
+
+149. **🐛 触摸滑动/翻页时光标不跟随（m1424 用户）** — 「更改触摸滑动或翻页正文时，cursor 光标同样也跟着触摸走」——触摸拖动 feed（scroll_by_clamp）与 tap 翻页（PageFlip）路径未同步段光标：滑动后 cursor 滞留旧段（键盘 Scroll 有 sync_cursor_from_view，触摸直滚/翻页可能绕过）。需让触摸滚动后 cursor=视窗首可见段、tap 翻页后光标落同相对段（与 ← → 键一致）。`[x]` ✅ ✅ 待批次发版（3 处 scroll_by_clamp 后 sync_cursor_from_view）
+
+148. **🐛 触摸模式目录底部章节点不到（m1422 用户）** — 「焦点在目录并且使用触摸模式时，无法触摸到当前显示内容的最后几个章节的标题并进行切换」——触摸命中区偏移/漏算边框或底部几行映射错误（tap→row 映射减了错误的 offset？或视窗 bottom带外）。`[x]` ✅ ✅ 待批次发版（toc_rows=height-2 与 split_h 全高对齐）
+
+147. **🎨 底框 status 行数改段数（m1420 用户）** — 「下方 status bar 显示行数改为显示段数」——`{n}/{t}章 · {pos}/{total}行` 的行数位改显示段落进度（正文段落/TTS 段同源 rd.paras，如 `1/109段`）。`[x]` ✅ ✅ 待批次发版（frame_status_fit 段数，paras 空回退行号）
+
+146. **🧭 阅读器返回上级目录（m1418 用户）** — 「从 shelf/search/任意 pass 打开一本书时它是有上级目录的，可以通过方式回到这一上级目录，而不是只能退出阅读」——用户设计建议：焦点在目录时按 ← 回上一级（当前 ← 在目录焦点=进入正文？需查 navui 键位），或其他更好设计。实现=Reader 记录来源上下文（shelf 列表/search 结果 + 选中项），返回时回到该 UI 并恢复光标；无来源（命令行直开）则维持现状。`[ ]`
+
+145. **⚡ 快捷键：光标回到正在听的 page（m1418 用户）** — 「当我的光标和阅读进度不齐时，能够快速回到当前在听的那一 page」——TTS 播放中用户翻页/滚动后光标偏离当前朗读页，一键跳回 tts 当前段所在页（键位候选 g/Tab/TAB，实现时定）。`[x]` ✅ ✅ 待批次发版（r → TtsGotoPage，README+helpfile 已补）
+144. **🐛 TTS 段落只读前半、后面文字被截断（m1418 用户）** — 「一段的播放 tts 可能只读前面一部分，后面的一些文字的语音就被截断了」——段落边界/时长计算或 para_time_span 截取问题：段 end 提前于实际语音结束。`[ ]`
+143. **🎨 TTS 栏目与 status bar 配色区分（m1418 用户）** — 「tts 的栏目和状态栏它是不一样的颜色，但是也不能是亮橙色」；**m1421 补充：也不能和框配色一致**（border/title default 同为 Cyan）；**m1423 拍板色值 `#A3BE8C`**（gruvbox 绿）。`[x]` ✅ 待批次发版（tts_bar_line 主体 span 固定 Rgb(0xA3,0xBE,0x8C)）
+142. **🐛 TTS bar 图标语义修正（m1418 用户两要求）** — ①「处于变速时不应该显示警告的图标，甚至不应该显示图标」——变速（speed≠1.0）状态不得出现 ⚠；②「显示警告的图标时直接显示 ! 而不是这个图标」——警告态用纯文本 `!` 替代 ⚠ 字符。`[x]` ✅ ✅ 待批次发版（title_suffix ▷、toast 警告=!、信息无图标）
+141. **🐛 焦点在目录时 status bar/书名不变暗（m1418 用户）** — 「焦点在目录上时正文框的章节标题会变暗，但两个 status bar 和书名不会变暗」——焦点变暗（dim）逻辑只覆盖正文框标题，status 两行+书名 span 未接入同一 dim 状态。`[x]` ✅ ✅ 待批次发版（dim_line REVERSED 分支 + 顶框 bar 双处 dim）
+140. **🐛 mp3 导入+倍速播放 LRC 漂移（m1418 用户）** — 「把文件导入其中并倍速播放后，音频和歌词对不上，一开始对得上，后面越来越延迟，歌词逐渐跑到正在播放的内容前面；对 tts 流式播放无效（不漂）」——下载 mp3 的 LRC 时间轴与音频实际时长不一致（倍速放大偏差）或 ID3 时长/采样率元数据问题；流式 TTS 无此问题说明 LRC 生成链（gen_lrc_text/fetch_timepoint 轴）需核对时长基准。`[ ]`
+139. **🐛 无音频段（省略号行）导致播放直接退出（m1418 用户）** — 「播放到一行有轴但没有实际内容的音频时直接退出播放，比如省略号行没音频但有轴」——段有 timepoint 但音频该区间为空/时长不足，mpv 播到 end 越界即退出整段播放；应跳过空段或钳制 end 到音频实际尾部。`[ ]`
+138. **🐛 TTS 时好时坏（m1418 用户：「有些时候它能用，有些时候它又不能用」）** — 间歇失败与 reading.snssdk.com 多 IP 轮询坏节点（36.158 空回）同根因方向；已改 fetch_timepoint 异域名 fallback（reading→api5 fqnovel，2域×2rt），待批次验证；若 fetch_audio/core_content 仍间歇失败需同款重试。`[ ]`
+
 137. **🐛 content fallback 链走错：batch 恒 110 死路，应走 novelfm-hl mget（2026-12-13 平板诊断续）** — v0.48.39 给 handle_single 加的 full→batch fallback 是死路：本机 serve 实测 `/api/v1/chapters/batch` 同样回 `{"code":110,"message":"ERROR"}`（与平板网络无关）；TODO 24 历史已定性 `batch_full/v` 对匿名设备恒 110/`content="Invalid"`（v0.13.1 已弃用该路，改走 `/api/v1/chapters/full` = novelfm-hl.snssdk.com playerapi mget，匿名可用实测 10 章 4.9s）。且 `core_content`（src/api.rs:601）失败时**无 mget 兜底**直接 `content_legacy` 降级第三方死源（tt/101 拖超时=用户「加载卡顿」）。**方案**：core_content Err 分支先试 `core_json_ms("/api/v1/chapters/full", "book_id=&item_ids=", 10s)`（find_str 吃 item_infos 形态），成功即返回不降级；失败才回原 Err。顺带 handle_single 的 book_id_hint 现为空（core_content query 传 `""`），可加 `?book_id=` 透传。`[x]` ✅ v0.48.40（commit 5bcecc1，2026-12-13 平板实测：章76 `-s` 出全文；rust.log 证实链路=full 空回→batch 110→src mget 兜底成功；47.95+平板 sha d8fe018d 字节对；遗留=core 内 handle_single 的 batch 中间层仍死但快速失败无害，可改 mget 一并省一次往返）
 
 136. **🐛 TTS 播放是杂音（音频解密丢失，m1416 用户：「你是否又忘记了对音频解密，现在开播放的音频录像是很杂的声音了」）** — 杂音=密文直接喂播放器（未解密/解密参数错）。排查：① fetch_audio 数据路径（fqapi 主通道/降级）是否仍走解密；② v0.48.33 透传改动（fc19ad8）与更早 fqapi-core video.rs CENC 修复是否被回归；③ 对比上一版可正常播放的实现。

@@ -712,7 +712,7 @@ dependencies = [
 
 [[package]]
 name = "fq"
-version = "0.48.39"
+version = "0.48.40"
 dependencies = [
  "base64 0.22.1",
  "clap",
@@ -720,6 +720,7 @@ dependencies = [
  "fqapi_core",
  "id3",
  "indicatif",
+ "log",
  "rand",
  "ratatui",
  "reqwest",

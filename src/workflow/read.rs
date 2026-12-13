@@ -102,6 +102,31 @@ fn tts_tick(rd: &mut Reader, height: u16) -> bool {
             changed = true;
         }
     }
+    // 152（m1425）：自动续播——切章 load 后等 prefetch 就绪起播（每 tick 重试，
+    // 200 ticks=30s 上限兜底）；用户切走（cur≠目标章）即失效。
+    if let Some((n, want)) = rd.tts_auto_next {
+        if rd.cur != want {
+            rd.tts_auto_next = None;
+        } else if rd.tts.is_none() && !rd.loading {
+            match tts_start_segment(rd, 0, 0) {
+                Ok(()) => {
+                    rd.tts_auto_next = None;
+                    changed = true;
+                }
+                Err(e) => {
+                    // prefetch 已失败（tts_err 写入根因）或重试耗尽 → 放弃并提示
+                    let prefetched_failed =
+                        rd.tts_err.lock().ok().and_then(|g| g.clone()).is_some();
+                    if prefetched_failed || n == 0 {
+                        rd.tts_auto_next = None;
+                        rd.msg = format!("TTS: {e}");
+                    } else {
+                        rd.tts_auto_next = Some((n - 1, want));
+                    }
+                }
+            }
+        }
+    }
     // 33c-ii：段尽→续下一段（末段/启动失败停）
     let finished = rd.tts.as_ref().is_some_and(|t| t.pos_ms >= t.dur_ms);
     if finished {
@@ -109,6 +134,18 @@ fn tts_tick(rd: &mut Reader, height: u16) -> bool {
         let total = rd.tts.as_ref().map(|t| t.total).unwrap_or(0);
         if next < total && tts_start_segment(rd, next, 0).is_ok() {
             // 续段成功
+        } else if next >= total && rd.cur + 1 < rd.chs.len() {
+            // 152（m1425）：末段播完有下章 → 自动切下章，load+prefetch 就绪后
+            // 由上方 tts_auto_next 重试起播段 0（连续听书）
+            kill_tts_child(rd);
+            rd.tts = None;
+            rd.flip_anim = Some((rd.scroll, 1));
+            rd.cur += 1;
+            rd.scroll = 0;
+            rd.cursor = 0;
+            rd.paras.clear();
+            rd.need_load = true;
+            rd.tts_auto_next = Some((200, rd.cur));
         } else {
             kill_tts_child(rd);
             rd.tts = None;
@@ -134,9 +171,9 @@ fn tts_tick(rd: &mut Reader, height: u16) -> bool {
 }
 
 impl TtsPlay {
-    /// 上栏后缀（与下栏状态栏对称位）：`▶ 01:23/05:00 段3/106`；暂停=`⏸`。
+    /// 上栏后缀（与下栏状态栏对称位）：`▶ 01:23/05:00 段3/106`；暂停=`▷`（m1419 ncm-cli 同款）。
     fn title_suffix(&self) -> String {
-        let icon = if self.paused { "⏸" } else { "▶" };
+        let icon = if self.paused { "▷" } else { "▶" };
         // 末段 dur=None→u64::MAX（mpv 播到尾），显示 ∞ 而非溢出乱值（m1393）
         let dur = if self.dur_ms == u64::MAX {
             "∞".to_string()
@@ -159,14 +196,24 @@ impl TtsPlay {
 /// 非 TTS 态=None → status 走原章行进度。
 fn tts_bar_content(rd: &Reader) -> Option<String> {
     let toast = rd.msg.strip_prefix("TTS: ").unwrap_or(&rd.msg);
+    // 142（m1418+m1419）：警告直接 `!`；信息 toast（倍速/音量）无图标纯文本
+    // （「处于变速时不应该显示警告的图标，甚至不应该显示图标」）；
+    // 图标体系参考用户 ncm-cli（▶ 播放 / ▷ 暂停 / 警告=!）。
+    let mark = if toast.is_empty() {
+        ""
+    } else if toast.starts_with("倍速") || toast.starts_with("音量") {
+        " "
+    } else {
+        " ! "
+    };
     let mut s = String::new();
     if let Some(t) = rd.tts.as_ref() {
         s.push_str(&t.title_suffix());
         if !toast.is_empty() {
-            s.push_str(&format!(" · ⚠ {toast}"));
+            s.push_str(&format!(" ·{mark}{toast}"));
         }
     } else if rd.msg.starts_with("TTS") {
-        s.push_str(&format!("⚠ {toast}"));
+        s.push_str(&format!("{}{toast}", mark.trim_start()));
     }
     (!s.is_empty()).then_some(s)
 }
@@ -184,9 +231,15 @@ fn tts_bar_line(rd: &Reader, avail: u16) -> Option<Line<'static>> {
     // status 同款（fill与进度间、进度贴┘前各 1 空格，用户拍板「dash 和 box 的
     // 交接处…应该有一个空格」）。真机打点曾算 +8 致满格时 bw 超预算盖章名。
     let body = marquee(&content, avail.saturating_sub(12).max(4), now_ms / 60);
+    // 143（m1418+m1421+m1423）：TTS bar 独立色——≠status 进度（黄）、≠框色
+    // （default border/title=Cyan）、非亮橙；用户拍板固定 #A3BE8C（gruvbox 绿）。
+    // 只染主体 dash 段，交接空格保持原样。
     Some(Line::from(vec![
         Span::raw(" "),
-        Span::styled(format!("---- {body} ----"), util::fg_t(rd.theme.status)),
+        Span::styled(
+            format!("---- {body} ----"),
+            ratatui::style::Color::Rgb(0xA3, 0xBE, 0x8C),
+        ),
         Span::raw(" "),
     ]))
 }
@@ -291,6 +344,11 @@ struct Reader {
     tts_gen: std::sync::Arc<std::sync::atomic::AtomicU64>,
     /// 33c-ii：当前播放 mpv 子进程（暂停/续段/换章 kill）
     tts_child: Option<std::process::Child>,
+    /// 151（m1425）：加载帧计数（⠹ spinner 动画相位，事件泵每 150ms ++）
+    loading_ticks: u32,
+    /// 152（m1425）：自动续播 (剩余重试 ticks, 目标章)——末段播完切下章后，
+    /// load 完成且 prefetch 就绪时从段 0 起播；cur≠目标章（用户切走）自动失效。
+    tts_auto_next: Option<(u32, usize)>,
     /// 132a 本地书源：Some=章文本所在本地目录（item_id=文件名），None=网络书
     local: Option<std::path::PathBuf>,
     /// 132a-2 epub：内存章源（item_id="1".."N" 下标），Some 时 reload 免目录免网络
@@ -305,6 +363,7 @@ struct Reader {
 }
 
 /// 按键动作（由 on_key 判定，循环里执行）。
+#[derive(Debug)] // 151：测试断言消息 {:?}
 enum Action {
     Quit,
     PrevCh,
@@ -328,6 +387,8 @@ enum Action {
     SpeedAdj(i32),
     /// m1406⑥：音量 ±5（9 0）
     VolAdj(i32),
+    /// 145（m1418）：回到正在听的段所在页（r）——光标/阅读位置与 TTS 进度脱节时一键归位
+    TtsGotoPage,
     /// 打开 ?/h 帮助框（批C③）
     Help,
     /// 关闭帮助框（批C③）
@@ -379,6 +440,8 @@ impl Reader {
             tts_err: std::sync::Arc::new(std::sync::Mutex::new(None)),
             tts_gen: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)),
             tts_child: None,
+            loading_ticks: 0,
+            tts_auto_next: None,
             local: None,
             local_mem: None,
             status_book_style: ratatui::style::Style::default(),
@@ -1088,7 +1151,35 @@ async fn loop_with(
             } else {
                 draw_frame(&mut term, rd)?;
             }
-            reload(rd, api, width).await?;
+            // 151（m1425）：加载不卡死——本地源快路径原样；网络段独立 future
+            // 与事件泵并发（150ms 一次：安全键+⠹ 重绘），直到内容到达/失败。
+            if rd.local.is_some() || rd.local_mem.is_some() {
+                reload(rd, api, width).await?;
+            } else {
+                let cache = rd.chapter_cache.clone();
+                let book = rd.book_id.clone();
+                let item = rd.chs[rd.cur].item_id.clone();
+                let api2 = api.clone();
+                let mut fut = std::pin::pin!(fetch_chapter_html(&api2, &book, &item, &cache));
+                let res = loop {
+                    tokio::select! {
+                        r = &mut fut => break r,
+                        _ = tokio::time::sleep(std::time::Duration::from_millis(150)) => {
+                            rd.loading_ticks = rd.loading_ticks.wrapping_add(1);
+                            if loading_pump(rd, height)? {
+                                rd.loading = false;
+                                rd.need_load = false;
+                                return Ok(()); // 加载中 q 退出（loop_with 正常路径）
+                            }
+                            draw_frame(&mut term, rd)?;
+                        }
+                    }
+                };
+                kill_tts_child(rd);
+                rd.tts = None;
+                prefetch_neighbors(rd, api);
+                apply_chapter_res(rd, api, width, res);
+            }
             rd.loading = false;
             rd.need_load = false;
             settle_pending(rd, height);
@@ -1167,6 +1258,8 @@ async fn loop_with(
                                 }
                             }
                             scroll_by_clamp(rd, acc, height);
+                            // 149（m1424）：触摸/滚轮滚动后光标跟随视窗（原 134o 钉住）
+                            sync_cursor_from_view(rd, height);
                             match backlog.pop_front() {
                                 Some(e2) => e2,
                                 None => continue,
@@ -1200,7 +1293,10 @@ async fn loop_with(
             Event::Mouse(m) => {
                 use crossterm::event::{MouseButton, MouseEventKind};
                 let nav = nav_w(width);
-                let toc_rows = rd.view_h(height).saturating_sub(2) as usize;
+                // 148（m1422）：目录面板 split_h 铺满全高（不截高），内容行=height-2
+                // （框内全高）。原 view_h-2 是正文视窗口径（多扣顶留白+尾白 4 行），
+                // 致底部数行 tap 命中不到（「无法触摸到当前显示内容的最后几个章节」）。
+                let toc_rows = height.saturating_sub(2) as usize;
                 let toc_top = rd.toc_offset as usize; // 134l-todo：点击行→章按独立视窗
                                                       // 拖动手势：Down 锚定、Drag 出量、Up 复位
                                                       // 12b：三段式（GUI reader）——Down 只锚定不动作；tap 判定挪到 Up
@@ -1236,7 +1332,7 @@ async fn loop_with(
                     match gesture.feed(m.column, m.row) {
                         // 竖滑=内容平移（手指下拖 d>0=看上方 → scroll 上移）
                         Some((crate::util::GestureAxisKind::V, d)) => {
-                            // 134o：竖滑=纯视窗/选择移动，光标钉住、不跨章
+                            // 134o：竖滑=纯视窗移动不跨章；149（m1424）光标跟随视窗
                             if rd.help_shown {
                                 apply_action(Action::HelpScroll(-d as i16), rd, height);
                             } else if rd.focus == Focus::Nav {
@@ -1244,6 +1340,8 @@ async fn loop_with(
                                 toc_scroll(rd, -d, rd.view_h(height) as usize);
                             } else {
                                 scroll_by_clamp(rd, -d, height); // 正文章内平移
+                                                                 // 149（m1424）：竖滑后光标跟随视窗（原 134o 钉住）
+                                sync_cursor_from_view(rd, height);
                             }
                         }
                         // 横滑=翻页（左滑=下一页；过半屏宽翻一次并扣减）
@@ -1301,9 +1399,11 @@ fn dispatch_mouse(
         // 134m：越区点击=只聚焦（不叠加跳章/翻页）
         MouseRead::FocusToc => apply_action(Action::FocusToc, rd, height),
         MouseRead::BackContent => apply_action(Action::BackContent, rd, height),
-        // 134o：滚轮=章内 clamp 直滚、**光标钉住原段**（不走 apply_action 避开切章+sync）
+        // 134o：滚轮=章内 clamp 直滚（不走 apply_action 避开切章）；
+        // 149（m1424）：滚动后光标跟随视窗（原「钉住原段」拍板推翻）
         MouseRead::Scroll(d) => {
             scroll_by_clamp(rd, d, height);
+            sync_cursor_from_view(rd, height);
             false
         }
         // 134l-todo：目录滚轮=内容平移、sel 钉屏行（12c 步长 ±3→±1=逐条）
@@ -1480,6 +1580,7 @@ fn apply_action(act: Action, rd: &mut Reader, height: u16) -> bool {
         }
         Action::TtsPlayFrom => {
             // 33c：从光标段播放；播放中=打断重播（m1223⑤）
+            rd.tts_auto_next = None; // 152：用户主动开播，取消自动续播等待
             if let Err(e) = tts_start_segment(rd, rd.cursor, 0) {
                 rd.msg = format!("TTS: {e}");
             } else {
@@ -1522,6 +1623,19 @@ fn apply_action(act: Action, rd: &mut Reader, height: u16) -> bool {
             rd.tts_volume = new;
             crate::tts::mpv_set_prop("volume", f64::from(new));
             rd.msg = format!("TTS: 音量 {new}");
+        }
+        Action::TtsGotoPage => {
+            // 145（m1418）：回到正在听的段所在页——段首行按 PageFlip 的 view
+            // 步进对齐页首，cursor 同步该段；未播放/段不在本章=无操作。
+            if let Some(t) = rd.tts.clone() {
+                let view = (rd.view_h(height) as usize).max(1);
+                let max = rd.lines.len().saturating_sub(view);
+                if let Some(p) = rd.paras.get(t.para) {
+                    let page = (p.start / view) * view;
+                    rd.scroll = (page.min(max)) as u16;
+                    rd.cursor = t.para;
+                }
+            }
         }
         Action::Help => {
             rd.help_shown = true;
@@ -1940,6 +2054,98 @@ fn tts_start_segment(rd: &mut Reader, para: usize, start_off_ms: u64) -> Result<
     Ok(())
 }
 /// 加载当前章：取正文（保留 <img>，107⑩）→ 剴 HTML 留图标记 → 按宽度折行。
+/// 151（m1425）：章节网络获取——缓存命中零网络；不借 Reader
+/// （供加载期事件泵与网络 future 并发 select，根治「加载中卡死」）。
+async fn fetch_chapter_html(
+    api: &Client,
+    book: &str,
+    item: &str,
+    cache: &std::sync::Arc<std::sync::Mutex<std::collections::HashMap<String, String>>>,
+) -> Result<String, String> {
+    if let Some(html) = cache.lock().unwrap().get(item).cloned() {
+        return Ok(html);
+    }
+    let r = api.fetch_content_rich(book, item).await;
+    if let Ok(html) = &r {
+        cache.lock().unwrap().insert(item.to_string(), html.clone());
+    }
+    r
+}
+
+/// 151：把章节获取结果应用到 Reader（同步快：wrap/光标/预取/错误态）。
+fn apply_chapter_res(rd: &mut Reader, api: &Client, width: u16, res: Result<String, String>) {
+    match res {
+        Ok(html) => {
+            rd.raw = api::strip_html_imgs(&html);
+            let (lines, imgs) = wrap_with_imgs(&rd.book_id, &rd.raw, rd.content_width(width));
+            rd.lines = lines;
+            rd.imgs = imgs;
+            rd.cursor = 0;
+            rebuild_paras(rd);
+            // 107③：恢复进度/非0 scroll 时光标对齐视窗顶所在段
+            //（否则光标滞留段0：首帧无高亮、按键 ensure_cursor_visible 拉回第一页）
+            align_cursor_to_view(rd);
+            tts_prefetch(rd, api, rd.audio_cache_days, rd.audio_tone);
+            rd.msg.clear();
+        }
+        Err(e) => {
+            rd.raw.clear();
+            rd.lines = Vec::new();
+            rd.imgs.clear();
+            rd.paras.clear();
+            rd.cursor = 0;
+            // 150（m1425）：完整错误（含 url）入 rust.log——UI 框截断
+            // （用户现场「error s┐」），复发时 log 可直接取证端点。
+            log::warn!(
+                "content load failed book={} item={}: {}",
+                rd.book_id,
+                rd.chs
+                    .get(rd.cur)
+                    .map(|c| c.item_id.as_str())
+                    .unwrap_or("?"),
+                e
+            );
+            rd.msg = format!("加载失败: {}", e);
+            rd.tts_auto_next = None; // 152：加载失败不续播
+        }
+    }
+}
+
+/// 151：加载期放行的动作白名单——退出/视图/TTS 控制安全；
+/// 内容依赖动作（翻页/滚动/切章/光标/开播）忽略（正文未就绪）。
+fn loading_action_safe(a: &Action) -> bool {
+    matches!(
+        a,
+        Action::Quit
+            | Action::Help
+            | Action::CloseHelp
+            | Action::HelpScroll(_)
+            | Action::ToggleZen
+            | Action::ToggleFocus
+            | Action::FocusToc
+            | Action::BackContent
+            | Action::TtsStop
+            | Action::TtsToggle
+            | Action::SpeedAdj(_)
+            | Action::VolAdj(_)
+    )
+}
+
+/// 151：加载期非阻塞事件泵——放行安全键（q 退出返回 true）；
+/// 鼠标/resize/内容键忽略（下帧重绘自适应）。
+fn loading_pump(rd: &mut Reader, height: u16) -> Result<bool, String> {
+    while crossterm::event::poll(std::time::Duration::ZERO).map_err(|e| e.to_string())? {
+        let ev = crossterm::event::read().map_err(|e| e.to_string())?;
+        if let crossterm::event::Event::Key(k) = ev {
+            let act = on_key(k.code, rd, height);
+            if loading_action_safe(&act) && apply_action(act, rd, height) {
+                return Ok(true);
+            }
+        }
+    }
+    Ok(false)
+}
+
 async fn reload(rd: &mut Reader, api: &Client, width: u16) -> Result<(), String> {
     let item = rd.chs[rd.cur].item_id.clone();
     // 33c-ii：换章即停（kill mpv+清播放态）
@@ -1976,50 +2182,12 @@ async fn reload(rd: &mut Reader, api: &Client, width: u16) -> Result<(), String>
         rd.msg.clear();
         return Ok(());
     }
-    // 111③ 提速：缓存命中零网络（预取的相邻章切过去瞬时）
-    let cached = rd.chapter_cache.lock().unwrap().get(&item).cloned();
-    let res = match cached {
-        Some(html) => Ok(html),
-        None => {
-            let r = tokio::task::block_in_place(|| {
-                tokio::runtime::Handle::current()
-                    .block_on(api.fetch_content_rich(&rd.book_id, &item))
-            });
-            if let Ok(html) = &r {
-                rd.chapter_cache
-                    .lock()
-                    .unwrap()
-                    .insert(item.clone(), html.clone());
-            }
-            r
-        }
-    };
+    // 111③ 提速：缓存命中零网络（预取的相邻章切过去瞬时）；
+    // 151：原 block_in_place+block_on 同步阻塞改纯 await（供 select 并发）
+    let res = fetch_chapter_html(api, &rd.book_id, &item, &rd.chapter_cache).await;
     prefetch_neighbors(rd, api);
-    match res {
-        Ok(html) => {
-            rd.raw = api::strip_html_imgs(&html);
-            let (lines, imgs) = wrap_with_imgs(&rd.book_id, &rd.raw, rd.content_width(width));
-            rd.lines = lines;
-            rd.imgs = imgs;
-            rd.cursor = 0;
-            rebuild_paras(rd);
-            // 107③：恢复进度/非0 scroll 时光标对齐视窗顶所在段
-            //（否则光标滞留段0：首帧无高亮、按键 ensure_cursor_visible 拉回第一页）
-            align_cursor_to_view(rd);
-            tts_prefetch(rd, api, rd.audio_cache_days, rd.audio_tone);
-            rd.msg.clear();
-            Ok(())
-        }
-        Err(e) => {
-            rd.raw.clear();
-            rd.lines = Vec::new();
-            rd.imgs.clear();
-            rd.paras.clear();
-            rd.cursor = 0;
-            rd.msg = format!("加载失败: {}", e);
-            Ok(())
-        }
-    }
+    apply_chapter_res(rd, api, width, res);
+    Ok(())
 }
 
 /// 正文按显示宽度折行：逐段（\n 分隔）逐字符累加，全角按 2 列计。
@@ -2543,6 +2711,8 @@ fn on_key(code: KeyCode, rd: &Reader, height: u16) -> Action {
                 KeyCode::Char('t') | KeyCode::Enter => Action::TtsPlayFrom,
                 KeyCode::Char('p') => Action::TtsToggle,
                 KeyCode::Char('T') => Action::FocusToc,
+                // 145：回到正在听的 page（未播放=无操作）
+                KeyCode::Char('r') => Action::TtsGotoPage,
                 // m1406⑥：段跳 ()、倍速 []、音量 9/0
                 KeyCode::Char('(') => Action::TtsSeek(-1),
                 KeyCode::Char(')') => Action::TtsSeek(1),
@@ -2637,7 +2807,12 @@ fn draw_zen(f: &mut Frame, rd: &Reader) {
         .map(|c| c.title.clone())
         .unwrap_or_default();
     let ch_title = if rd.loading {
-        format!("{ch_title}  ⠹加载中…")
+        // 151（m1425）：⠹ spinner 动画（loading_ticks 相位，事件泵推进）
+        const SPIN: [char; 4] = ['⠋', '⠙', '⠹', '⠸'];
+        format!(
+            "{ch_title}  {}加载中…",
+            SPIN[(rd.loading_ticks as usize) % SPIN.len()]
+        )
     } else {
         ch_title
     };
@@ -2676,6 +2851,12 @@ fn draw_zen(f: &mut Frame, rd: &Reader) {
         area.width
             .saturating_sub(6 + Span::raw(ch_title.clone()).width() as u16),
     ) {
+        // 141（m1418）：焦点不在正文时顶框 TTS bar 与底框 status 同步变暗
+        let bar = if rd.focus == Focus::Content {
+            bar
+        } else {
+            dim_line(bar)
+        };
         let bw = bar.width() as u16;
         // 右端交接空格贴 ┐ 前（bar 尾空格=right()-2、┐=right()-1）
         let x = area.right().saturating_sub(1 + bw);
@@ -2726,7 +2907,12 @@ fn read_pos(rd: &Reader) -> (usize, usize) {
 /// 底框状态行（107⑨/109）：返回 (书名, ─填充, 进度)——左书名右进度、中间填充，
 /// 总显示宽 ≤ width；宽度不足逐级砍（先砍行进度、再章进度，书名超长截断）。
 fn frame_status_fit(rd: &Reader, width: u16) -> (String, String, String) {
-    let (pos, total) = read_pos(rd);
+    // 147（m1420）：段数优先——paras 与 TTS/阅读段光标同源；无段（行模式等）回退行号
+    let (pos, total) = if rd.paras.is_empty() {
+        read_pos(rd)
+    } else {
+        (rd.cursor + 1, rd.paras.len())
+    };
     let ch_n = rd.cur + 1;
     let ch_t = rd.chs.len();
     let mut book = rd.title.trim().to_string();
@@ -2742,10 +2928,11 @@ fn frame_status_fit(rd: &Reader, width: u16) -> (String, String, String) {
     let w = |s: &str| Span::raw(s.to_string()).width() as u16;
     let wb = w(&book);
     // 115⑥ 按信息重要度降级（m0138+m0144）：1 压 fill/dash（P0 书名全保，dash 4→0）
-    // → 2 删行号+·（P1={n}/{t}章，保留 dash 与空格，dash 再 4→0）→ 3 截书名
+    // → 2 删段号+·（P1={n}/{t}章，保留 dash 与空格，dash 再 4→0）→ 3 截书名
     // → 4 删书名；底线 = `{n}/{t}章`。固定 4 空格 = 左1 + 书名右1 + 填充右1 + 尾1。
+    // 147（m1420）：进度位行数改段数。
     let progs = [
-        format!("{ch_n}/{ch_t}章 · {pos}/{total}行"),
+        format!("{ch_n}/{ch_t}章 · {pos}/{total}段"),
         format!("{ch_n}/{ch_t}章"),
     ];
     // pass A：书名全保 × P0→P1 × dash 4→0
@@ -2942,7 +3129,16 @@ fn draw_toc(f: &mut Frame, rd: &Reader, area: Rect) {
 /// 132p：逐 span 叠 DIM（底框状态行降权——整体变暗但保留各 span 色相/高亮）。
 fn dim_line(mut l: Line<'static>) -> Line<'static> {
     for s in &mut l.spans {
-        s.style = s.style.add_modifier(ratatui::style::Modifier::DIM);
+        // 141（m1418）：反白高亮块（书名）叠 DIM 在多数终端视觉不变——
+        // 焦点不在正文时去反白改纯 DIM，与正文 body 全 DIM 同步真变暗。
+        if s.style
+            .add_modifier
+            .contains(ratatui::style::Modifier::REVERSED)
+        {
+            s.style = ratatui::style::Style::default().add_modifier(ratatui::style::Modifier::DIM);
+        } else {
+            s.style = s.style.add_modifier(ratatui::style::Modifier::DIM);
+        }
     }
     l
 }
@@ -2959,7 +3155,12 @@ fn draw_content(f: &mut Frame, rd: &Reader, area: Rect) {
         .unwrap_or_default();
     // 132m⑧：加载中标记（顶框章题尾，dim 色阶下仍可辨）
     let ch_title = if rd.loading {
-        format!("{ch_title}  ⠹加载中…")
+        // 151（m1425）：⠹ spinner 动画（loading_ticks 相位，事件泵推进）
+        const SPIN: [char; 4] = ['⠋', '⠙', '⠹', '⠸'];
+        format!(
+            "{ch_title}  {}加载中…",
+            SPIN[(rd.loading_ticks as usize) % SPIN.len()]
+        )
     } else {
         ch_title
     };
@@ -3014,6 +3215,12 @@ fn draw_content(f: &mut Frame, rd: &Reader, area: Rect) {
         area.width
             .saturating_sub(6 + Span::raw(ch_title.clone()).width() as u16),
     ) {
+        // 141（m1418）：焦点不在正文时顶框 TTS bar 与底框 status 同步变暗
+        let bar = if rd.focus == Focus::Content {
+            bar
+        } else {
+            dim_line(bar)
+        };
         let bw = bar.width() as u16;
         // 右端交接空格贴 ┐ 前（bar 尾空格=right()-2、┐=right()-1）
         let x = area.right().saturating_sub(1 + bw);
@@ -3774,7 +3981,10 @@ mod tests {
             t.starts_with(" ---- ") && t.ends_with(" ---- "),
             "bar 应 ---- 包围且两端交接空格: {t:?}"
         );
-        assert!(t.contains("⚠ 倍速 1.25×"), "bar 应含 toast: {t}");
+        assert!(
+            t.contains("倍速 1.25×") && !t.contains("\u{26a0}"),
+            "倍速 toast 无图标(m1418): {t}"
+        );
         // 非 TTS：无 bar
         rd.msg.clear();
         assert!(tts_bar_line(&rd, 40).is_none(), "非 TTS 无 bar");
@@ -3817,7 +4027,10 @@ mod tests {
             p.starts_with("---- ") && p.ends_with(" ----"),
             "进度应 ---- 装饰: {p}"
         );
-        assert!(p.contains("1/1章") && p.contains("行"), "进度含章行: {p}");
+        assert!(
+            p.contains("1/1章") && p.contains("段"),
+            "进度含章段(m1420): {p}"
+        );
     }
 
     /// 115①⑤：行字优先保住 + dash 4→0 逐级收紧且 dash=0 仍留空格。
@@ -3835,7 +4048,7 @@ mod tests {
         // ① 115⑥ 重要度链：超长书名 60 宽 → 先删行号（P1）保书名（截书名在删行号之后）
         let (b, fill, p) = frame_status_fit(&rd, 60);
         assert!(p.contains("1/1章"), "60 宽保章节: {p}");
-        assert!(!p.contains("行"), "行号先于书名牺牲（m0138 链）: {p}");
+        assert!(!p.contains("段"), "段号先于书名牺牲（m0138 链）: {p}");
         assert!(!b.is_empty(), "60 宽书名保留: {b:?}");
         assert!(!fill.is_empty(), "填充不应为空");
         // ② 宽度递减：每档渲染总宽不超 width（1+书名+1+fill+1+p+1 ≤ w）
@@ -3858,7 +4071,7 @@ mod tests {
         );
         // ① 115⑥ 链：30 宽 → 删行号后截书名（行号先于书名牺牲）
         let (b, fill, p) = frame_status_fit(&rd, 30);
-        assert!(p.contains("1/1章") && !p.contains("行"), "30 宽删行号: {p}");
+        assert!(p.contains("1/1章") && !p.contains("段"), "30 宽删段号: {p}");
         assert!(!b.is_empty(), "30 宽保留书名（截）: {b:?}");
         assert!(!fill.is_empty(), "30 宽 fill 应在: {p}");
         // 极窄：书名最后牺牲（只留章节显示，m0138）
@@ -3925,7 +4138,8 @@ mod tests {
         rd.lines = (0..50)
             .map(|i| Line::from(format!("第{i}行内容")))
             .collect();
-        // 各宽度档：输出显示宽 ≤ 宽度
+        rebuild_paras(&mut rd); // 147：段数进度需 paras
+                                // 各宽度档：输出显示宽 ≤ 宽度
         for w in [0u16, 5, 10, 16, 24, 40, 80, 200] {
             let s = fs_text(&rd, w);
             let got = Span::raw(s.as_str()).width() as u16;
@@ -3935,7 +4149,7 @@ mod tests {
         let full = fs_text(&rd, 200);
         assert!(full.contains("超长书名"), "全量应含书名: {full}");
         assert!(full.contains("1/1章"), "全量应含章进度: {full}");
-        assert!(full.contains("1/50行"), "全量应含行进度: {full}");
+        assert!(full.contains("1/1段"), "全量应含段进度(m1420): {full}");
         assert!(full.contains('─'), "全量应含─填充: {full}");
         // 中宽 → 书名截断（尾部截掉）仍含章进度
         let mid = fs_text(&rd, 30);
@@ -4102,6 +4316,11 @@ mod tests {
         assert!(matches!(
             on_key(KeyCode::Char('9'), &rd, h),
             Action::VolAdj(-1)
+        ));
+        // 145：r=回到正在听的段所在页
+        assert!(matches!(
+            on_key(KeyCode::Char('r'), &rd, h),
+            Action::TtsGotoPage
         ));
         assert!(matches!(
             on_key(KeyCode::Char('0'), &rd, h),
@@ -4364,6 +4583,51 @@ mod tests {
         scroll_by(&mut rd, i32::MAX / 2, 10);
         scroll_by(&mut rd, 1, 10);
         assert_eq!(rd.cur, 1, "wrap 键盘版照旧跨章");
+    }
+
+    /// 149（m1424）：触摸/滚轮滚动后光标跟随视窗——滞留视窗外的 cursor
+    /// 经 scroll_by_clamp + sync_cursor_from_view 后落视窗内首段。
+    #[test]
+    fn touch_scroll_cursor_follows_view() {
+        let chs = vec![Chapter {
+            index: 1,
+            item_id: "a".into(),
+            title: "一".into(),
+        }];
+        let mut rd = Reader::new("书".into(), chs);
+        // 50 段 × (内容行 + 空行) = 100 行；段 i 首行 = 2i
+        rd.lines = (0..50)
+            .flat_map(|i| vec![Line::from(format!("L{i}")), Line::default()])
+            .collect();
+        rebuild_paras(&mut rd);
+        let h = 20u16;
+        let view = rd.view_h(h) as usize;
+        // cursor 滞留段 0（行 0..2），视窗在行 60 处（触摸滚动前的旧状态）
+        rd.scroll = 60;
+        rd.cursor = 0;
+        scroll_by_clamp(&mut rd, 3, h); // 触摸竖滑/滚轮路径
+        sync_cursor_from_view(&mut rd, h); // 调用点 149 加的跟随
+        let lo = rd.scroll as usize;
+        let hi = lo + view;
+        let p = &rd.paras[rd.cursor];
+        assert!(
+            p.end > lo && p.start < hi,
+            "cursor 段应在视窗内: scroll={lo} para={} [{},{})",
+            rd.cursor,
+            p.start,
+            p.end
+        );
+        // 光标段仍在视窗内 → 保持不跳（sync 早退语义）：+1 行后段 end 仍 > lo
+        let keep = rd.cursor;
+        scroll_by_clamp(&mut rd, 1, h);
+        sync_cursor_from_view(&mut rd, h);
+        assert_eq!(rd.cursor, keep, "视窗内光标保持");
+        // 滚出视窗（段 end ≤ lo）→ 跟随移到视窗首段
+        scroll_by_clamp(&mut rd, 10, h);
+        sync_cursor_from_view(&mut rd, h);
+        let lo = rd.scroll as usize;
+        let p = &rd.paras[rd.cursor];
+        assert!(p.end > lo, "滚出后 cursor 段必须在新视窗内: lo={lo}");
     }
 
     #[test]
@@ -5092,6 +5356,47 @@ mod tts_title_tests {
         assert_eq!(norm_ch_title("3号特工"), "3号特工"); // 数字无分隔=非序号
     }
 
+    /// 145（m1418）：r → TTS 段首对齐页首、cursor 同步；未播放=无操作。
+    #[test]
+    fn tts_goto_page_aligns_scroll() {
+        let chs = vec![Chapter {
+            index: 1,
+            item_id: "a".into(),
+            title: "一".into(),
+        }];
+        let mut rd = Reader::new("书".into(), chs);
+        // 50 段 × (内容行 + 空行) = 100 行；段 i 首行 = 2i
+        rd.lines = (0..50)
+            .flat_map(|i| vec![Line::from(format!("L{i}")), Line::default()])
+            .collect();
+        rebuild_paras(&mut rd);
+        assert_eq!(rd.paras.len(), 50, "空行分段");
+        let h = 20u16;
+        let view = rd.view_h(h) as usize;
+        // 模拟：读到 60 行处，TTS 播到第 40 段（段首行 = 80）
+        rd.scroll = 60;
+        rd.cursor = 40;
+        rd.tts = Some(TtsPlay {
+            speed: 1.0,
+            para: 40,
+            total: 50,
+            line: 0,
+            pos_ms: 0,
+            dur_ms: 1_000,
+            paused: false,
+            follow: false,
+        });
+        apply_action(Action::TtsGotoPage, &mut rd, h);
+        let want = (80 / view) * view; // 段首行 80 所在页页首
+        assert_eq!(rd.scroll as usize, want, "scroll 对齐 TTS 段页首");
+        assert_eq!(rd.cursor, 40, "cursor 同步 TTS 段");
+        // 未播放=无操作
+        rd.tts = None;
+        rd.scroll = 60;
+        apply_action(Action::TtsGotoPage, &mut rd, h);
+        assert_eq!(rd.scroll, 60, "未播放不动 scroll");
+    }
+
     #[test]
     fn tts_suffix_format() {
         let t = TtsPlay {
@@ -5110,7 +5415,7 @@ mod tts_title_tests {
         t2.dur_ms = u64::MAX;
         assert!(t2.title_suffix().contains("/∞ 段"));
         let p = TtsPlay { paused: true, ..t };
-        assert!(p.title_suffix().starts_with("  ⏸ "));
+        assert!(p.title_suffix().starts_with("  ▷ "));
         assert_eq!(fmt_ms(0), "00:00");
         assert_eq!(fmt_ms(65_000), "01:05");
     }
@@ -5232,5 +5537,100 @@ mod tts_state_tests {
         rd.tts.as_mut().unwrap().dur_ms = 100; // 段尽即停（33c 接续段前）
         tts_tick(&mut rd, 24);
         assert!(rd.tts.is_none());
+    }
+
+    /// 152（m1425）：末段播完有下章 → 自动切下章+标记；用户切走即失效；
+    /// load 前重试递减（槽空 Err 路径）。
+    #[test]
+    fn tick_auto_next_chapter() {
+        let chs = (0..2)
+            .map(|i| Chapter {
+                index: i + 1,
+                item_id: format!("c{i}"),
+                title: format!("第{}章", i + 1),
+            })
+            .collect();
+        let mut rd = Reader::new("b".into(), chs);
+        rd.lines = (0..100).map(|i| Line::from(format!("L{i}"))).collect();
+        rebuild_paras(&mut rd);
+        rd.tts = Some(TtsPlay {
+            speed: 1.0,
+            para: 0,
+            total: 1,
+            line: 0,
+            pos_ms: 0,
+            dur_ms: 100, // 段尽即触发
+            paused: false,
+            follow: false,
+        });
+        tts_tick(&mut rd, 24);
+        assert_eq!(rd.cur, 1, "末段播完自动切下章");
+        assert!(rd.need_load, "触发下章加载");
+        assert!(rd.tts.is_none(), "旧播放态清空");
+        assert_eq!(rd.tts_auto_next, Some((200, 1)), "续播标记记目标章");
+        // loading 中 → 等待不重试不丢标记
+        rd.loading = true;
+        tts_tick(&mut rd, 24);
+        assert_eq!(rd.tts_auto_next, Some((200, 1)), "loading 中等待");
+        // load 完成但槽空 → 每 tick 递减（预取中）
+        rd.loading = false;
+        tts_tick(&mut rd, 24);
+        let (n, want) = rd.tts_auto_next.expect("仍在重试");
+        assert_eq!(want, 1, "目标章不变");
+        assert!(n < 200, "槽空重试递减: {n}");
+        assert!(
+            rd.msg.is_empty() || !rd.msg.starts_with("TTS"),
+            "预取中不报错"
+        );
+        // 用户切走（cur≠目标章）→ 标记失效
+        rd.cur = 0;
+        tts_tick(&mut rd, 24);
+        assert!(rd.tts_auto_next.is_none(), "用户切走自动失效");
+    }
+
+    /// 151（m1425）：加载期动作白名单——退出/视图/TTS 控制放行，
+    /// 内容依赖动作（翻页/滚动/切章/光标/开播）必须忽略。
+    #[test]
+    fn loading_action_whitelist() {
+        for a in [
+            Action::Quit,
+            Action::Help,
+            Action::CloseHelp,
+            Action::HelpScroll(1),
+            Action::ToggleZen,
+            Action::ToggleFocus,
+            Action::FocusToc,
+            Action::BackContent,
+            Action::TtsStop,
+            Action::TtsToggle,
+            Action::SpeedAdj(1),
+            Action::VolAdj(-1),
+        ] {
+            assert!(loading_action_safe(&a), "应放行: {a:?}");
+        }
+        for a in [
+            Action::PageFlip(1),
+            Action::Scroll(3),
+            Action::NextCh,
+            Action::PrevCh,
+            Action::CursorMove(1),
+            Action::TtsPlayFrom,
+            Action::TtsSeek(1),
+            Action::TtsGotoPage,
+            Action::GotoSel,
+        ] {
+            assert!(!loading_action_safe(&a), "应忽略: {a:?}");
+        }
+    }
+
+    /// 152：单章末段 → 维持现状停（不切章不标记）。
+    #[test]
+    fn tick_auto_next_single_chapter_no_flag() {
+        let mut rd = rd_with_tts(false, 5);
+        rd.tts.as_mut().unwrap().dur_ms = 100;
+        tts_tick(&mut rd, 24);
+        assert!(rd.tts.is_none());
+        assert!(rd.tts_auto_next.is_none(), "无下章不标记");
+        assert!(!rd.need_load, "无下章不切章");
     }
 }
