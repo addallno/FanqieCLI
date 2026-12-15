@@ -426,13 +426,14 @@ async fn dl_one(
                 let content = api.fetch_content(&p.book_id, &ch.item_id).await.ok();
                 let timeline = match fetch_timeline(&ch.item_id).await {
                     Some(t) => Some(t),
-                    // 12g：speech 轴缺失 → timepoint 句级真轴（TTS/真人双轨），失败退 duration 比例
+                    // 12g：speech 轴缺失 → timepoint 句级真轴；140：沿主 tone+回退链
+                    // （补 LRC 时实际下载 tone 未知），全败退 duration 比例
                     None => {
-                        fetch_timepoint(
+                        fetch_timepoint_chain(
                             &api.reqwest_client,
                             &p.book_id,
                             &ch.item_id,
-                            p.tone,
+                            &tone_candidates(0, p.tone, &p.fallbacks),
                             content.as_deref().unwrap_or(""),
                             &util::chapter_heading(ch),
                         )
@@ -481,15 +482,16 @@ async fn dl_one(
                             } else {
                                 None
                             };
-                            // 12g：speech 轴缺失 → timepoint 句级真轴（TTS/真人双轨），失败退 duration 比例
+                            // 12g：speech 轴缺失 → timepoint 句级真轴；140：轴用实际
+                            // 对比音色 t（与音频同音色防语速错配），失败退 duration 比例
                             let timeline = match timeline {
-                                Some(t) => Some(t),
+                                Some(tl) => Some(tl),
                                 None if p.lrc_mode != "off" => {
-                                    fetch_timepoint(
+                                    fetch_timepoint_chain(
                                         &api.reqwest_client,
                                         &p.book_id,
                                         &ch.item_id,
-                                        p.tone,
+                                        &[t],
                                         content.as_deref().unwrap_or(""),
                                         &util::chapter_heading(ch),
                                     )
@@ -628,15 +630,16 @@ async fn dl_one(
                 } else {
                     None
                 };
-                // 12g：speech 轴缺失 → timepoint 句级真轴（TTS/真人双轨），失败退 duration 比例
+                // 12g：speech 轴缺失 → timepoint 句级真轴；140：轴用实际下载音色 t
+                //（与 mp3 同音色防语速错配），失败退 duration 比例
                 let timeline = match timeline {
-                    Some(t) => Some(t),
+                    Some(tl) => Some(tl),
                     None if p.lrc_mode != "off" => {
-                        fetch_timepoint(
+                        fetch_timepoint_chain(
                             &api.reqwest_client,
                             &p.book_id,
                             &ch.item_id,
-                            p.tone,
+                            &[t],
                             content.as_deref().unwrap_or(""),
                             &util::chapter_heading(ch),
                         )
@@ -1013,6 +1016,40 @@ pub async fn fetch_timepoint(
     None
 }
 
+/// 158/140：TTS/LRC tone 候选链——首候选（已验证 tone 或主 tone）打头，主 tone
+/// 补位，回退列表去重追加；cached=0 视为未知从主 tone 起步。
+pub(crate) fn tone_candidates(primary: usize, cached: usize, fallbacks: &[usize]) -> Vec<usize> {
+    let start = if cached != 0 { cached } else { primary };
+    let mut v = vec![start];
+    if primary != start {
+        v.push(primary);
+    }
+    for t in fallbacks {
+        if !v.contains(t) {
+            v.push(*t);
+        }
+    }
+    v
+}
+
+/// 140：按 tone 链依次取 timepoint 轴，首个成功即返。
+/// tones[0] 应=实际下载音色（轴与 mp3 同音色防语速错配），其后回退链。
+pub(crate) async fn fetch_timepoint_chain(
+    client: &reqwest::Client,
+    book_id: &str,
+    item_id: &str,
+    tones: &[usize],
+    content: &str,
+    heading: &str,
+) -> Option<String> {
+    for &tone in tones {
+        if let Some(s) = fetch_timepoint(client, book_id, item_id, tone, content, heading).await {
+            return Some(s);
+        }
+    }
+    None
+}
+
 /// 正文分段（para=服务端 `<p idx>` 索引）双形态：
 /// ① HTML strip 源（core_content）：段界 `\n\n`（空 `<p></p>` 的空段滤除后与 idx 对齐）；
 /// ② 纯文本源（legacy/batch，单 `\n` 分段且首行=章节标题）：跳过标题行（=10000 段）后按行对齐。
@@ -1021,11 +1058,25 @@ pub(crate) fn split_paras<'a>(content: &'a str, heading: &str) -> Vec<&'a str> {
         content.split("\n\n").filter(|s| !s.is_empty()).collect()
     } else {
         let mut it = content.split('\n').filter(|s| !s.is_empty());
-        if it.clone().next().map(str::trim) == Some(heading.trim()) && !heading.is_empty() {
-            it.next(); // 标题行=10000 段，不占 para
+        // 标题行=10000 段不占 para。144：首行可能与目录 heading 不同源（实测
+        // 首行 `027.一如既往…` 集数标题 vs heading `第1章 狗作者穿书！`，==校验
+        // 失败 → fq_paras[0]=标题占位 → cut/轴整体偏 1 行）——补集数标题模式。
+        if it
+            .clone()
+            .next()
+            .is_some_and(|l| (!heading.is_empty() && l.trim() == heading.trim()) || is_ep_title(l))
+        {
+            it.next();
         }
         it.collect()
     }
+}
+
+/// 144：集数/章节编号标题行识别（`027.…`、`第12章 …` 之外的 `12.…`/`12、…` 形态）。
+fn is_ep_title(line: &str) -> bool {
+    let t = line.trim();
+    let n = t.chars().take_while(|c| c.is_ascii_digit()).count();
+    (1..=4).contains(&n) && matches!(t.chars().nth(n), Some('.' | '．' | '、'))
 }
 
 /// time_points → speech 行。10000=标题段跳过（LRC 头已有 [00:00.00] 标题）；

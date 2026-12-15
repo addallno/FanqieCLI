@@ -356,6 +356,12 @@ struct Reader {
     audio_cache_days: u32,
     /// m1279④：TTS 音色（audio.tone）
     audio_tone: usize,
+    /// 158：TTS 音色回退链（audio.tone_fallbacks）——主 tone 缺件（轴/音频）
+    /// 时依次回退，与 audio 下载子命令同配置
+    audio_tone_fallbacks: Vec<usize>,
+    /// 158：本 Reader 内已验证可用的 tone（0=未知）——预取命中后记入，
+    /// 后续章预取从它起步（省每章重试主 tone 的慢速降级请求）
+    tts_tone_eff: std::sync::Arc<std::sync::atomic::AtomicUsize>,
     /// m1279④：TTS 播放倍速（audio.speed；tick 推进 ×speed，音频轴同 mpv --start）
     audio_speed: f64,
     /// m1406⑥：音量 0..=100（9/0 调整，mpv --volume 启动参数保持）
@@ -490,6 +496,8 @@ impl Reader {
             anim_frames: 3,
             audio_cache_days: 30,
             audio_tone: 1,
+            audio_tone_fallbacks: Vec::new(),
+            tts_tone_eff: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             audio_speed: 1.0,
             tts_volume: 100,
             pending_end: false,
@@ -644,6 +652,7 @@ pub async fn run_local(path: &std::path::Path, range: Option<&str>, cfg: &Config
     rd.anim_frames = cfg.ui_anim_frames.min(12) as u16;
     rd.audio_cache_days = cfg.audio_cache_days;
     rd.audio_tone = cfg.audio_tone;
+    rd.audio_tone_fallbacks = cfg.audio_tone_fallbacks.clone();
     rd.audio_speed = cfg.audio_speed;
     rd.editor = resolve_editor(cfg);
     rd.cur = start;
@@ -849,6 +858,7 @@ pub async fn run(book_id: &str, range: Option<&str>, cfg: &Config, title_hint: O
     rd.anim_frames = cfg.ui_anim_frames.min(12) as u16;
     rd.audio_cache_days = cfg.audio_cache_days;
     rd.audio_tone = cfg.audio_tone;
+    rd.audio_tone_fallbacks = cfg.audio_tone_fallbacks.clone();
     rd.audio_speed = cfg.audio_speed;
     rd.editor = resolve_editor(cfg);
     // 106 读方向：云端进度优先（item_id 定章权威），失败/未登录静默回退本地
@@ -1848,6 +1858,8 @@ fn tts_prefetch(rd: &Reader, api: &Client, cache_days: u32, tone: usize) {
         *g = None;
     }
     let err2 = err.clone();
+    let fb = rd.audio_tone_fallbacks.clone();
+    let eff = rd.tts_tone_eff.clone();
     tokio::spawn(async move {
         // m1289② 音源优先级：真人讲书 → AI（edge 兜底后续）。
         // 当前书若为文字版，resolve 关联真人版（book_type=1 按收听量选），章按标题映射同章。
@@ -1855,11 +1867,40 @@ fn tts_prefetch(rd: &Reader, api: &Client, cache_days: u32, tone: usize) {
         // m1393② 轴音频分离：speech 恒用原书轴（与正文 paras 同源，12g 双轨
         // rt2→rt1 自动）；真人只换音频，时间按真人/原书 tp 末句 end 比缩放（ratio）。
         let (mut sbook, mut sitem) = (book.clone(), item.clone());
-        let speech =
-            crate::audio::fetch_timepoint(&client, &book, &item, tone, &content, &heading).await;
+        // 158（m1430）：tone 候选链——本章验证过的 tone 起步（后续章免重试），
+        // 主 tone 其次，再按 audio_tone_fallbacks 回退（与 audio 下载同链）。
+        // 每候选需双件齐备（timepoint 轴 + fetch_audio）才可用：轴与音频必须同
+        // tone（不同音色语速不同，跨 tone 切轴会段内漂移）；回退 tone 无轴即跳
+        // 过其音频（省慢速降级请求）；主/首候选恒取音频（错误现场照旧报根因）。
+        let cached = eff.load(std::sync::atomic::Ordering::SeqCst);
+        let candidates = crate::audio::tone_candidates(tone, cached, &fb);
+        let mut speech = None;
+        let mut ra: Result<(String, String), String> = Err("未尝试".into());
+        let mut used_tone = candidates[0];
+        for (i, t) in candidates.iter().copied().enumerate() {
+            let sp =
+                crate::audio::fetch_timepoint(&client, &book, &item, t, &content, &heading).await;
+            let a = if i == 0 || sp.is_some() {
+                api2.fetch_audio(&book, &item, t).await
+            } else {
+                continue; // 回退 tone 无轴 → 播不了，跳过其音频请求
+            };
+            let ok = a.is_ok() && sp.is_some();
+            if i == 0 || ok {
+                speech = sp;
+                ra = a;
+                used_tone = t;
+            }
+            if ok {
+                if i > 0 {
+                    log::warn!("tts tone fallback {tone}→{t} book={book} item={item}");
+                }
+                eff.store(t, std::sync::atomic::Ordering::SeqCst);
+                break;
+            }
+        }
         let ai_end = speech.as_deref().and_then(crate::audio::speech_last_ms);
         let mut ratio = 1.0f64;
-        let mut ra = api2.fetch_audio(&book, &item, tone).await; // 原书音频（回退基准）
         if let Ok(real) = api2.resolve_audio_book(&book, true, false).await {
             if real != book {
                 let mapped = api2.fetch_catalog(&real).await.ok().and_then(|chs| {
@@ -1867,13 +1908,13 @@ fn tts_prefetch(rd: &Reader, api: &Client, cache_days: u32, tone: usize) {
                     chs.into_iter().find(|c| norm_ch_title(&c.title) == want)
                 });
                 if let Some(rc) = mapped {
-                    let real_ra = api2.fetch_audio(&real, &rc.item_id, tone).await;
+                    let real_ra = api2.fetch_audio(&real, &rc.item_id, used_tone).await;
                     if real_ra.is_ok() && speech.is_some() {
                         let real_sp = crate::audio::fetch_timepoint(
                             &client,
                             &real,
                             &rc.item_id,
-                            tone,
+                            used_tone,
                             &content,
                             &heading,
                         )
@@ -2050,10 +2091,25 @@ fn tts_start_segment(rd: &mut Reader, para: usize, start_off_ms: u64) -> Result<
         return Err(e);
     };
     // m1393② 差1校正：rd.paras[0]=章节标题行，speech sp=0=正文首段——para 与 sp 恒差 1
-    let Some((seg_start, seg_end)) = crate::audio::para_time_span(&speech, para.saturating_sub(1))
-    else {
-        return Err("no axis for para (title/none)".into());
+    // 144：无轴段（`……` 省略行上游不生成句，sp 缺号）→ 自动向后跳到最近有轴段，
+    // 不 Err——下沉覆盖全部入口（按 t 起播/[/] 跳段/暂停恢复；续段原有 139 外层
+    // 跳过保留）。跳段后 off 归 0（新段无原偏移语义；暂停恢复只发生在有轴段不涉）。
+    let orig_para = para;
+    let mut q = para;
+    let span = loop {
+        if let Some(sp) = crate::audio::para_time_span(&speech, q.saturating_sub(1)) {
+            break Some((q, sp));
+        }
+        if q + 1 >= rd.paras.len() {
+            break None;
+        }
+        q += 1;
     };
+    let (para, (seg_start, seg_end)) = match span {
+        Some(x) => x,
+        None => return Err("no axis for para (title/none)".into()),
+    };
+    let start_off_ms = if para != orig_para { 0 } else { start_off_ms };
     let Some(p) = rd.paras.get(para) else {
         return Err("para oob".into());
     };
@@ -5690,6 +5746,88 @@ mod tts_state_tests {
         rd.tts.as_mut().unwrap().dur_ms = 100; // tick 触发 finished
         tts_tick(&mut rd, 24);
         assert!(rd.tts.is_none(), "全败跳过后停（不卡在失败段）");
+    }
+
+    /// 144（m1430）：无轴段（省略行 sp 缺号）起播 → 自动向后跳到最近有轴段；
+    /// 阅读器 para 与 sp 恒差 1（para-1=sp）：sp2 缺 → para=3 起播应跳到 para=4。
+    #[test]
+    fn tts_start_skips_axisless_segment() {
+        let mut rd = rd_with_tts(false, 0);
+        rd.paras = (0..5)
+            .map(|i| Para {
+                kind: ParaKind::Text,
+                start: i * 2,
+                end: i * 2 + 2,
+            })
+            .collect();
+        rd.tts = None;
+        // sp0/sp1/sp3 有轴，sp2 无句（省略行）
+        let speech = "[0,0]<0,0,0>甲\n[1000,0]<1000,1,1>乙\n[3000,0]<3000,3,3>丁\n";
+        {
+            let mut g = rd.tts_slot.lock().unwrap();
+            g.0 = Some(speech.into());
+            g.1 = Some("http://127.0.0.1:1/a.m4a".into());
+        }
+        match tts_start_segment(&mut rd, 3, 0) {
+            Ok(()) => assert_eq!(rd.tts.as_ref().unwrap().para, 4, "跳到最近有轴段"),
+            // mpv spawn 环境差异可失败，但必须已过无轴判定（=跳段生效）
+            Err(e) => assert_ne!(e, "no axis for para (title/none)", "不应死在无轴判定"),
+        }
+    }
+
+    /// 144：起播点之后全无轴 → 仍 Err（有限向后跳，不到处乱窜）。
+    #[test]
+    fn tts_start_all_axisless_still_err() {
+        let mut rd = rd_with_tts(false, 0);
+        rd.paras = (0..5)
+            .map(|i| Para {
+                kind: ParaKind::Text,
+                start: i * 2,
+                end: i * 2 + 2,
+            })
+            .collect();
+        rd.tts = None;
+        {
+            let mut g = rd.tts_slot.lock().unwrap();
+            g.0 = Some("[0,0]<0,0,0>甲\n".into()); // 仅 sp0 有轴
+            g.1 = Some("http://127.0.0.1:1/a.m4a".into());
+        }
+        let e = tts_start_segment(&mut rd, 3, 0).unwrap_err();
+        assert_eq!(e, "no axis for para (title/none)");
+    }
+
+    /// 144（m1430）：首行集数标题（`027.…`）≠ heading 也要去——否则 cut/轴偏 1 行；
+    /// ==heading 分支不回归。
+    #[test]
+    fn split_paras_drops_ep_title_line() {
+        let raw = "027.一如既往，深深地爱着大小姐\n正文甲\n……\n正文乙";
+        let sp = crate::audio::split_paras(raw, "第1章 狗作者穿书！");
+        assert_eq!(sp.len(), 3, "去集数标题行");
+        assert_eq!(sp[0], "正文甲");
+        let raw2 = "第1章 标题\n甲\n乙";
+        assert_eq!(crate::audio::split_paras(raw2, "第1章 标题").len(), 2);
+        // 非标题首行不去（普通正文首行无编号）
+        let raw3 = "正文甲\n正文乙";
+        assert_eq!(crate::audio::split_paras(raw3, "第1章 标题").len(), 2);
+    }
+
+    /// 158（m1430）：tone 候选链——cached 打头、主 tone 补位、回退去重；
+    /// 空回退仅主 tone。
+    #[test]
+    fn tone_candidates_order() {
+        assert_eq!(
+            crate::audio::tone_candidates(97, 0, &[1, 2]),
+            vec![97, 1, 2]
+        );
+        assert_eq!(
+            crate::audio::tone_candidates(97, 1, &[1, 2]),
+            vec![1, 97, 2]
+        );
+        assert_eq!(crate::audio::tone_candidates(1, 0, &[]), vec![1]);
+        // 去重：主 tone 已在回退列表中不重复
+        assert_eq!(crate::audio::tone_candidates(97, 0, &[97, 1]), vec![97, 1]);
+        // cached==primary 不重复
+        assert_eq!(crate::audio::tone_candidates(5, 5, &[1]), vec![5, 1]);
     }
 
     /// 155（m1427）：按 t 槽空+预取中 → 等待自动起播（标记+文案），不提示重按；
