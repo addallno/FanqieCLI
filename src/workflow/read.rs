@@ -8,7 +8,7 @@
 //! 键位（91 大重设计，m0130）：正文焦点 `j/k/↑↓` 段落光标 · `,`.` 翻 2/3、1/2 页 ·
 //! `<>`/`n/p` 切章 · `space` 查看光标处图片 · `d/u/g/G` 行滚 · `Tab` 目录 ·
 //! `z` zen · `?` 帮助 · `q` 退出。目录焦点：`j/k` 选择 · `Enter` 跳转 ·
-//! `Tab/Esc` 回正文。
+//! `←` 返回上级（146，来源 UI）· `Tab/Esc` 回正文。
 
 use crate::api::{self, Client};
 use crate::store::{self, ReadPos};
@@ -30,7 +30,7 @@ use std::io::{IsTerminal, Stdout};
 const HELP: &str =
     "j/k 段光标 · ,. 翻页 · <> 章节 · space 看图 · Tab 目录 · z zen · t/Enter 播放 · () 段跳 · [] 倍速 · 9/0 音量 · ? 帮助 · q 退出";
 #[allow(dead_code)] // 批C③ 将使用
-const HELP_NAV: &str = "j/k 选择 · Enter 跳转 · Tab/Esc 回正文 · q 退出";
+const HELP_NAV: &str = "j/k 选择 · Enter 跳转 · ← 返回上级 · Tab/Esc 回正文 · q 退出";
 /// 左目录面板宽度（132i m0502：随屏宽档位自适应，非定宽；80 列=28 与旧定宽一致）
 /// 134d/134e：目录栏宽度=util::nav_width（宽高比缩放）+ ui.nav_width 覆盖（panel 共享进程内读）。
 fn nav_w(width: u16) -> u16 {
@@ -362,6 +362,11 @@ struct Reader {
     /// 158：本 Reader 内已验证可用的 tone（0=未知）——预取命中后记入，
     /// 后续章预取从它起步（省每章重试主 tone 的慢速降级请求）
     tts_tone_eff: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    /// 146：来源 crumb target（关键词/@shelf/…/@history）——目录焦点 ← 返回
+    /// 时交 main 重放 resolve 重现来源 UI；None=命令行直开无上级
+    src: Option<String>,
+    /// 146：BackSource 已请求（apply_action 置位并退出 event_loop，run 尾读）
+    back_requested: bool,
     /// m1279④：TTS 播放倍速（audio.speed；tick 推进 ×speed，音频轴同 mpv --start）
     audio_speed: f64,
     /// m1406⑥：音量 0..=100（9/0 调整，mpv --volume 启动参数保持）
@@ -404,6 +409,8 @@ struct Reader {
 #[derive(Debug)] // 151：测试断言消息 {:?}
 enum Action {
     Quit,
+    /// 146：返回上级来源 UI（目录焦点 ←）；无 src=提示不退
+    BackSource,
     PrevCh,
     NextCh,
     Scroll(i32),
@@ -498,6 +505,8 @@ impl Reader {
             audio_tone: 1,
             audio_tone_fallbacks: Vec::new(),
             tts_tone_eff: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            src: None,
+            back_requested: false,
             audio_speed: 1.0,
             tts_volume: 100,
             pending_end: false,
@@ -803,10 +812,23 @@ fn local_book(path: &std::path::Path, cfg: &Config) -> Option<LocalBook> {
     }
 }
 
-pub async fn run(book_id: &str, range: Option<&str>, cfg: &Config, title_hint: Option<&str>) {
+/// 146：read 退出形态——Quit=正常退出（回 shell）；Back=返回上级（main 重放
+/// 原始 target 重现 search/navui 来源 UI）。
+pub enum ReadExit {
+    Quit,
+    Back,
+}
+
+pub async fn run(
+    book_id: &str,
+    range: Option<&str>,
+    cfg: &Config,
+    title_hint: Option<&str>,
+    src: Option<String>,
+) -> ReadExit {
     if !std::io::stdout().is_terminal() {
         eprintln!("  {RED}err{RST} read 需要交互式终端；可先 download 下载后用其他工具阅读");
-        return;
+        return ReadExit::Quit;
     }
     let api = Client::from_config(cfg, false);
     // 132l：navui 交接的会话仍在 alt screen——给「获取目录…」过渡反馈
@@ -829,7 +851,7 @@ pub async fn run(book_id: &str, range: Option<&str>, cfg: &Config, title_hint: O
             crate::util::tui_session_release(); // 132l：先还终端，错误打在主屏
             util::clear_progress();
             eprintln!("  {RED}err{RST} {}", e);
-            return;
+            return ReadExit::Quit;
         }
     };
     util::clear_progress();
@@ -841,7 +863,7 @@ pub async fn run(book_id: &str, range: Option<&str>, cfg: &Config, title_hint: O
     if chs.is_empty() {
         crate::util::tui_session_release(); // 132l：先还终端，错误打在主屏
         eprintln!("  {RED}err{RST} 空范围");
-        return;
+        return ReadExit::Quit;
     }
     let title = resolve_title(
         api.fetch_detail(book_id).await.ok().as_deref(),
@@ -850,6 +872,7 @@ pub async fn run(book_id: &str, range: Option<&str>, cfg: &Config, title_hint: O
     );
     let mut rd = Reader::new(title, chs);
     rd.book_id = book_id.to_string(); // 12f：磁盘缓存分书上下文
+    rd.src = src; // 146：来源 crumb（main 重放用）
     apply_startup_modes(&mut rd, cfg);
     rd.theme = crate::theme::resolve(&cfg.ui_theme, &cfg.theme_override());
     rd.gutter = cfg.ui_gutter.min(4) as u16;
@@ -876,7 +899,7 @@ pub async fn run(book_id: &str, range: Option<&str>, cfg: &Config, title_hint: O
     rd.need_load = true;
     if let Err(e) = event_loop(&mut rd, &api).await {
         eprintln!("  {RED}err{RST} {}", e);
-        return;
+        return ReadExit::Quit;
     }
     let pos = ReadPos {
         item_id: rd
@@ -889,6 +912,12 @@ pub async fn run(book_id: &str, range: Option<&str>, cfg: &Config, title_hint: O
     // 106 写方向（113 端点）：退出时上报云端；未登录/失败静默（pos 随后 move 进 read_save）
     crate::workflow::account::report_cloud_progress(book_id, &pos.item_id, rd.cur).await;
     let _ = store::read_save(book_id, pos);
+    // 146：BackSource 请求（目录焦点 ←）→ 返回上级；否则正常退出
+    if rd.back_requested {
+        ReadExit::Back
+    } else {
+        ReadExit::Quit
+    }
 }
 
 /// 终端 setup → 事件循环 → teardown（进度由调用方保存）。
@@ -1478,6 +1507,13 @@ fn apply_action(act: Action, rd: &mut Reader, height: u16) -> bool {
     }
     match act {
         Action::Quit => return true,
+        Action::BackSource => {
+            if rd.src.is_some() {
+                rd.back_requested = true;
+                return true; // 与 Quit 同路退出 event_loop，run 尾分辨形态
+            }
+            rd.msg = "无上级（命令行直开，q 退出）".into();
+        }
         Action::FocusImg(url) => {
             rd.img_focus = Some(url);
         }
@@ -2836,6 +2872,8 @@ fn on_key(code: KeyCode, rd: &Reader, height: u16) -> Action {
             KeyCode::Char('G') => Action::SelMove(i32::MAX / 2),
             KeyCode::Enter => Action::GotoSel,
             KeyCode::Esc => Action::BackContent,
+            // 146：目录焦点 ← 返回来源（Nav 分支 ← 原空闲；正文 ←=翻页不动）
+            KeyCode::Left => Action::BackSource,
             KeyCode::Char('>') | KeyCode::Char('n') => Action::NextCh,
             KeyCode::Char('<') | KeyCode::Char('p') => Action::PrevCh,
             _ => Action::SelMove(0),
@@ -5809,6 +5847,31 @@ mod tts_state_tests {
         // 非标题首行不去（普通正文首行无编号）
         let raw3 = "正文甲\n正文乙";
         assert_eq!(crate::audio::split_paras(raw3, "第1章 标题").len(), 2);
+    }
+
+    /// 146：目录焦点 ← → BackSource；无 src=提示不退，有 src=置位退出。
+    #[test]
+    fn back_source_nav_left_and_src_gate() {
+        let mut rd = Reader::new("t".into(), vec![]);
+        rd.focus = Focus::Nav;
+        assert!(matches!(on_key(KeyCode::Left, &rd, 24), Action::BackSource));
+        // 正文焦点 ← 仍是翻页（不动）
+        rd.focus = Focus::Content;
+        assert!(matches!(
+            on_key(KeyCode::Left, &rd, 24),
+            Action::PageFlip(-1)
+        ));
+        // 无 src（命令行直开）：不退、给提示
+        rd.focus = Focus::Nav;
+        rd.src = None;
+        assert!(!apply_action(Action::BackSource, &mut rd, 24));
+        assert!(!rd.msg.is_empty());
+        assert!(!rd.back_requested);
+        // 有 src：置位并退出（run 尾读 back_requested → ReadExit::Back）
+        rd.src = Some("@search:某某".into());
+        rd.msg.clear();
+        assert!(apply_action(Action::BackSource, &mut rd, 24));
+        assert!(rd.back_requested);
     }
 
     /// 158（m1430）：tone 候选链——cached 打头、主 tone 补位、回退去重；

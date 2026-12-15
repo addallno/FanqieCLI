@@ -1357,12 +1357,31 @@ async fn main() {
                 crate::util::tui_session_release();
                 return;
             }
-            let Some((id, title_hint)) = resolve_book_id(book_id, &cfg, verbose, pick.nth).await
-            else {
-                crate::util::tui_session_release();
-                return;
-            };
-            workflow::read::run(&id, range.as_deref(), &cfg, title_hint.as_deref()).await;
+            // 146：返回上级循环——Back 时重放原始 target 重现 search/navui；
+            // 纯 id/N_ 直开无 UI → src=None（read 内 ← 提示不退，防重放死循环）；
+            // -n 直取 Back 时置 None（回完整列表而非再跳同本）。
+            let t0 = book_id.trim().to_string();
+            let has_ui = !(t0.chars().all(|c| c.is_ascii_digit()) && t0.len() >= 10)
+                && !t0.starts_with("N_");
+            let target = t0;
+            let mut nth = pick.nth;
+            loop {
+                let Some((id, title_hint)) =
+                    resolve_book_id(target.clone(), &cfg, verbose, nth).await
+                else {
+                    crate::util::tui_session_release();
+                    return;
+                };
+                let src = has_ui.then(|| target.clone());
+                match workflow::read::run(&id, range.as_deref(), &cfg, title_hint.as_deref(), src)
+                    .await
+                {
+                    workflow::read::ReadExit::Quit => break,
+                    workflow::read::ReadExit::Back => {
+                        nth = None; // 回完整列表（146）
+                    }
+                }
+            }
             crate::util::tui_session_release();
         }
         Cmd::Login {
