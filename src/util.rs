@@ -366,7 +366,10 @@ pub fn tui_session_release() {
 
 fn stop_spinner() {
     SPIN_STOP.store(true, Ordering::SeqCst);
-    if let Some(h) = SPIN_HANDLE.lock().unwrap().take() {
+    // 165：take 到局部再 join——edition2021 下 if let 条件里的 guard 活到块尾，
+    // 原写法 join 期间（线程 120ms sleep 周期）持全局 spinner 锁阻塞并发 progress
+    let h = SPIN_HANDLE.lock().unwrap().take();
+    if let Some(h) = h {
         let _ = h.join();
     }
 }
@@ -537,7 +540,12 @@ where
     }
 
     for h in handles {
-        h.await.unwrap();
+        // 165：work 内 panic 不再 unwrap 崩整批下载/转换
+        if let Err(e) = h.await {
+            if let Ok(mut v) = errors.lock() {
+                v.push(format!("任务 panic: {e}"));
+            }
+        }
     }
 
     pb.finish_and_clear();

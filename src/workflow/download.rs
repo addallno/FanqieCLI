@@ -93,9 +93,12 @@ pub async fn run_dir(path: &Path, p: &DownloadParams, vb: bool, cfg: &Config) {
             util::clear_progress();
             if let Ok(all) = fetched {
                 let r = p.range.as_deref().and_then(ChapterRange::parse);
+                // 165：已有章建 HashSet——原 O(n·m) 线性扫（481 章≈2×10⁵ 比较）
+                let exist_idx: std::collections::HashSet<_> =
+                    existing.iter().map(|(idx, _, _)| *idx).collect();
                 let new_chs: Vec<&crate::types::Chapter> = all
                     .iter()
-                    .filter(|c| !existing.iter().any(|(idx, _, _)| *idx == c.index))
+                    .filter(|c| !exist_idx.contains(&c.index))
                     .filter(|c| r.as_ref().is_none_or(|x| x.contains(c.index)))
                     .collect();
                 if new_chs.is_empty() {

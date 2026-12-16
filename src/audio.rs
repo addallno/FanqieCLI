@@ -64,7 +64,11 @@ impl AudioDownloader {
             println!("  无章节");
             return;
         }
-        fs::create_dir_all(&self.out_dir).expect("创建目录失败");
+        // 165：磁盘满/无权限报错返回，不 panic 中断整个下载
+        if let Err(e) = fs::create_dir_all(&self.out_dir) {
+            eprintln!("  {RED}err{RST} 创建目录 {}: {e}", self.out_dir.display());
+            return;
+        }
 
         let total = chapters.len();
         let need_lrc = self.p.lrc_mode != "off";

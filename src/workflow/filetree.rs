@@ -54,15 +54,79 @@ pub struct FileTree {
     net: Arc<Mutex<HashMap<String, String>>>,
     inflight: Arc<Mutex<HashSet<String>>>,
     gen: Arc<std::sync::atomic::AtomicU64>,
+    /// 165：info.list+total_bytes 按书目录 mtime 缓存——navui 每帧全量
+    /// read_dir+stat 解析是磁盘 IO 大头；改名/文件增删才重解析
+    info_cache: Arc<Mutex<InfoCache>>,
 }
 
+/// 165：书目录缓存（mtime, info.list 惰性, total_bytes 惰性）；None=未算。
+/// 存 Result 保留读取失败原因（错误路径仍每次重试并回传 e）。
+type InfoCache = HashMap<
+    PathBuf,
+    (
+        std::time::SystemTime,
+        Option<Result<crate::download::InfoList, String>>,
+        Option<u64>,
+    ),
+>;
+
 impl FileTree {
+    /// 165：书目录 info.list 缓存——mtime 变才重解析；解析失败不缓存（重试）。
+    fn cached_info(&self, dir: &std::path::Path) -> Result<crate::download::InfoList, String> {
+        let mt = dir
+            .metadata()
+            .and_then(|m| m.modified())
+            .map_err(|e| format!("读 {}: {e}", dir.display()))?;
+        let mut g = self.info_cache.lock().unwrap();
+        let e = g.entry(dir.to_path_buf()).or_insert((mt, None, None));
+        if e.0 != mt {
+            *e = (mt, None, None);
+        }
+        if e.1.is_none() {
+            e.1 = Some(crate::download::read_info_list(dir));
+        }
+        e.1.clone()
+            .unwrap_or_else(|| Err("info.list 未命中且无法解析".into()))
+    }
+
+    /// 165：书目录 total_bytes 缓存（与 info 同失效条件）。
+    fn cached_kb(&self, dir: &std::path::Path) -> u64 {
+        let Ok(md) = dir.metadata() else {
+            return Self::dir_bytes(dir);
+        };
+        let Ok(mt) = md.modified() else {
+            return Self::dir_bytes(dir);
+        };
+        let mut g = self.info_cache.lock().unwrap();
+        let e = g.entry(dir.to_path_buf()).or_insert((mt, None, None));
+        if e.0 != mt {
+            *e = (mt, None, None);
+        }
+        if e.2.is_none() {
+            e.2 = Some(Self::dir_bytes(dir));
+        }
+        e.2.unwrap_or(0)
+    }
+
+    fn dir_bytes(dir: &std::path::Path) -> u64 {
+        std::fs::read_dir(dir)
+            .map(|rd| {
+                rd.flatten()
+                    .filter_map(|e| e.metadata().ok())
+                    .filter(|m| m.is_file())
+                    .map(|m| m.len())
+                    .sum()
+            })
+            .unwrap_or(0)
+    }
+
     pub fn new(root: PathBuf) -> Self {
         Self {
             root,
             net: Arc::new(Mutex::new(HashMap::new())),
             inflight: Arc::new(Mutex::new(HashSet::new())),
             gen: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            info_cache: Arc::new(Mutex::new(HashMap::new())),
         }
     }
 
@@ -181,7 +245,7 @@ impl NavSource for FileTree {
             if p.is_dir() {
                 if is_book_dir(&p) {
                     // 书目录 = Leaf：选中即打开整本（m0401 ②）
-                    let info = crate::download::read_info_list(&p).ok();
+                    let info = self.cached_info(&p).ok(); // 165：mtime 缓存
                     if let Some((id, _, _, _)) = &info {
                         self.touch(id); // 132c 联网 overview 后台预取
                     }
@@ -270,19 +334,11 @@ impl NavSource for FileTree {
                 let p = Path::new(value);
                 if p.is_dir() && is_book_dir(p) {
                     // 132c：书目录 preview = overview（联网增强拼本地聚合，断网=纯本地）
-                    match crate::download::read_info_list(p) {
+                    match self.cached_info(p) {
                         Ok((id, title, fmt, chs)) => {
                             let net = self.net_text(&id);
-                            let total_kb: u64 = std::fs::read_dir(p)
-                                .map(|rd| {
-                                    rd.flatten()
-                                        .filter_map(|e| e.metadata().ok())
-                                        .filter(|m| m.is_file())
-                                        .map(|m| m.len())
-                                        .sum()
-                                })
-                                .unwrap_or(0);
-                            // 133b：net 未就绪 → spinner 动画帧（与 search 同款）
+                            let total_kb = self.cached_kb(p); // 165：mtime 缓存
+                                                              // 133b：net 未就绪 → spinner 动画帧（与 search 同款）
                             let net = if net.is_empty() {
                                 format!("{} 联网预览加载中…", crate::util::spinner_tick())
                             } else {

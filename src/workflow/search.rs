@@ -162,6 +162,15 @@ pub struct SearchResults {
 }
 
 impl SearchResults {
+    /// 165：按 id 单本查找——替代 item_title/preview 每帧 all() 全量 clone。
+    fn find_book(&self, id: &str) -> Option<Book> {
+        self.books
+            .iter()
+            .chain(self.extra.lock().unwrap().iter())
+            .find(|b| b.book_id == id)
+            .cloned()
+    }
+
     pub fn new(keyword: &str, books: Vec<Book>, start_page: usize) -> Self {
         let gen = Arc::new(AtomicU64::new(0));
         Self {
@@ -303,12 +312,9 @@ impl crate::workflow::navui::NavSource for SearchResults {
     /// 134f：右框标题=纯书名（entries label 带 `  DIM作者`，不能直接做标题）。
     fn item_title(&self, sel: Option<&crate::workflow::navui::Item>) -> String {
         match sel {
-            Some(crate::workflow::navui::Item::Leaf { value, .. }) => self
-                .all()
-                .iter()
-                .find(|b| b.book_id == *value)
-                .map(|b| b.title.clone())
-                .unwrap_or_default(),
+            Some(crate::workflow::navui::Item::Leaf { value, .. }) => {
+                self.find_book(value).map(|b| b.title).unwrap_or_default()
+            }
             _ => String::new(),
         }
     }
@@ -317,8 +323,7 @@ impl crate::workflow::navui::NavSource for SearchResults {
         let Some(crate::workflow::navui::Item::Leaf { value, .. }) = sel else {
             return String::new();
         };
-        let books = self.all();
-        let Some(b) = books.iter().find(|b| b.book_id == *value) else {
+        let Some(b) = self.find_book(value) else {
             return String::new();
         };
         self.touch(&b.book_id);

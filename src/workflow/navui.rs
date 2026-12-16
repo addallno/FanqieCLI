@@ -26,6 +26,9 @@ fn item_key(i: &Item) -> String {
     }
 }
 
+/// 165：dsecs 帧间缓存（path, revision, 选中身份, 分节表）。
+type DsecsCache = (Vec<String>, u64, String, std::rc::Rc<Vec<(String, String)>>);
+
 /// 134c（m265 配色调查落地）：预览段式解析上色——info.rs 同款语义分色。
 /// 约定（与各 NavSource::preview 输出对齐）：
 /// - 首个非空行=标题（书名/面包屑/组名）→ CYAN+BOLD
@@ -330,6 +333,10 @@ fn loop_with<S: NavSource>(
     let mut show_help = false; // 132f：底栏常显条已删，? 开/关帮助
     let mut last_click: Option<(usize, std::time::Instant)> = None; // 134i 双击判定
     let mut last_key: Option<String> = None; // 162④：帧末记选中身份，下帧回填防漂移
+                                             // 165：帧间缓存——path+revision 命中免每帧重建（filetree/shelf 全量磁盘扫描、
+                                             // search 全量 clone 的大头）；Rc 复用免逐帧 Vec 分配
+    let mut ent_cache: Option<(Vec<String>, u64, std::rc::Rc<Vec<Item>>)> = None;
+    let mut dsecs_cache: Option<DsecsCache> = None;
     let mut gesture = crate::util::GestureAxis::default(); // 134l 方向检测
                                                            // 134k：滚动过渡帧数（ui.anim_frames，0/1=关；同 read 克制原则）
     let anim_frames = crate::Config::load().ui_anim_frames.min(12) as u32;
@@ -339,12 +346,25 @@ fn loop_with<S: NavSource>(
     let mut zen_sel = 0usize; // Zen 打开的节索引
     let mut zen_off = 0u16; // Zen 正文滚动行
     loop {
-        let entries = match src.entries(&path) {
-            Ok(e) => e,
-            Err(e) => {
-                crate::util::tui_session_release(); // 132l：还终端再打错误（防丢进 alt 屏）
-                eprintln!("  {RED}err{RST} {e}");
-                return None;
+        let rev = src.revision();
+        let hit = ent_cache
+            .as_ref()
+            .filter(|(p0, r0, _)| *r0 == rev && p0.as_slice() == path)
+            .map(|(_, _, it)| it.clone());
+        let entries: std::rc::Rc<Vec<Item>> = if let Some(it) = hit {
+            it
+        } else {
+            match src.entries(&path) {
+                Ok(e) => {
+                    let rc = std::rc::Rc::new(e);
+                    ent_cache = Some((path.clone(), rev, rc.clone()));
+                    rc
+                }
+                Err(e) => {
+                    crate::util::tui_session_release(); // 132l：还终端再打错误（防丢进 alt 屏）
+                    eprintln!("  {RED}err{RST} {e}");
+                    return None;
+                }
             }
         };
         // 134b：光标到底 → 增量加载下一页（exhausted/inflight 由实现秒回）
@@ -361,12 +381,27 @@ fn loop_with<S: NavSource>(
         } else if cursor >= entries.len() {
             cursor = entries.len() - 1;
         }
-        // 32③：每帧取详情分节（List 不取——省分配）；Zen 用 zen_sel 节
-        let dsecs: Vec<(String, String)> = match mode {
-            Mode::List => Vec::new(),
-            Mode::Detail | Mode::Zen => src
-                .detail_sections(&path, entries.get(cursor))
-                .unwrap_or_default(),
+        // 32③：每帧取详情分节（List 不取——省分配）；Zen 用 zen_sel 节。
+        // 165：path+rev+选中身份 命中缓存——Detail/Zen 下 Zen 整节正文原每帧 clone
+        let dsecs: std::rc::Rc<Vec<(String, String)>> = match mode {
+            Mode::List => std::rc::Rc::new(Vec::new()),
+            Mode::Detail | Mode::Zen => {
+                let sel_key = entries.get(cursor).map(item_key).unwrap_or_default();
+                let hit = dsecs_cache
+                    .as_ref()
+                    .filter(|(p0, r0, k0, _)| *r0 == rev && p0.as_slice() == path && *k0 == sel_key)
+                    .map(|(_, _, _, d)| d.clone());
+                if let Some(d) = hit {
+                    d
+                } else {
+                    let v = src
+                        .detail_sections(&path, entries.get(cursor))
+                        .unwrap_or_default();
+                    let rc = std::rc::Rc::new(v);
+                    dsecs_cache = Some((path.clone(), rev, sel_key, rc.clone()));
+                    rc
+                }
+            }
         };
         if matches!(mode, Mode::Detail) && dsel >= dsecs.len() {
             dsel = dsecs.len().saturating_sub(1);

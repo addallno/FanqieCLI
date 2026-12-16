@@ -659,7 +659,11 @@ fn print_count(v: &[&crate::types::Chapter], all: &[crate::types::Chapter]) {
 /// 书籍详情 JSON（fqapi 直连，同 discover::fetch）。
 pub(crate) async fn detail_json(book_id: &str) -> Option<Value> {
     // 12j②：TTL 内磁盘命中零网络（detail=公开元数据，进度/书评在 shelf_overview 另取）
-    let ttl = crate::Config::load().cache_ttl;
+    // 165：TTL 进程内只读一次盘——原每本书预取各 Config::load 读盘+解析 ini
+    let ttl = {
+        static TTL: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+        *TTL.get_or_init(|| crate::Config::load().cache_ttl)
+    };
     let cp = crate::config::book_cache_file(book_id, "detail.json");
     if let Some(s) = crate::config::cache_fresh(&cp, ttl) {
         if let Ok(v) = serde_json::from_str::<Value>(&s) {
