@@ -425,7 +425,12 @@ async fn intro(api: &Client, book_id: &str) {
     match api.fetch_detail(book_id).await {
         Ok(d) => {
             let parts: Vec<&str> = d.splitn(3, '|').collect();
-            println!("  {} {YELLOW}{}{RST}", parts[0], parts[1]);
+            // 160①：author+intro 皆空时 splitn 只回 1 段，parts[1] 越界 panic
+            println!(
+                "  {} {YELLOW}{}{RST}",
+                parts[0],
+                parts.get(1).copied().unwrap_or("")
+            );
             if parts.len() > 2 && !parts[2].is_empty() {
                 println!("\n{}", parts[2]);
             } else {

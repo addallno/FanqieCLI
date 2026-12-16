@@ -686,6 +686,10 @@ pub async fn shelf_root_pick(cfg: &Config, nth: Option<usize>) -> Option<(String
         }
     }
     if let Some(n) = nth {
+        if n == 0 {
+            eprintln!("  {RED}err{RST} 序号从 1 开始（-n ≥ 1）");
+            return None;
+        }
         if let Some(x) = ungrouped.into_iter().nth(n - 1) {
             return Some(x);
         }
@@ -1281,8 +1285,11 @@ impl Candidates {
         let inflight = self.inflight.clone();
         let gen = self.gen.clone();
         let bid = id.to_string();
+        // 160②：Handle 必须在事件循环线程取（12j② 同款坑）——新 spawn 线程
+        // try_current 恒 Err → text 恒空 → 消歧预览永久「加载中」
+        let handle = tokio::runtime::Handle::try_current();
         std::thread::spawn(move || {
-            let text = tokio::runtime::Handle::try_current()
+            let text = handle
                 .ok()
                 .and_then(|h| h.block_on(crate::workflow::info::detail_json(&bid)))
                 .map(|d| crate::workflow::filetree::net_overview(&d))
@@ -1371,6 +1378,9 @@ fn pick_candidate(
         1 => Ok(cands.into_iter().next().expect("len 1")),
         _ => {
             if let Some(n) = nth {
+                if n == 0 {
+                    return Err("序号从 1 开始（-n ≥ 1）".to_string()); // 160⑨：nth(n-1) 下溢
+                }
                 let total = cands.len();
                 return cands
                     .into_iter()

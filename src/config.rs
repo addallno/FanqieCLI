@@ -191,6 +191,9 @@ impl Config {
                                 .collect()
                         }
                         "audio_tone" => cfg.audio_tone = v.parse().unwrap_or(1),
+                        // 160⑩：两键 KEYS/CONFIG_HELP 已声明但 load 缺分支→写了永不生效
+                        "audio_cache_days" => cfg.audio_cache_days = v.parse().unwrap_or(30),
+                        "audio_speed" => cfg.audio_speed = v.parse().unwrap_or(1.0),
                         "audio_tone_fallbacks" => {
                             cfg.audio_tone_fallbacks =
                                 v.split(',').filter_map(|s| s.trim().parse().ok()).collect()

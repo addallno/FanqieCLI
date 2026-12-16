@@ -912,6 +912,8 @@ pub async fn run(
     // 106 写方向（113 端点）：退出时上报云端；未登录/失败静默（pos 随后 move 进 read_save）
     crate::workflow::account::report_cloud_progress(book_id, &pos.item_id, rd.cur).await;
     let _ = store::read_save(book_id, pos);
+    // 161①：退出路径（q/BackSource/事件循环 Err）统一停 mpv，防孤儿播到段尾
+    kill_tts_child(&mut rd);
     // 146：BackSource 请求（目录焦点 ←）→ 返回上级；否则正常退出
     if rd.back_requested {
         ReadExit::Back
@@ -1292,7 +1294,8 @@ async fn loop_with(
                 // 33b-vi：TTS 播放中——poll 150ms 超时走 tts_tick（进度/跟随翻页），
                 // 未播放保持原阻塞 read（无空转）。m1413：TTS 错误 toast 态也
                 // 周期重绘（marquee 滚动需要帧驱动；tts_tick 无 TTS 时为无害空转）。
-                if rd.tts.is_some() || rd.msg.starts_with("TTS") {
+                // 161②：auto_next 等待期 tts=None、msg 已被切章 clear——补条件防阻塞挂死
+                if rd.tts.is_some() || rd.msg.starts_with("TTS") || rd.tts_auto_next.is_some() {
                     if event::poll(std::time::Duration::from_millis(150))
                         .map_err(|e| e.to_string())?
                     {
@@ -1796,7 +1799,11 @@ fn apply_action(act: Action, rd: &mut Reader, height: u16) -> bool {
         }
         Action::SelMove(d) => {
             let n = rd.chs.len() as i64;
-            rd.sel = ((rd.sel as i64 + d as i64).clamp(0, n - 1)) as usize;
+            if n == 0 {
+                rd.sel = 0; // 160③：空目录 clamp(0,-1) min>max panic
+            } else {
+                rd.sel = ((rd.sel as i64 + d as i64).clamp(0, n - 1)) as usize;
+            }
         }
         // 编辑器在 loop_with 拦截执行（需挂起终端），此处仅兜底
         Action::OpenEditor => {}
@@ -2067,16 +2074,18 @@ fn tts_prefetch(rd: &Reader, api: &Client, cache_days: u32, tone: usize) {
                 } else {
                     format!("{root_cause}; {e}")
                 };
-                if gen.load(std::sync::atomic::Ordering::SeqCst) == my_gen {
-                    if let Ok(mut g) = err2.lock() {
+                // 161④：gen 检查移进锁内——锁外检查后旧任务仍可能在主线程
+                // fetch_add+清槽后写入（旧章覆盖新章窗口）
+                if let Ok(mut g) = err2.lock() {
+                    if gen.load(std::sync::atomic::Ordering::SeqCst) == my_gen {
                         *g = Some(merged);
                     }
                 }
                 (speech, None)
             }
         };
-        if gen.load(std::sync::atomic::Ordering::SeqCst) == my_gen {
-            if let Ok(mut g) = slot2.lock() {
+        if let Ok(mut g) = slot2.lock() {
+            if gen.load(std::sync::atomic::Ordering::SeqCst) == my_gen {
                 *g = (speech, url, ratio);
             }
         }
@@ -2558,6 +2567,11 @@ fn scroll_by(rd: &mut Reader, delta: i32, height: u16) {
 /// 134o：章内滚动（wrap=false）——到章首/章尾 clamp 停住，**永不跨章**。
 /// 鼠标滚轮/手势竖滑用（切章只走翻页类：PageFlip/横滑/tap/键位 <>）。
 fn scroll_by_clamp(rd: &mut Reader, delta: i32, height: u16) {
+    // 161③：手动滚动（触摸/滚轮/点击）打断 TTS 跟随——否则 150ms tick 拉回吞滚动；
+    // tts_tick 自动翻页不走本函数（直改 scroll），不会自断
+    if let Some(t) = rd.tts.as_mut() {
+        t.follow = false;
+    }
     scroll_inner(rd, delta, height, false)
 }
 
@@ -2799,6 +2813,12 @@ fn on_key(code: KeyCode, rd: &Reader, height: u16) -> Action {
     // 全局键（两种焦点都响应）
     match code {
         KeyCode::Char('?') | KeyCode::Char('h') => return Action::Help,
+        // 163①：图片聚焦 ESC——底行提示「i/q/ESC 返回正文」但 Esc 原无实现
+        KeyCode::Esc => {
+            if rd.img_focus.is_some() {
+                return Action::CloseImg;
+            }
+        }
         KeyCode::Char('q') => {
             if rd.img_focus.is_some() {
                 return Action::CloseImg;
