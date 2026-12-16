@@ -18,6 +18,14 @@ pub enum Item {
     Leaf { name: String, value: String },
 }
 
+/// 162④：条目稳定身份（帧间回填用）——Dir 带前缀防与 Leaf value 撞车。
+fn item_key(i: &Item) -> String {
+    match i {
+        Item::Dir(g) => format!("@dir:{g}"),
+        Item::Leaf { value, .. } => value.clone(),
+    }
+}
+
 /// 134c（m265 配色调查落地）：预览段式解析上色——info.rs 同款语义分色。
 /// 约定（与各 NavSource::preview 输出对齐）：
 /// - 首个非空行=标题（书名/面包屑/组名）→ CYAN+BOLD
@@ -321,6 +329,7 @@ fn loop_with<S: NavSource>(
     let mut offset = 0usize;
     let mut show_help = false; // 132f：底栏常显条已删，? 开/关帮助
     let mut last_click: Option<(usize, std::time::Instant)> = None; // 134i 双击判定
+    let mut last_key: Option<String> = None; // 162④：帧末记选中身份，下帧回填防漂移
     let mut gesture = crate::util::GestureAxis::default(); // 134l 方向检测
                                                            // 134k：滚动过渡帧数（ui.anim_frames，0/1=关；同 read 克制原则）
     let anim_frames = crate::Config::load().ui_anim_frames.min(12) as u32;
@@ -344,6 +353,11 @@ fn loop_with<S: NavSource>(
         }
         if entries.is_empty() {
             cursor = 0;
+        } else if let Some(i) = last_key
+            .as_ref()
+            .and_then(|k| entries.iter().position(|e| item_key(e) == *k))
+        {
+            cursor = i; // 162④：按身份回填——文件/组变动后选中不漂移（offset 由可见性逻辑修）
         } else if cursor >= entries.len() {
             cursor = entries.len() - 1;
         }
@@ -629,6 +643,8 @@ fn loop_with<S: NavSource>(
                 Action::Cancel => return None,
             },
         }
+        // 162④：帧末（输入处理完）记选中身份；continue 分支均未改 cursor，旧值仍有效
+        last_key = entries.get(cursor).map(item_key);
     }
 }
 

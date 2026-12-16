@@ -370,7 +370,8 @@ struct Reader {
     /// m1279④：TTS 播放倍速（audio.speed；tick 推进 ×speed，音频轴同 mpv --start）
     audio_speed: f64,
     /// m1406⑥：音量 0..=100（9/0 调整，mpv --volume 启动参数保持）
-    tts_volume: u32,
+    /// mpv 播放音量 0-100（≠ config `tts.volume`=Edge 合成语速 "+0%"，同名两义消歧改名）
+    mpv_volume: u32,
     /// 跨上章后落章尾（103⑥，reload 完成后消费）
     pending_end: bool,
     /// 加载完成后强制全量重绘（107⑤：跨章帧状态行 cell 残留 → clear 重画）
@@ -508,7 +509,7 @@ impl Reader {
             src: None,
             back_requested: false,
             audio_speed: 1.0,
-            tts_volume: 100,
+            mpv_volume: 100,
             pending_end: false,
             full_redraw: false,
         }
@@ -631,7 +632,17 @@ pub async fn run_local(path: &std::path::Path, range: Option<&str>, cfg: &Config
     let Some((dir, chs, title, start_item, mem)) = local_book(path, cfg) else {
         return;
     };
-    let r = range.and_then(ChapterRange::parse);
+    // 161⑭：非法范围不再静默当「全部」——显式报错（空 range 视为未指定）
+    let r = match range.filter(|s| !s.trim().is_empty()) {
+        Some(s) => match ChapterRange::parse(s) {
+            Some(r) => Some(r),
+            None => {
+                eprintln!("  {RED}err{RST} 范围非法: {s}");
+                return;
+            }
+        },
+        None => None,
+    };
     let chs: Vec<Chapter> = util::filter_by_range(&chs, r.as_ref())
         .into_iter()
         .cloned()
@@ -855,7 +866,18 @@ pub async fn run(
         }
     };
     util::clear_progress();
-    let r = range.and_then(ChapterRange::parse);
+    // 161⑭：非法范围显式报错（同 run_local）
+    let r = match range.filter(|s| !s.trim().is_empty()) {
+        Some(s) => match ChapterRange::parse(s) {
+            Some(r) => Some(r),
+            None => {
+                crate::util::tui_session_release();
+                eprintln!("  {RED}err{RST} 范围非法: {s}");
+                return ReadExit::Quit;
+            }
+        },
+        None => None,
+    };
     let chs: Vec<Chapter> = util::filter_by_range(&all, r.as_ref())
         .into_iter()
         .cloned()
@@ -914,6 +936,8 @@ pub async fn run(
     let _ = store::read_save(book_id, pos);
     // 161①：退出路径（q/BackSource/事件循环 Err）统一停 mpv，防孤儿播到段尾
     kill_tts_child(&mut rd);
+    // 161⑯：动画期暂存键不得泄漏给下一个 UI（navui 直接消费=跨 UI 串键）
+    while crate::util::take_pending_event().is_some() {}
     // 146：BackSource 请求（目录焦点 ←）→ 返回上级；否则正常退出
     if rd.back_requested {
         ReadExit::Back
@@ -1352,6 +1376,10 @@ async fn loop_with(
                 width = w;
                 height = h;
                 rewrap(rd, rd.content_width(w));
+                // 161⑤：行数变少 clamp scroll 防整屏空白+整帧重绘（同 zen 107④）
+                let max = rd.lines.len().saturating_sub(rd.view_h(h) as usize);
+                rd.scroll = (rd.scroll as usize).min(max) as u16;
+                rd.full_redraw = true;
             }
             Event::Key(k) if k.kind == KeyEventKind::Press => {
                 let act = on_key(k.code, rd, height);
@@ -1507,6 +1535,19 @@ fn apply_action(act: Action, rd: &mut Reader, height: u16) -> bool {
                 t.follow = false;
             }
         }
+    }
+    // 161⑧：用户操作打断 auto_next 预取等待（豁免播放/seek=延续意图；Scroll(0)
+    // =img_focus 穿透占位非真操作）——否则预取就绪后仍突然自动起播
+    if !matches!(
+        act,
+        Action::TtsPlayFrom | Action::TtsSeek(_) | Action::Scroll(0)
+    ) {
+        rd.tts_auto_next = None;
+    }
+    // 161⑫：内容操作清非 TTS 错误 msg（错误常驻顶框误导）；「TTS:」前缀 toast
+    // 归 TTS 键管理、等待态 spinner 靠 tts_auto_next 非 msg——均不清
+    if !rd.msg.starts_with("TTS") && !matches!(act, Action::Scroll(0)) {
+        rd.msg.clear();
     }
     match act {
         Action::Quit => return true,
@@ -1714,8 +1755,8 @@ fn apply_action(act: Action, rd: &mut Reader, height: u16) -> bool {
         }
         Action::VolAdj(d) => {
             // m1406⑥：音量 ±5（clamp 0..=100）；启动参数保持段间，IPC 即时生效
-            let new = (i64::from(rd.tts_volume) + i64::from(d) * 5).clamp(0, 100) as u32;
-            rd.tts_volume = new;
+            let new = (i64::from(rd.mpv_volume) + i64::from(d) * 5).clamp(0, 100) as u32;
+            rd.mpv_volume = new;
             crate::tts::mpv_set_prop("volume", f64::from(new));
             rd.msg = format!("TTS: 音量 {new}");
         }
@@ -2178,7 +2219,7 @@ fn tts_start_segment(rd: &mut Reader, para: usize, start_off_ms: u64) -> Result<
     )
     .unwrap_or(url);
     let args =
-        crate::tts::mpv_segment_args(abs_start, seg_end, rd.audio_speed, rd.tts_volume, &target);
+        crate::tts::mpv_segment_args(abs_start, seg_end, rd.audio_speed, rd.mpv_volume, &target);
     let Ok(child) = std::process::Command::new("mpv")
         .args(&args)
         .stdin(std::process::Stdio::null())
@@ -2186,6 +2227,9 @@ fn tts_start_segment(rd: &mut Reader, para: usize, start_off_ms: u64) -> Result<
         .stderr(std::process::Stdio::null())
         .spawn()
     else {
+        // 161⑩：spawn 失败清播放态——否则无声但 pos_ms 继续推进假进度到 dur
+        rd.tts = None;
+        rd.tts_child = None;
         return Err("mpv spawn failed".into());
     };
     rd.tts_child = Some(child);
@@ -2681,6 +2725,12 @@ fn open_editor(rd: &mut Reader) -> Result<(), String> {
     };
     let path = std::env::temp_dir().join(format!("fq-chapter-{}.txt", rd.cur));
     std::fs::write(&path, &rd.raw).map_err(|e| format!("写临时文件失败: {e}"))?;
+    // 161⑨：挂起期间 tts_tick 停跑但 mpv 继续播→返回后 pos/高亮严重滞后——
+    // 进前记位停 mpv，返回按原位重启
+    let resume = rd.tts.as_ref().map(|t| (t.para, t.pos_ms));
+    if resume.is_some() {
+        kill_tts_child(rd);
+    }
     let _ = disable_raw_mode();
     let _ = execute!(std::io::stdout(), LeaveAlternateScreen);
     let (bin, args) = editor_argv(&cmd);
@@ -2696,6 +2746,13 @@ fn open_editor(rd: &mut Reader) -> Result<(), String> {
         Ok(st) if st.success() => rd.msg = format!("已用 {bin} 打开 {}", path.display()),
         Ok(st) => rd.msg = format!("编辑器退出码 {}", st.code().unwrap_or(-1)),
         Err(e) => rd.msg = format!("启动 {bin} 失败: {e}"),
+    }
+    // 161⑨：返回重启原段（失败则清播放态报根因，覆盖编辑器 msg 可接受）
+    if let Some((para, pos)) = resume {
+        if let Err(e) = tts_start_segment(rd, para, pos) {
+            rd.tts = None;
+            rd.msg = format!("TTS: {e}");
+        }
     }
     Ok(())
 }
@@ -2824,6 +2881,17 @@ fn on_key(code: KeyCode, rd: &Reader, height: u16) -> Action {
                 return Action::CloseImg;
             }
             return Action::Quit;
+        }
+        // 161⑥：图片聚焦态屏蔽 TTS 键——否则在图片画面上起播/跳段无反馈
+        KeyCode::Char('t')
+        | KeyCode::Char('(')
+        | KeyCode::Char(')')
+        | KeyCode::Char('[')
+        | KeyCode::Char(']')
+        | KeyCode::Enter
+            if rd.img_focus.is_some() =>
+        {
+            return Action::Scroll(0);
         }
         KeyCode::Char('z') => return Action::ToggleZen,
         KeyCode::Char('e') => return Action::OpenEditor,

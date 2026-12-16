@@ -141,6 +141,19 @@ impl Config {
                     if v.trim().is_empty() {
                         continue;
                     }
+                    // 162⑫：KEYS 声明键必须写在其声明节——防跨节同名静默覆盖；
+                    // 顶层（无节）放行保持兼容；KEYS 外的键不校验
+                    if !section.is_empty() {
+                        if let Some(e) = KEYS.iter().find(|e| e.1 == k) {
+                            if e.2 != section {
+                                eprintln!(
+                                    "  {RED}warn{RST} 忽略 [{section}] {k}（键属于 [{}] 节）",
+                                    e.2
+                                );
+                                continue;
+                            }
+                        }
+                    }
                     match k {
                         "concurrent" => {
                             let n: usize = v.parse().unwrap_or(0);
@@ -198,7 +211,6 @@ impl Config {
                             cfg.audio_tone_fallbacks =
                                 v.split(',').filter_map(|s| s.trim().parse().ok()).collect()
                         }
-                        "interval_ms" => cfg.interval_ms = v.parse().unwrap_or(0),
                         "timeout" => cfg.timeout = v.parse().unwrap_or(15),
                         "tts_rate" => cfg.tts_rate = v.into(),
                         "tts_volume" => cfg.tts_volume = v.into(),
