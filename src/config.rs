@@ -167,50 +167,17 @@ impl Config {
                         "verbose" => cfg.verbose = v == "true",
                         "cache_enabled" => cfg.cache_enabled = v != "false",
                         "cache_ttl" => cfg.cache_ttl = v.parse().unwrap_or(86400),
-                        "search_url" => {
-                            cfg.search_urls = v
-                                .split(',')
-                                .map(|s| s.trim().to_string())
-                                .filter(|s| !s.is_empty())
-                                .collect()
-                        }
-                        "catalog_url" => {
-                            cfg.catalog_urls = v
-                                .split(',')
-                                .map(|s| s.trim().to_string())
-                                .filter(|s| !s.is_empty())
-                                .collect()
-                        }
-                        "content_url" => {
-                            cfg.content_urls = v
-                                .split(',')
-                                .map(|s| s.trim().to_string())
-                                .filter(|s| !s.is_empty())
-                                .collect()
-                        }
-                        "batch_url" => {
-                            cfg.batch_urls = v
-                                .split(',')
-                                .map(|s| s.trim().to_string())
-                                .filter(|s| !s.is_empty())
-                                .collect()
-                        }
+                        "search_url" => cfg.search_urls = csv_strings(v),
+                        "catalog_url" => cfg.catalog_urls = csv_strings(v),
+                        "content_url" => cfg.content_urls = csv_strings(v),
+                        "batch_url" => cfg.batch_urls = csv_strings(v),
                         "detail_url" => cfg.detail_url = v.into(),
-                        "audio_content_url" => {
-                            cfg.audio_content_urls = v
-                                .split(',')
-                                .map(|s| s.trim().to_string())
-                                .filter(|s| !s.is_empty())
-                                .collect()
-                        }
+                        "audio_content_url" => cfg.audio_content_urls = csv_strings(v),
                         "audio_tone" => cfg.audio_tone = v.parse().unwrap_or(1),
                         // 160⑩：两键 KEYS/CONFIG_HELP 已声明但 load 缺分支→写了永不生效
                         "audio_cache_days" => cfg.audio_cache_days = v.parse().unwrap_or(30),
                         "audio_speed" => cfg.audio_speed = v.parse().unwrap_or(1.0),
-                        "audio_tone_fallbacks" => {
-                            cfg.audio_tone_fallbacks =
-                                v.split(',').filter_map(|s| s.trim().parse().ok()).collect()
-                        }
+                        "audio_tone_fallbacks" => cfg.audio_tone_fallbacks = csv_parse(v),
                         "timeout" => cfg.timeout = v.parse().unwrap_or(15),
                         "tts_rate" => cfg.tts_rate = v.into(),
                         "tts_volume" => cfg.tts_volume = v.into(),
@@ -426,25 +393,13 @@ t = tts
         content_url: Option<&str>,
     ) {
         if let Some(v) = search_url {
-            self.search_urls = v
-                .split(',')
-                .map(|s| s.trim().to_string())
-                .filter(|s| !s.is_empty())
-                .collect();
+            self.search_urls = csv_strings(v);
         }
         if let Some(v) = catalog_url {
-            self.catalog_urls = v
-                .split(',')
-                .map(|s| s.trim().to_string())
-                .filter(|s| !s.is_empty())
-                .collect();
+            self.catalog_urls = csv_strings(v);
         }
         if let Some(v) = content_url {
-            self.content_urls = v
-                .split(',')
-                .map(|s| s.trim().to_string())
-                .filter(|s| !s.is_empty())
-                .collect();
+            self.content_urls = csv_strings(v);
         }
     }
 
@@ -511,6 +466,19 @@ pub enum Kind {
 }
 
 /// 点号键表项：(点号键, ini 键, 节, 类型, 取值器)
+/// 165：CSV → Vec<String>（trim+去空）——URL 列表解析原 8 处拷贝。
+fn csv_strings(v: &str) -> Vec<String> {
+    v.split(',')
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .collect()
+}
+
+/// 165：CSV → Vec<T>（逐项解析，失败跳过）——原 audio_tone_fallbacks 单点拷贝。
+fn csv_parse<T: std::str::FromStr>(v: &str) -> Vec<T> {
+    v.split(',').filter_map(|s| s.trim().parse().ok()).collect()
+}
+
 type KeyEntry = (
     &'static str,
     &'static str,
