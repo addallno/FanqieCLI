@@ -47,6 +47,11 @@ pub async fn run(
     let vb = verbose || cfg.verbose;
     let api = Client::from_config(cfg, vb);
 
+    if keyword.trim().is_empty() {
+        // 163⑱：空关键词早退（原空串发请求打回「无结果: 」）
+        eprintln!("  {RED}err{RST} 关键词为空 · search <kw> 或 search --hot 热榜");
+        return;
+    }
     util::progress(&format!("搜索 \"{keyword}\" · 第{page}页"));
     let books = match api.search(keyword, page).await {
         Ok(b) => b,
@@ -58,7 +63,8 @@ pub async fn run(
     };
     util::clear_progress();
     if books.is_empty() {
-        println!("  无结果");
+        // 163⑱：与 err 无结果格式统一（前缀+对象+下一步）
+        println!("  {RED}err{RST} 无结果: {keyword} · 换关键词重试");
         eprintln!("  {DIM}换关键词 · search <kw> -p {} 下一页{RST}", page + 1);
         return;
     }
@@ -417,7 +423,8 @@ impl crate::workflow::navui::NavSource for SearchResults {
             meta.push(b.category.clone());
         }
         if let Some(sc) = b.score_display() {
-            meta.push(format!("{sc}分"));
+            // 163⑩：状态/评分独立红——原绿字长 meta 无层级
+            meta.push(format!("{RED}{sc}分{RST}"));
         }
         if !meta.is_empty() {
             let st = b.status_text();

@@ -122,11 +122,11 @@ fn tts_tick(rd: &mut Reader, height: u16) -> bool {
                         rd.tts_err.lock().ok().and_then(|g| g.clone()).is_some();
                     if prefetched_failed {
                         rd.tts_auto_next = None;
-                        rd.msg = format!("TTS: {e}");
+                        rd.msg = format!("TTS: {}", tts_err_zh(&e.to_string()));
                     } else if n == 0 {
                         // 155：超时（预取迟迟未完成）——占位文案无意义，给明确超时
                         rd.tts_auto_next = None;
-                        rd.msg = "TTS: 音频预取超时（60s）".into();
+                        rd.msg = "TTS 预取超时 · 按 t 重试".into();
                     } else {
                         rd.tts_auto_next = Some((n - 1, want));
                     }
@@ -213,48 +213,72 @@ impl TtsPlay {
     }
 }
 
+/// 163⑧：TTS 错误中文化——英文内部术语 → 中文根因 + 下一步动作。
+fn tts_err_zh(e: &str) -> String {
+    let l = e.to_lowercase();
+    if l.contains("no axis") || l.contains("无轴") {
+        "该段无音频轴，按 ( 跳过".into()
+    } else if l.contains("timeout") || l.contains("超时") {
+        "预取超时，按 t 重试".into()
+    } else if l.contains("no_this_tone") || l.contains("101019") {
+        "该音色无音频，按 [ 换音色".into()
+    } else if l.contains("404") || l.contains("not found") || l.contains("不存在") {
+        "音频不存在，换章重试".into()
+    } else if l.contains("eof") || l.contains("解析") || l.contains("parse") {
+        "上游响应异常，按 t 重试".into()
+    } else {
+        format!("{e}，按 t 重试")
+    }
+}
+
 /// m1413：TTS bar 内容（**底框 status 进度位**显示——用户设计拍板：
 /// 「栏设计直接给你看 └ 书名 ──…── ---- 123/256章 · 1/109行 ---- ┘」，
 /// TTS bar 应如下栏 status 同款 dash 靠右嵌框线，非顶框）。
 /// 播放中=进度 suffix(+toast)；TTS 类 toast（起播失败/倍速/音量）单独显示；
 /// 非 TTS 态=None → status 走原章行进度。
-fn tts_bar_content(rd: &Reader) -> Option<String> {
+fn tts_bar_content(rd: &Reader) -> Option<(String, String, bool)> {
+    // 163⑪：两段式——(进度头, toast 段, 是否错误)。头=进度/spinner（默认色），
+    // toast=信息绿/错误红；163⑯错误独立红。播放中进度与 dash 框分色。
     let toast = rd.msg.strip_prefix("TTS: ").unwrap_or(&rd.msg);
-    // 142（m1418+m1419）：警告直接 `!`；信息 toast（倍速/音量）无图标纯文本
-    // （「处于变速时不应该显示警告的图标，甚至不应该显示图标」）；
-    // 图标体系参考用户 ncm-cli（▶ 播放 / ▷ 暂停 / 警告=!）。
+    let is_err = !toast.is_empty() && !(toast.starts_with("倍速") || toast.starts_with("音量"));
     let mark = if toast.is_empty() {
         ""
-    } else if toast.starts_with("倍速") || toast.starts_with("音量") {
-        " "
-    } else {
+    } else if is_err {
         " ! "
+    } else {
+        " "
     };
-    let mut s = String::new();
     if let Some(t) = rd.tts.as_ref() {
-        s.push_str(&t.title_suffix());
-        if !toast.is_empty() {
-            s.push_str(&format!(" ·{mark}{toast}"));
-        }
+        let tail = if toast.is_empty() {
+            String::new()
+        } else {
+            format!(" ·{mark}{toast}")
+        };
+        Some((t.title_suffix(), tail, is_err))
     } else if rd.tts_auto_next.is_some() {
         // 155（m1427）：按 t 后预取等待态——braille spinner 动画（loading_ticks
-        // 相位，tts_tick 推进）+ 文案，替代「稍候再按 t」；就绪自动起播。
+        // 相位，tts_tick 推进）+ 文案；就绪自动起播。
         const SPIN: [char; 10] = ['⠋', '⠙', '⠹', '⠸', '⠼', '⠴', '⠦', '⠧', '⠇', '⠏'];
-        s.push_str(&format!(
-            "{} 预取音频中…",
-            SPIN[(rd.loading_ticks as usize) % SPIN.len()]
-        ));
+        Some((
+            format!(
+                "{} 预取音频中 · 就绪自动起播",
+                SPIN[(rd.loading_ticks as usize) % SPIN.len()]
+            ),
+            String::new(),
+            false,
+        ))
     } else if rd.msg.starts_with("TTS") {
-        s.push_str(&format!("{}{toast}", mark.trim_start()));
+        Some((String::new(), format!("{mark}{toast}"), is_err))
+    } else {
+        None
     }
-    (!s.is_empty()).then_some(s)
 }
 
 /// m1414：顶框右上角 TTS bar——用户拍板「move it at the right corner, and use
 /// the same style characters」：status 同款 ASCII dash `---- … ----` 包围、
 /// 靠右贴 ┐（距框线 2 空隙），超宽 marquee 滚动。avail=顶框可用宽（扣章名）。
 fn tts_bar_line(rd: &Reader, avail: u16) -> Option<Line<'static>> {
-    let content = tts_bar_content(rd)?;
+    let (head, tail, is_err) = tts_bar_content(rd)?;
     let now_ms = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_millis())
@@ -262,18 +286,25 @@ fn tts_bar_line(rd: &Reader, avail: u16) -> Option<Line<'static>> {
     // 预算：body + 10（`---- ` 与 ` ----` 两组 dash4+空格1）+ 两端交接空格 2 = +12；
     // status 同款（fill与进度间、进度贴┘前各 1 空格，用户拍板「dash 和 box 的
     // 交接处…应该有一个空格」）。真机打点曾算 +8 致满格时 bw 超预算盖章名。
-    let body = marquee(&content, avail.saturating_sub(12).max(4), now_ms / 60);
     // 143（m1418+m1421+m1423）：TTS bar 独立色——≠status 进度（黄）、≠框色
     // （default border/title=Cyan）、非亮橙；用户拍板固定 #A3BE8C（gruvbox 绿）。
-    // 只染主体 dash 段，交接空格保持原样。
-    Some(Line::from(vec![
-        Span::raw(" "),
-        Span::styled(
-            format!("---- {body} ----"),
-            ratatui::style::Color::Rgb(0xA3, 0xBE, 0x8C),
-        ),
-        Span::raw(" "),
-    ]))
+    // 163⑪：进度头默认色（原整行绿无层级）；163⑯错误 toast 独立红 #CC3333。
+    const GREEN: ratatui::style::Color = ratatui::style::Color::Rgb(0xA3, 0xBE, 0x8C);
+    const ERR: ratatui::style::Color = ratatui::style::Color::Rgb(0xCC, 0x33, 0x33);
+    let tail_w = Span::raw(tail.clone()).width() as u16;
+    let h = marquee(&head, avail.saturating_sub(12 + tail_w).max(4), now_ms / 60);
+    let mut spans = vec![Span::raw(" "), Span::styled("---- ", GREEN)];
+    if !head.is_empty() {
+        // 进度/spinner 头：默认色（无样式）
+        spans.push(Span::raw(h));
+    }
+    if !tail.is_empty() {
+        // toast：信息绿、错误红（163⑯）
+        spans.push(Span::styled(tail, if is_err { ERR } else { GREEN }));
+    }
+    spans.push(Span::styled(" ----", GREEN));
+    spans.push(Span::raw(" "));
+    Some(Line::from(spans))
 }
 
 /// m1413：滚动窗口——文本显示宽 > avail 时按列循环滚动（offset=列相位，
@@ -1717,7 +1748,7 @@ fn apply_action(act: Action, rd: &mut Reader, height: u16) -> bool {
                     rd.tts_auto_next = Some((400, rd.cur)); // 60s @150ms
                     rd.msg = "TTS: 预取音频中…".into(); // 触发 150ms tick 路径
                 } else {
-                    rd.msg = format!("TTS: {e}");
+                    rd.msg = format!("TTS: {}", tts_err_zh(&e.to_string()));
                 }
             } else {
                 rd.msg.clear();
@@ -1738,7 +1769,7 @@ fn apply_action(act: Action, rd: &mut Reader, height: u16) -> bool {
             let last = rd.paras.len().saturating_sub(1) as i64;
             let target = (base as i64 + i64::from(d)).clamp(0, last) as usize;
             if let Err(e) = tts_start_segment(rd, target, 0) {
-                rd.msg = format!("TTS: {e}");
+                rd.msg = format!("TTS: {}", tts_err_zh(&e.to_string()));
             } else {
                 rd.msg.clear();
             }
@@ -2173,7 +2204,7 @@ fn tts_start_segment(rd: &mut Reader, para: usize, start_off_ms: u64) -> Result<
             .lock()
             .ok()
             .and_then(|g| g.clone())
-            .unwrap_or_else(|| "预取中（下载/解密音频），稍候再按 t".into());
+            .unwrap_or_else(|| "预取音频中…".into());
         return Err(e);
     };
     // m1393② 差1校正：rd.paras[0]=章节标题行，speech sp=0=正文首段——para 与 sp 恒差 1
@@ -2300,7 +2331,7 @@ fn apply_chapter_res(rd: &mut Reader, api: &Client, width: u16, res: Result<Stri
                     .unwrap_or("?"),
                 e
             );
-            rd.msg = format!("加载失败: {}", e);
+            rd.msg = format!("加载失败: {e} · <> 换章重试");
             rd.tts_auto_next = None; // 152：加载失败不续播
         }
     }
@@ -2751,7 +2782,7 @@ fn open_editor(rd: &mut Reader) -> Result<(), String> {
     if let Some((para, pos)) = resume {
         if let Err(e) = tts_start_segment(rd, para, pos) {
             rd.tts = None;
-            rd.msg = format!("TTS: {e}");
+            rd.msg = format!("TTS: {}", tts_err_zh(&e.to_string()));
         }
     }
     Ok(())
@@ -3502,13 +3533,20 @@ fn draw_help_box(f: &mut Frame, rd: &Reader) {
         Line::default(),
         Line::from(vec![head("zen 模式")]),
         Line::from(vec![t(
-            "  z 切换全屏四边框：标题为章节名，底框显示章节与行进度，",
+            "  z 切换全屏四边框：标题为章节名，底框显示章节与段进度，",
         )]),
         Line::from(vec![t("  正文与四边框保持一行/一格距离。")]),
         Line::default(),
         Line::from(vec![head("进度与图片")]),
         Line::from(vec![t("  退出时自动记忆阅读位置，下次进入回到原处。")]),
         Line::from(vec![t("  光标停在图片段时可放大查看。")]),
+        Line::from(vec![t("TTS 听书")]),
+        Line::from(vec![t(
+            "  按 t 预取并播放当前章语音；播放中 space 暂停、t 停止。",
+        )]),
+        Line::from(vec![t(
+            "  ( ) 跳段、[ ] 调速、9 0 调音量；预取未就绪时自动起播。",
+        )]),
         Line::default(),
         Line::from(vec![t("完整快捷键见 ~/.config/fq/help.txt")]),
         Line::from(vec![t("<Esc>/? 关闭返回；k/j/↑↓ 翻动")]),
@@ -4206,9 +4244,10 @@ mod tests {
         assert!(st.spans[0].content.contains("测试书名"), "书名保留");
         // 顶框右上角 bar：status 同款 ---- 包围 + toast（去 TTS: 前缀）
         let bar = tts_bar_line(&rd, 40).expect("TTS 态应有顶框 bar");
-        // 三 span：交接空格 + ---- 包围 + 交接空格（status 同款结构）
+        // 163⑪ 两段式：交接空格 + ---- + toast 段 + ---- + 交接空格（本场景
+        // 无进度头 head 空 → 5 span；有进度头 6 span）
         let t: String = bar.spans.iter().map(|s| s.content.as_ref()).collect();
-        assert_eq!(bar.spans.len(), 3, "bar 应 3 span（空格+主体+空格）");
+        assert_eq!(bar.spans.len(), 5, "bar 应 5 span（两段式无进度头）");
         assert!(
             t.starts_with(" ---- ") && t.ends_with(" ---- "),
             "bar 应 ---- 包围且两端交接空格: {t:?}"
@@ -6018,11 +6057,11 @@ mod tts_state_tests {
         rd.tts = None;
         rd.tts_auto_next = Some((400, 0));
         rd.msg = "TTS: 预取音频中…".into();
-        let bar = tts_bar_content(&rd).expect("等待态应有 bar");
-        assert!(bar.contains("预取音频中"), "bar 文案: {bar}");
+        let (head, _, _) = tts_bar_content(&rd).expect("等待态应有 bar");
+        assert!(head.contains("预取音频中"), "bar 文案: {head}");
         assert!(
-            bar.chars().any(|c| ('\u{2800}'..='\u{28ff}').contains(&c)),
-            "braille spinner 字符: {bar}"
+            head.chars().any(|c| ('\u{2800}'..='\u{28ff}').contains(&c)),
+            "braille spinner 字符: {head}"
         );
     }
 

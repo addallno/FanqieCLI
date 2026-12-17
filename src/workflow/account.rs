@@ -716,7 +716,7 @@ pub async fn shelf_root_pick(cfg: &Config, nth: Option<usize>) -> Option<(String
         items.push(('/', g.clone(), None));
     }
     if items.is_empty() {
-        eprintln!("  {RED}err{RST} 书架为空");
+        eprintln!("  {RED}err{RST} 书架为空 · fq search 搜书后 download 自动入架");
         return None;
     }
     for (i, (mark, label, _)) in items.iter().enumerate() {
@@ -1737,7 +1737,9 @@ fn shelf_flat(arr: &[Value], kw: Option<&str>, group: Option<&str>) {
 /// 顶层第一层视图：未分组书逐行 + 分组条目行 `[组名] N 本`（保持首次出现顺序）。
 fn shelf_top(arr: &[Value]) {
     if arr.is_empty() {
-        return crate::emit_line(&format!("  {DIM}书架为空{RST}"));
+        return crate::emit_line(&format!(
+            "  {DIM}书架为空 · fq search 搜书后 download 自动入架{RST}"
+        ));
     }
     let ungrouped: Vec<&Value> = arr
         .iter()

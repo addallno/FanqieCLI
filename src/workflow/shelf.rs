@@ -96,7 +96,7 @@ async fn cloud_op(op: &str, book_id: &str, group: Option<&str>) {
 fn local_list() {
     let books = config::load_bookmarks();
     if books.is_empty() {
-        println!("  书架为空");
+        println!("  书架为空 · fq search 搜书后 download 自动入架");
         return;
     }
     println!("  {CYAN}[书架]{RST} · {} 本", books.len());
@@ -146,7 +146,7 @@ async fn local_download(index: usize, cfg: &Config) {
 async fn local_update(cfg: &Config) {
     let books = config::load_bookmarks();
     if books.is_empty() {
-        println!("  书架为空");
+        println!("  书架为空 · fq search 搜书后 download 自动入架");
         return;
     }
     println!("  {CYAN}[更新书架]{RST} · {} 本", books.len());

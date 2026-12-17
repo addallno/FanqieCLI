@@ -456,7 +456,7 @@ pub fn json_esc(s: &str) -> String {
     s.replace('\\', "\\\\").replace('"', "\\\"")
 }
 
-pub async fn with_retry_async<F, Fut, T>(f: F, max: u32) -> Result<T, String>
+pub async fn with_retry_async<F, Fut, T>(label: &str, f: F, max: u32) -> Result<T, String>
 where
     F: Fn() -> Fut,
     Fut: std::future::Future<Output = Result<T, String>>,
@@ -473,7 +473,8 @@ where
             }
         }
     }
-    Err(format!("重试{}次后失败: {}", max, last_err))
+    // 163⑦：label=重试对象（原「重试2次后失败」不说做什么的请求）
+    Err(format!("{label}重试{max}次后失败: {last_err}"))
 }
 
 pub async fn with_verbose_async<F, Fut, T>(f: F, label: &str, enabled: bool) -> T

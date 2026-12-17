@@ -928,7 +928,7 @@ impl Client {
                 .replacen("{}", &offset.to_string(), 1);
             let start = Instant::now();
             let result = util::with_verbose_async(
-                || async { util::with_retry_async(|| self.http_get(&url), 2).await },
+                || async { util::with_retry_async("搜索", || self.http_get(&url), 2).await },
                 &format!("search {}", &url[..url.len().min(60)]),
                 self.verbose,
             )
@@ -1018,7 +1018,7 @@ impl Client {
         for tmpl in &self.catalog_urls {
             let url = tmpl.replacen("{}", book_id, 1);
             let result = util::with_verbose_async(
-                || async { util::with_retry_async(|| self.http_get(&url), 2).await },
+                || async { util::with_retry_async("目录", || self.http_get(&url), 2).await },
                 &format!("catalog {}", book_id),
                 self.verbose,
             )
@@ -1147,7 +1147,7 @@ impl Client {
         item_id: &str,
     ) -> Result<String, String> {
         let raw = util::with_verbose_async(
-            || async { util::with_retry_async(|| self.http_get(url), 2).await },
+            || async { util::with_retry_async("正文", || self.http_get(url), 2).await },
             &format!("content {}", &url[..url.len().min(60)]),
             self.verbose,
         )
@@ -1239,7 +1239,7 @@ impl Client {
 
     async fn fetch_audio_from(&self, url: &str, item_id: &str) -> Result<String, String> {
         let raw = util::with_verbose_async(
-            || async { util::with_retry_async(|| self.http_get(url), 2).await },
+            || async { util::with_retry_async("音频", || self.http_get(url), 2).await },
             &format!("audio_url {}", &item_id[..item_id.len().min(16)]),
             self.verbose,
         )
@@ -1277,7 +1277,7 @@ impl Client {
     async fn detail_legacy(&self, book_id: &str) -> Result<String, String> {
         let url = self.detail_url.replacen("{}", book_id, 1);
         let raw = util::with_verbose_async(
-            || async { util::with_retry_async(|| self.http_get(&url), 2).await },
+            || async { util::with_retry_async("详情", || self.http_get(&url), 2).await },
             &format!("detail {}", book_id),
             self.verbose,
         )
@@ -1335,7 +1335,9 @@ impl Client {
                 let start = Instant::now();
                 let result = async {
                     let raw = util::with_verbose_async(
-                        || async { util::with_retry_async(|| self.http_get(&url), 2).await },
+                        || async {
+                            util::with_retry_async("正文", || self.http_get(&url), 2).await
+                        },
                         &format!("batch {} chapters", chunk.len()),
                         self.verbose,
                     )

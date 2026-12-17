@@ -865,7 +865,7 @@ fn emit_rows(rows: &[(String, String)]) {
     if rows.is_empty() {
         return;
     }
-    // 134g：左列（flag/占位）=标识类上 CYAN；padding 按可见宽（左列当前无 ANSI）
+    // 134g：左列（flag/占位）无 ANSI 色（OC-39③）；padding 按可见宽
     let width = rows
         .iter()
         .map(|(l, _)| l.chars().count())

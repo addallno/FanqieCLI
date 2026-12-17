@@ -827,7 +827,7 @@ fn draw<S: NavSource>(
         }
         NavView::List => {
             let sel_title = src.right_title(path, entries.get(cursor));
-            let lines: Vec<Line> = entries
+            let mut lines: Vec<Line> = entries
                 .iter()
                 .enumerate()
                 .skip(offset)
@@ -861,6 +861,13 @@ fn draw<S: NavSource>(
                     }
                 })
                 .collect();
+            if entries.is_empty() {
+                // 163⑰：空态一行占位——原空列表只有框无任何反馈
+                lines.push(Line::from(Span::styled(
+                    " （空）",
+                    Style::default().fg(th.border),
+                )));
+            }
             f.render_widget(
                 Paragraph::new(lines).block(crate::workflow::panel::panel_block(crumb, true, th)),
                 left,
