@@ -397,6 +397,8 @@
 156. **🐛 TTS 两设备均不稳定（m1428 用户泛反馈）** — 「tts on two of my devices all behave unstable」——无具体症状；153/154/155 修复（mpv 退出监听/变速假设/预取等待）待双端复验，复发需具体现象（卡/停/无声/报错文本）+ rust.log。**进展（m1428）**：用户确认两设备均不稳定但无细节；153/154/155 三修复已上线待复验。`[ ]`
 
 158. **🐛 read TTS 预取无 tone 回退：主音色失败即全败（m1430 取证实锤）** — 47.95 rust.log：`audio_tone=97` 但这本书（7700865640076151832）不支持 tone 97——主通道 `NO_THIS_TONE(101019)`、timepoint 两域名 rt1/rt2 全 `101041/101049`、降级第三方 `101.35.133.34` 连不上 → `tts prefetch fail … timepoint 无轴`。`audio` 下载子命令有 `audio_tone_fallbacks` 回退链（main.rs:2062），但 `tts_prefetch`（read.rs:1831）直用 `cfg.audio_tone` 无回退——两设备 TTS「不稳定」（156）的主根因候选。修：tts_prefetch 主 tone 失败（fetch_audio Err 或 speech None）→ 按 `audio_tone_fallbacks` 依次重试，命中即用该 tone 并记入 Reader（后续章沿用）；全败才报根因。`[x]` ✅ 待批次发版（候选链 tone_candidates：cached→主 tone→回退去重；双件齐备才用，回退无轴跳过音频；命中记 tts_tone_eff 后续章沿用；真人映射同用 used_tone）
+166. **🐛 试用反馈 4 连（m1505 用户）** — 用户真机试后：①**不显示书评**——「我一直以为这个步骤应该是共享的一套」：FullCmt 只在 ShelfTree/SearchResults（filetree/Candidates 无）；复现待查（reviews 接口 `/api/v1/books/{id}/reviews` 直连 fanqienovel 404，core dispatch 路径待验证；另 Enter=Open 直接开书、l/→ 才进详情态——用户可能没进 Detail）②**更新后总是提示键错误**——具体文案待用户复述；嫌疑：批3 interval_ms 死键删除（config.ini 有该行→load 未知键？）/节校验 warn（.46 起）/confignav 未知键——待 .46 本机复现 ③**简介颜色太暗看不清**（「不止包括这里的简介」）——实锤 navui.rs:63 `简介→Color::DarkGray`，全局暗色审计+配色改进方案**归设计稿先过目** ④与③同族的其他暗色文本一并审计。`[ ]`
+
 165. **🧭 用户方案不全盘接受原则（m1502 用户）** — 用户原话：「而且对用户说的话，你不能全盘就接受我的措施。因为在有些时候你对用户理解是不恰当的。」→ 收到用户指令/方案时：①先做**理解核对**（我对他话的解读可能本身偏差——必要时复述我的理解让他确认）②对方案**独立技术判断**——发现性能隐患/更优路径/与既有设计冲突时**提出修正**而非照做，说明理由 ③修正后的方案仍要给他过目（设计稿原则不变）。反例自查（m1502 即时）：164①「本地反扫补名」若照字面做=每次进 @history 上游无名就全盘扫几百 info.list——已改两轮式（前三层补完仍空才扫）。**建议入 AGENTS.md 工作方式节（跨项目原则，待用户点头）**。
 
 **实施（m1503，164①②③ 一并修）**：
