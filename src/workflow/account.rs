@@ -1261,15 +1261,19 @@ pub struct Candidates {
     net: std::sync::Arc<std::sync::Mutex<std::collections::HashMap<String, String>>>,
     inflight: std::sync::Arc<std::sync::Mutex<std::collections::HashSet<String>>>,
     gen: std::sync::Arc<std::sync::atomic::AtomicU64>,
+    /// 166①：书评预取——与 shelf/search 同一套 FullCmt（共享补全）
+    cmt: FullCmt,
 }
 
 impl Candidates {
     pub fn new(items: Vec<(String, String)>) -> Self {
+        let gen: std::sync::Arc<std::sync::atomic::AtomicU64> = Default::default();
         Self {
             items,
             net: Default::default(),
             inflight: Default::default(),
-            gen: Default::default(),
+            cmt: FullCmt::new(gen.clone()),
+            gen,
         }
     }
 
@@ -1356,6 +1360,45 @@ impl crate::workflow::navui::NavSource for Candidates {
             "{} 消歧 · 候选\n\n{name}\n{value}\n\n{net}\n\nEnter 选择",
             crate::workflow::filetree::IC_BOOK
         )
+    }
+
+    /// 166①：消歧候选分节——与 shelf/search 共享同一套（overview+书评）。
+    fn detail_sections(
+        &self,
+        _path: &[String],
+        sel: Option<&crate::workflow::navui::Item>,
+    ) -> Option<Vec<(String, String)>> {
+        let Some(crate::workflow::navui::Item::Leaf { value, .. }) = sel else {
+            return None;
+        };
+        self.touch(value);
+        let name = self
+            .items
+            .iter()
+            .find(|(id, _)| id == value)
+            .map(|(_, n)| n.clone())
+            .unwrap_or_default();
+        let mut secs: Vec<(String, String)> = vec![("开始阅读".to_string(), name)];
+        let net = self.net_text(value);
+        if net.is_empty() {
+            secs.push(("简介".to_string(), "联网加载中…".to_string()));
+        } else {
+            secs.extend(crate::workflow::navui::parse_sections(&net));
+        }
+        self.cmt.touch(value);
+        if let Some(full) = self.cmt.get(value) {
+            let mut hit = false;
+            for (t, b) in secs.iter_mut() {
+                if t == "书评" {
+                    *b = full.clone();
+                    hit = true;
+                }
+            }
+            if !hit {
+                secs.push(("书评".to_string(), full));
+            }
+        }
+        Some(secs)
     }
 
     fn loading(&self, _path: &[String], sel: Option<&crate::workflow::navui::Item>) -> bool {

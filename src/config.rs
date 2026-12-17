@@ -141,16 +141,28 @@ impl Config {
                     if v.trim().is_empty() {
                         continue;
                     }
-                    // 162⑫：KEYS 声明键必须写在其声明节——防跨节同名静默覆盖；
-                    // 顶层（无节）放行保持兼容；KEYS 外的键不校验
+                    // 162⑫/166②：KEYS 声明键建议写在其声明节——但**键名才是契约**，
+                    // 节只是组织约定：位置不匹配仅提示、值照常生效（m1505 教训：
+                    // 原「忽略」让存量配置 audio_tone/anim_frames 静默失效=行为回归）；
+                    // 进程内每键一次 + TUI 会话中不打（防 warn 污染 alt 屏渲染）
                     if !section.is_empty() {
                         if let Some(e) = KEYS.iter().find(|e| e.1 == k) {
                             if e.2 != section {
-                                eprintln!(
-                                    "  {RED}warn{RST} 忽略 [{section}] {k}（键属于 [{}] 节）",
-                                    e.2
-                                );
-                                continue;
+                                static WARNED: std::sync::OnceLock<
+                                    std::sync::Mutex<std::collections::HashSet<String>>,
+                                > = std::sync::OnceLock::new();
+                                let id = format!("{section}.{k}");
+                                let first = WARNED
+                                    .get_or_init(Default::default)
+                                    .lock()
+                                    .unwrap()
+                                    .insert(id);
+                                if first && !crate::util::tui_session_held() {
+                                    eprintln!(
+                                        "  {RED}warn{RST} [{section}] {k} 建议移到 [{}] 节（值照常生效）",
+                                        e.2
+                                    );
+                                }
                             }
                         }
                     }

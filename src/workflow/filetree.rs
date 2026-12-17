@@ -57,6 +57,8 @@ pub struct FileTree {
     /// 165：info.list+total_bytes 按书目录 mtime 缓存——navui 每帧全量
     /// read_dir+stat 解析是磁盘 IO 大头；改名/文件增删才重解析
     info_cache: Arc<Mutex<InfoCache>>,
+    /// 166①：书评预取——与 shelf/search 同一套 FullCmt（共享补全）
+    cmt: crate::workflow::account::FullCmt,
 }
 
 /// 165：书目录缓存（mtime, info.list 惰性, total_bytes 惰性）；None=未算。
@@ -121,12 +123,14 @@ impl FileTree {
     }
 
     pub fn new(root: PathBuf) -> Self {
+        let gen = Arc::new(std::sync::atomic::AtomicU64::new(0));
         Self {
             root,
             net: Arc::new(Mutex::new(HashMap::new())),
             inflight: Arc::new(Mutex::new(HashSet::new())),
-            gen: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             info_cache: Arc::new(Mutex::new(HashMap::new())),
+            cmt: crate::workflow::account::FullCmt::new(gen.clone()),
+            gen,
         }
     }
 
@@ -385,6 +389,47 @@ impl NavSource for FileTree {
     }
 
     /// 133b：书目录且 net 未就绪 = 加载态（navui 150ms tick 重绘 spinner）。
+    /// 166①：本地书分节——与 shelf/search 共享同一套（overview+书评）。
+    /// 原默认 None=本地书 Detail 无分节无书评（用户：「以为这个步骤是共享的一套」）。
+    fn detail_sections(
+        &self,
+        _path: &[String],
+        sel: Option<&Item>,
+    ) -> Option<Vec<(String, String)>> {
+        let Some(Item::Leaf { value, .. }) = sel else {
+            return None;
+        };
+        let p = std::path::Path::new(value);
+        if !(p.is_dir() && is_book_dir(p)) {
+            return None; // 非书目录（普通文件等）无分节
+        }
+        let Ok((id, title, _, _)) = self.cached_info(p) else {
+            return None;
+        };
+        self.touch(&id);
+        let mut secs: Vec<(String, String)> = vec![("开始阅读".to_string(), title)];
+        let net = self.net_text(&id);
+        if net.is_empty() {
+            secs.push(("简介".to_string(), "联网加载中…".to_string()));
+        } else {
+            secs.extend(crate::workflow::navui::parse_sections(&net));
+        }
+        self.cmt.touch(&id);
+        if let Some(full) = self.cmt.get(&id) {
+            let mut hit = false;
+            for (t, b) in secs.iter_mut() {
+                if t == "书评" {
+                    *b = full.clone();
+                    hit = true;
+                }
+            }
+            if !hit {
+                secs.push(("书评".to_string(), full));
+            }
+        }
+        Some(secs)
+    }
+
     fn loading(&self, _path: &[String], sel: Option<&Item>) -> bool {
         let Some(Item::Leaf { value, .. }) = sel else {
             return false;
@@ -393,7 +438,8 @@ impl NavSource for FileTree {
         if !(p.is_dir() && is_book_dir(p)) {
             return false;
         }
-        match crate::download::read_info_list(p) {
+        // 166①：走 mtime 缓存——原每帧 read_info_list=每帧磁盘 IO（批4 漏网）
+        match self.cached_info(p) {
             Ok((id, ..)) => self.net_text(&id).is_empty(),
             Err(_) => false,
         }
@@ -420,6 +466,37 @@ mod tests {
         assert!(!supported_ext("html"));
         assert!(!supported_ext("exe"));
         assert!(!supported_ext(""));
+    }
+
+    /// 166①：本地书 Detail 分节与 shelf/search 共享（原默认 None=无书评）。
+    #[test]
+    fn detail_sections_shared_for_book_dir() {
+        let tmp = std::env::temp_dir().join(format!("fq_fst_{}", std::process::id()));
+        let book = tmp.join("测试书");
+        std::fs::create_dir_all(&book).unwrap();
+        std::fs::write(
+            book.join("info.list"),
+            r#"{"book_id":"123","book_title":"测试书","format":"txt","chapters":[]}"#,
+        )
+        .unwrap();
+        let ft = FileTree::new(tmp.clone());
+        let entries = ft.entries(&[]).unwrap();
+        let leaf = entries
+            .iter()
+            .find(|i| matches!(i, Item::Leaf { .. }))
+            .expect("书目录应为 Leaf");
+        let secs = ft.detail_sections(&[], Some(leaf)).expect("书目录应有分节");
+        assert_eq!(secs[0].0, "开始阅读");
+        assert_eq!(secs[0].1, "测试书");
+        // 非书目录（tmp 根下普通文件）→ None
+        std::fs::write(tmp.join("a.txt"), "x").unwrap();
+        let entries2 = ft.entries(&[]).unwrap();
+        let plain = entries2
+            .iter()
+            .find(|i| matches!(i, Item::Leaf { value, .. } if value.ends_with("a.txt")))
+            .expect("普通文件应为 Leaf");
+        assert!(ft.detail_sections(&[], Some(plain)).is_none());
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 
     #[test]

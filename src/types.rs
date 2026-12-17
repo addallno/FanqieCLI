@@ -12,6 +12,13 @@ pub struct Book {
 }
 
 impl Book {
+    /// 166③：评分显示——空与 "-"（上游无评分占位，api.rs unwrap_or("-")）都视为无，
+    /// 防「-分」「· - ·」残留。
+    pub fn score_display(&self) -> Option<&str> {
+        let s = self.score.trim();
+        (!s.is_empty() && s != "-").then_some(s)
+    }
+
     pub fn status_text(&self) -> &str {
         match self.status {
             1 => "完结",

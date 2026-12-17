@@ -11,9 +11,19 @@ use std::time::Instant;
 /// 搜索结果列表：一行一本（序号 书名 作者 · 分类 · 评分 · 状态 #id）。
 fn print_list(books: &[Book]) {
     for (i, b) in books.iter().enumerate() {
+        // 166③：无评分（空/"-"）不占段——防「· - ·」残留
+        let score = b
+            .score_display()
+            .map(|s| format!(" · {MAGENTA}{s}{RST}"))
+            .unwrap_or_default();
         println!(
-            "  {CYAN}{:>2}.{RST} 「{}」  {YELLOW}{}{RST} · {} · {MAGENTA}{}{RST} · {} {DIM}#{}{RST}",
-            i + 1, b.title, b.author, b.category, b.score, b.status_text(), b.book_id
+            "  {CYAN}{:>2}.{RST} 「{}」  {YELLOW}{}{RST} · {}{score} · {} {DIM}#{}{RST}",
+            i + 1,
+            b.title,
+            b.author,
+            b.category,
+            b.status_text(),
+            b.book_id
         );
     }
 }
@@ -67,10 +77,14 @@ pub async fn run(
             Some(crate::workflow::navui::Item::Leaf { value, .. }) => {
                 let all = src.all();
                 if let Some(b) = all.iter().find(|b| b.book_id == value) {
+                    let score = b
+                        .score_display()
+                        .map(|s| format!(" · {MAGENTA}{s}{RST}"))
+                        .unwrap_or_default();
                     println!(
-                        "  {CYAN}「{title}」{RST}  {YELLOW}{author}{RST} · {category} · {MAGENTA}{score}{RST} · {status}",
+                        "  {CYAN}「{title}」{RST}  {YELLOW}{author}{RST} · {category}{score} · {status}",
                         title = b.title, author = b.author, category = b.category,
-                        score = b.score, status = b.status_text(),
+                        status = b.status_text(),
                     );
                     eprintln!(
                         "\n  {DIM}download {} 下载 · info {} 看目录 · view {} 阅读{RST}",
@@ -402,8 +416,8 @@ impl crate::workflow::navui::NavSource for SearchResults {
         if !b.category.is_empty() {
             meta.push(b.category.clone());
         }
-        if !b.score.is_empty() {
-            meta.push(format!("{}分", b.score));
+        if let Some(sc) = b.score_display() {
+            meta.push(format!("{sc}分"));
         }
         if !meta.is_empty() {
             let st = b.status_text();
