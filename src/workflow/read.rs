@@ -3284,7 +3284,8 @@ fn truncate_width(s: &str, max_w: usize) -> String {
 /// 底框状态行（109）：左书名（亮蓝——用户 m0443 初提蓝色、避开 title 青/selected 品红/status 黄）
 /// + 中─填充（border）+ 右进度（status）。
 fn frame_status_line(rd: &Reader, width: u16) -> Line<'static> {
-    let (b, fill, p) = frame_status_fit(rd, width);
+    // 163⑪：行尾常驻 `?`（帮助入口可见性）——fit 预算扣 2 列
+    let (b, fill, p) = frame_status_fit(rd, width.saturating_sub(2));
     Line::from(vec![
         // m1411：书名两旁空格并入高亮块（与上框 ` {章名} ` 结构对齐，空格也有色）
         Span::styled(format!(" {b} "), rd.status_book_style), // 115④ config 高亮（默认高亮块）
@@ -3292,6 +3293,7 @@ fn frame_status_line(rd: &Reader, width: u16) -> Line<'static> {
         Span::raw(" "),                               // 填充与进度间 1 空格
         Span::styled(p, util::fg_t(rd.theme.status)), // 115③ `---- 进度 ----` v0.41.0 样式挪右
         Span::raw(" "),                               // 115⑥① 进度右 1 空格（贴 ┘ 前）
+        Span::styled("?", util::fg_t(ratatui::style::Color::DarkGray)), // 163⑪ ? 常驻
     ])
 }
 
@@ -4286,13 +4288,14 @@ mod tests {
             Some(ratatui::style::Color::Rgb(0x5f, 0x87, 0xff)),
             "书名块应高亮（bg）"
         );
-        // ③ 进度带 ---- 装饰、⑥① 尾 1 空格、结构=5 span（原 7→书名两旁空格并入）
-        assert_eq!(line.spans.len(), 5, "m1411 结构应 5 span");
+        // ③ 进度带 ---- 装饰、⑥① 尾 1 空格、163⑪ 行尾 ?（结构 5→6 span）
+        assert_eq!(line.spans.len(), 6, "m1411 结构应 6 span（含 ? 常驻）");
         assert_eq!(
             line.spans[4].content.as_ref(),
             " ",
             "115⑥① 进度右 1 空格（贴 ┘ 前）"
         );
+        assert_eq!(line.spans[5].content.as_ref(), "?", "163⑪ 行尾 ? 常驻");
         let p = line.spans[3].content.as_ref();
         assert!(
             p.starts_with("---- ") && p.ends_with(" ----"),
