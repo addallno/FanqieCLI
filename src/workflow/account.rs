@@ -1799,7 +1799,8 @@ pub async fn alias_list(section: &str) -> Result<Vec<(String, String)>, String> 
             // 157：本地补名链——shelf 快照 → 书签；仍空由调用方回退 book_id
             let snap = snap_name_map();
             let bm: HashMap<String, String> = crate::store::bookmarks().into_iter().collect();
-            Ok(items
+            // 157/165：第一轮补名——上游 → shelf 快照 → 书签（不动磁盘）
+            let mut filled: Vec<(String, String)> = items
                 .into_iter()
                 .map(|(_, id, name)| {
                     let name = if !name.is_empty() {
@@ -1813,7 +1814,29 @@ pub async fn alias_list(section: &str) -> Result<Vec<(String, String)>, String> 
                     };
                     (id, name)
                 })
-                .collect())
+                .collect();
+            // 165：第二轮——仅前三层仍空才反扫本地下载目录（目录名=书名、
+            // info.list 含 book_id）。m1502 两轮式：常见路径（快照/书签已覆盖）
+            // 零磁盘 IO；非书目录 read_info_list Err 跳过
+            if filled.iter().any(|(_, n)| n.is_empty()) {
+                let root = crate::Config::load().output_dir;
+                let mut local: HashMap<String, String> = HashMap::new();
+                if let Ok(rd) = std::fs::read_dir(&root) {
+                    for e in rd.flatten() {
+                        if let Ok((id, title, _, _)) = crate::download::read_info_list(&e.path()) {
+                            if !title.is_empty() {
+                                local.insert(id, title);
+                            }
+                        }
+                    }
+                }
+                for it in filled.iter_mut() {
+                    if it.1.is_empty() {
+                        it.1 = local.get(&it.0).cloned().unwrap_or_default();
+                    }
+                }
+            }
+            Ok(filled)
         }
         "shelf" => {
             let Some(arr) = find_books(&v) else {

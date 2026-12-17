@@ -1617,6 +1617,7 @@ async fn alias_history(
     if crate::workflow::navui::available() {
         let th = crate::theme::resolve(&cfg.ui_theme, &cfg.theme_override());
         let src = crate::workflow::search::SearchResults::new("@history", books.clone(), 1);
+        src.prefetch_titles(); // 165：无名书后台联网补名——进 TUI 后左栏渐进点亮
         match crate::workflow::navui::run(&src, &[], &th) {
             Some(crate::workflow::navui::Item::Leaf { value, .. }) => {
                 let title = books

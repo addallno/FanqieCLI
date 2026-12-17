@@ -397,12 +397,21 @@
 156. **🐛 TTS 两设备均不稳定（m1428 用户泛反馈）** — 「tts on two of my devices all behave unstable」——无具体症状；153/154/155 修复（mpv 退出监听/变速假设/预取等待）待双端复验，复发需具体现象（卡/停/无声/报错文本）+ rust.log。**进展（m1428）**：用户确认两设备均不稳定但无细节；153/154/155 三修复已上线待复验。`[ ]`
 
 158. **🐛 read TTS 预取无 tone 回退：主音色失败即全败（m1430 取证实锤）** — 47.95 rust.log：`audio_tone=97` 但这本书（7700865640076151832）不支持 tone 97——主通道 `NO_THIS_TONE(101019)`、timepoint 两域名 rt1/rt2 全 `101041/101049`、降级第三方 `101.35.133.34` 连不上 → `tts prefetch fail … timepoint 无轴`。`audio` 下载子命令有 `audio_tone_fallbacks` 回退链（main.rs:2062），但 `tts_prefetch`（read.rs:1831）直用 `cfg.audio_tone` 无回退——两设备 TTS「不稳定」（156）的主根因候选。修：tts_prefetch 主 tone 失败（fetch_audio Err 或 speech None）→ 按 `audio_tone_fallbacks` 依次重试，命中即用该 tone 并记入 Reader（后续章沿用）；全败才报根因。`[x]` ✅ 待批次发版（候选链 tone_candidates：cached→主 tone→回退去重；双件齐备才用，回退无轴跳过音频；命中记 tts_tone_eff 后续章沿用；真人映射同用 used_tone）
+165. **🧭 用户方案不全盘接受原则（m1502 用户）** — 用户原话：「而且对用户说的话，你不能全盘就接受我的措施。因为在有些时候你对用户理解是不恰当的。」→ 收到用户指令/方案时：①先做**理解核对**（我对他话的解读可能本身偏差——必要时复述我的理解让他确认）②对方案**独立技术判断**——发现性能隐患/更优路径/与既有设计冲突时**提出修正**而非照做，说明理由 ③修正后的方案仍要给他过目（设计稿原则不变）。反例自查（m1502 即时）：164①「本地反扫补名」若照字面做=每次进 @history 上游无名就全盘扫几百 info.list——已改两轮式（前三层补完仍空才扫）。**建议入 AGENTS.md 工作方式节（跨项目原则，待用户点头）**。
+
+**实施（m1503，164①②③ 一并修）**：
+- 补名链四层：上游 book_name → shelf 快照 → 书签 →（第二轮）本地下载目录反扫 info.list；**第五层联网点亮**：SearchResults.titles——touch 拉 detail_json 回写 `/data/book_name`，`prefetch_titles()` 进 TUI 后对无名书批量 touch，左栏渐进变书名（gen++ 重绘）；display_title 统一取名（上游名→titles→id DIM）
+- preview meta 行只收非空段、字段全空整行省略（history status=0→「连载」是假状态不显示，详情由 net overview 提供）
+- crumb：keyword 以 `@` 开头原样显示
+- 本地反扫本机验证局限：`output_dir=.` 本机无书目录——真机复验待部署；联网点亮本机 tmux 实测 ✓（左栏全书名零 id、右栏无 `· ·` 残留）
+- 162 passed·clippy 0。`[x]`
+
 164. **💡 设计改进要求补充 + TUI 实机走查（m1433 用户）** — 用户对 160-163 设计稿的反馈：「这些设计稿你都只做了最小修改。我们是为了让他更好」——设计稿原则=**改进设计**（更好交互方案），不是最小修补文案。漏落的既有要求补录：①预取提示「稍候再按 t」→ 不是改文案，而是 **progress bar（加载中/预取中，真字节进度）+ 布莱叶盲文**（155 已做 braille spinner，真字节进度条=155 遗留迭代，需把下载进度暴露共享态）②**本地书无音频**→ 检测 edge-tts 是否可用 → TTS bar 位置询问「没有候选音频，是否使用 edge-tts (Y/n)」→ 有则走 run_edge_tts 兜底（audio.rs:1531 已有 edge-tts 集成，接进 read TTS 链）③@history 除书名外还有其他显示问题（157 只修了书名）→ 实机试 ④方法论：**GUI 页面自己在模拟终端实测**（tmux capture-pane 走查各页面）核对是否符合设计预期、找改进点——不纯靠静态读码。文案不抄用户原话，按设计意图自拟但先过目。
 
 **实机走查实锤（m1500，debug 二进制 tmux capture）**：
-- ①@history 列表格式：有书名条目「书名」与无书名「纯ID」混排成错位两列（id 独占行）——应统一 search 式「书名 作者同行、id 弱化」格式（search 同款渲染对照正常）
-- ②@history 右栏空评分渲染残留「·  · 分」（评分为空未跳过分隔符）
-- ③@history crumb 显示 `@search:@history`（应为 `@history`——view 把 @history 走 search 源 crumb 拼接）
+- ①✅已修（见 165 实施）@history 列表格式：有书名条目「书名」与无书名「纯ID」混排成错位两列（id 独占行）——**用户拍板（m1501）**：「应该统一在左栏显示书名在右栏显示该书的详情包括作者之类，就和之前对于一本书的的overview是一样的」→ 左栏统一书名（补名链第四层=本地下载目录反扫 info.list；仍空 id DIM 弱化）、右栏 overview（net 预取已有，修空字段残留）
+- ②✅已修 @history 右栏空评分渲染残留「·  · 分」（评分为空未跳过分隔符）——修法：meta 行只收非空段，**字段全空整行省略**（history 的 status=0→「连载」是假状态，net overview 才是真详情）
+- ③✅已修 @history crumb 显示 `@search:@history`（应为 `@history`——view 把 @history 走 search 源 crumb 拼接）
 - ④163⑪ 实锤：navui 左栏无「? 帮助」提示（read 帮助框本身渲染正常，140 列无截断）
 - ⑤read 目录面板章节标题截断无省略号（第21/22章顶到框线丢字）
 - ⑥TTS bar/预取本机无音频环境测不了——待 47.95 真机（150/153 复验一并）。`[ ]`

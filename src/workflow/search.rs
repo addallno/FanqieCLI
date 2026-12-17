@@ -158,10 +158,37 @@ pub struct SearchResults {
     failed: Arc<Mutex<HashSet<String>>>,
     /// 132：完整书评按需拉取（Detail 展开触发；shelf 同款共享结构）
     cmt: crate::workflow::account::FullCmt,
+    /// 165：联网补名——detail_json book_name 回写（@history 上游无书名；
+    /// 预取到位 gen++ 左栏渐进点亮）
+    titles: Arc<Mutex<HashMap<String, String>>>,
     gen: Arc<AtomicU64>,
 }
 
 impl SearchResults {
+    /// 165：显示名——上游名优先；空/id 兜底走联网补名（titles）；仍无返回 book_id。
+    /// `named` 输出是否有真书名（label 决定是否 DIM 弱化）。
+    fn display_title(&self, b: &Book) -> (String, bool) {
+        if !b.title.is_empty() && b.title != b.book_id {
+            return (b.title.clone(), true);
+        }
+        if let Some(t) = self.titles.lock().unwrap().get(&b.book_id) {
+            if !t.is_empty() {
+                return (t.clone(), true);
+            }
+        }
+        (b.book_id.clone(), false)
+    }
+
+    /// 165：无名书批量联网补名——touch 拉 detail→回写 titles→gen++ 左栏点亮。
+    /// inflight/failed 防重（失败书本轮定格，重进 TUI 新实例自愈）。
+    pub fn prefetch_titles(&self) {
+        for b in self.all() {
+            if b.title.is_empty() || b.title == b.book_id {
+                self.touch(&b.book_id);
+            }
+        }
+    }
+
     /// 165：按 id 单本查找——替代 item_title/preview 每帧 all() 全量 clone。
     fn find_book(&self, id: &str) -> Option<Book> {
         self.books
@@ -184,6 +211,7 @@ impl SearchResults {
             inflight: Arc::new(Mutex::new(HashSet::new())),
             failed: Arc::new(Mutex::new(HashSet::new())),
             cmt: crate::workflow::account::FullCmt::new(gen.clone()),
+            titles: Arc::new(Mutex::new(HashMap::new())),
             gen,
         }
     }
@@ -266,9 +294,18 @@ impl SearchResults {
             inflight.lock().unwrap().remove(&bid);
             return;
         };
+        let titles = self.titles.clone();
         std::thread::spawn(move || {
-            let text = h
-                .block_on(crate::workflow::info::detail_json(&bid))
+            let detail = h.block_on(crate::workflow::info::detail_json(&bid));
+            // 165：detail 到位即回写书名（左栏补名数据源）
+            if let Some(d) = &detail {
+                if let Some(n) = d.pointer("/data/book_name").and_then(|x| x.as_str()) {
+                    if !n.is_empty() {
+                        titles.lock().unwrap().insert(bid.clone(), n.to_string());
+                    }
+                }
+            }
+            let text = detail
                 .map(|d| crate::workflow::filetree::net_overview(&d))
                 .unwrap_or_default();
             // 12j①：失败（空）不落 net——空串会被 loading(is_empty) 当已就绪
@@ -299,22 +336,38 @@ impl crate::workflow::navui::NavSource for SearchResults {
             .all()
             .iter()
             .map(|b| crate::workflow::navui::Item::Leaf {
-                name: format!("{}  {DIM}{}{RST}", b.title, b.author),
+                // 165：统一书名（display_title=上游名/联网补名）；仍无名 DIM 弱化；
+                // author 空不打尾缀（原产生尾随空格）
+                name: {
+                    let (t, named) = self.display_title(b);
+                    let t = if named { t } else { format!("{DIM}{}{RST}", t) };
+                    if b.author.is_empty() {
+                        t
+                    } else {
+                        format!("{t}  {DIM}{}{RST}", b.author)
+                    }
+                },
                 value: b.book_id.clone(),
             })
             .collect())
     }
 
     fn crumb(&self, _path: &[String]) -> String {
-        format!("@search:{}", self.keyword) // 134b（m265）：目录显示为 @search:key
+        // 134b（m265）：目录显示为 @search:key；165：@ 引用（@history 等）原样显示
+        if self.keyword.starts_with('@') {
+            self.keyword.clone()
+        } else {
+            format!("@search:{}", self.keyword)
+        }
     }
 
     /// 134f：右框标题=纯书名（entries label 带 `  DIM作者`，不能直接做标题）。
     fn item_title(&self, sel: Option<&crate::workflow::navui::Item>) -> String {
         match sel {
-            Some(crate::workflow::navui::Item::Leaf { value, .. }) => {
-                self.find_book(value).map(|b| b.title).unwrap_or_default()
-            }
+            Some(crate::workflow::navui::Item::Leaf { value, .. }) => self
+                .find_book(value)
+                .map(|b| self.display_title(&b).0)
+                .unwrap_or_default(),
             _ => String::new(),
         }
     }
@@ -338,15 +391,37 @@ impl crate::workflow::navui::NavSource for SearchResults {
         } else {
             net
         };
+        // 165：meta 行只收非空段——原空字段打成「·  · 分」残留；
+        // 字段全空（@history 只给 id/title）整行省略，详情由 net overview 提供
+        //（history 的 status=0→「连载」是假状态，不可信不显示）
+        let (show_title, _) = self.display_title(&b);
+        let mut meta: Vec<String> = Vec::new();
+        if !b.author.is_empty() {
+            meta.push(b.author.clone());
+        }
+        if !b.category.is_empty() {
+            meta.push(b.category.clone());
+        }
+        if !b.score.is_empty() {
+            meta.push(format!("{}分", b.score));
+        }
+        if !meta.is_empty() {
+            let st = b.status_text();
+            if !st.is_empty() {
+                meta.push(st.to_string());
+            }
+        }
+        let meta = if meta.is_empty() {
+            String::new()
+        } else {
+            format!("{}\n\n", meta.join(" · "))
+        };
         format!(
-            "{} 书 · overview\n\n{}\n{}\n{} · {} · {}分 · {}\n\n{}\n\nEnter 选择",
+            "{} 书 · overview\n\n{}\n{}\n{}\n\n{}\n\nEnter 选择",
             crate::workflow::filetree::IC_BOOK,
-            b.title,
+            show_title,
             b.book_id,
-            b.author,
-            b.category,
-            b.score,
-            b.status_text(),
+            meta,
             net
         )
     }
