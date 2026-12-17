@@ -725,30 +725,19 @@ fn draw<S: NavSource>(
         .direction(Direction::Vertical)
         .constraints([
             Constraint::Min(3),
-            Constraint::Length(1), // 163⑪：帮助行常驻（原按 ? 才占位=入口不可见）
+            Constraint::Length(if show_help { 1 } else { 0 }),
         ])
         .split(area);
-    {
-        // 163⑪：常驻短提示（无 ? 时）；按 ? 后换完整三分支文案。
-        let help = if show_help {
-            match nv {
-                // m1413：Enter=直接打开（书→阅读器），l/→=深入（组/详情分节）
-                NavView::List => {
-                    " jk/↑↓ 移动  Enter 打开  l/→ 详情·进入  h/← 上级  g/G 首尾  ? 关闭  q 取消"
-                }
-                NavView::Detail { .. } => {
-                    " 分节: jk/↑↓ 移动  Enter 开始阅读·展开板块  h/q/Esc 返回列表  g/G 首尾  ? 关闭"
-                }
-                NavView::Zen { .. } => {
-                    " 节阅读: jk/↑↓·滚轮 行滚  g/G 首尾  h/q/Esc 返回详情  ? 关闭"
-                }
+    if show_help {
+        let help = match nv {
+            // m1413：Enter=直接打开（书→阅读器），l/→=深入（组/详情分节）
+            NavView::List => {
+                " jk/↑↓ 移动  Enter 打开  l/→ 详情·进入  h/← 上级  g/G 首尾  ? 关闭  q 取消"
             }
-        } else {
-            match nv {
-                NavView::List => " jk/↑↓ 移动  Enter 打开  l/→ 详情  h 上级  ? 帮助",
-                NavView::Detail { .. } => " jk/↑↓ 分节  Enter 展开  h/q 返回  ? 帮助",
-                NavView::Zen { .. } => " jk/↑↓ 行滚  h/q 返回  ? 帮助",
+            NavView::Detail { .. } => {
+                " 分节: jk/↑↓ 移动  Enter 开始阅读·展开板块  h/q/Esc 返回列表  g/G 首尾  ? 关闭"
             }
+            NavView::Zen { .. } => " 节阅读: jk/↑↓·滚轮 行滚  g/G 首尾  h/q/Esc 返回详情  ? 关闭",
         };
         f.render_widget(
             Paragraph::new(help).style(Style::default().fg(th.status)),
