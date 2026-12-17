@@ -60,7 +60,9 @@ pub(crate) fn preview_lines(text: &str, th: &crate::theme::ThemeColors) -> Vec<L
             let st = match header.as_str() {
                 "作者" => Style::default().fg(Color::Magenta),
                 "热度" => Style::default().fg(Color::Yellow),
-                "简介" => Style::default().fg(Color::DarkGray),
+                // 166③/m1508：简介是阅读内容非装饰——默认色（原 DarkGray
+                // 深底对比度≈2:1 看不清）；层次靠段头 CYAN 区分
+                "简介" => Style::default(),
                 "进度" | "目录" | "书名" | "标题" => Style::default().fg(Color::Cyan),
                 _ => Style::default().fg(th.content),
             };
@@ -98,9 +100,10 @@ pub(crate) fn preview_lines(text: &str, th: &crate::theme::ThemeColors) -> Vec<L
                 Style::default().fg(Color::Blue),
             )));
         } else if trimmed.starts_with("Enter ") || trimmed.ends_with("加载中…") {
+            // 166③：次要提示保留弱化但升亮一档（DarkGray→244，深底可读）
             out.push(Line::from(Span::styled(
                 trimmed.to_string(),
-                Style::default().fg(Color::DarkGray),
+                Style::default().fg(Color::Indexed(244)),
             )));
         } else {
             out.push(Line::from(Span::styled(
@@ -936,8 +939,8 @@ mod tests {
             .unwrap();
         assert_eq!(
             lines[idx_intro + 1].spans.first().unwrap().style.fg,
-            Some(Color::DarkGray),
-            "简介 DIM"
+            None,
+            "简介默认色（m1508 反馈：DarkGray 看不清）"
         );
         // Enter 提示 DIM
         let idx_enter = lines
@@ -951,8 +954,8 @@ mod tests {
             .unwrap();
         assert_eq!(
             lines[idx_enter].spans.first().unwrap().style.fg,
-            Some(Color::DarkGray),
-            "Enter DIM"
+            Some(Color::Indexed(244)),
+            "Enter 244 中灰"
         );
     }
 
