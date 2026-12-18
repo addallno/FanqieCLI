@@ -92,6 +92,46 @@ pub fn toc_line(
 /// 134f：label 内嵌 SGR（如 search 的 `{DIM}作者{RST}` 字面转义）→ 分段 Span。
 /// ratatui 文本不含控制字符——内嵌 ESC 会破坏 cell 输出（实测终端见裸 `[2m`）。
 /// 支持：0=回 base、1=BOLD、2=DIM、22=去粗/淡；其余参数忽略（色由 base 决定）。
+/// ? 全屏帮助页（TODO91 m0130 拍板：大框整屏分部分叙述）——read 与 navui
+/// 共用骨架（m1514：不重复实现）：BOLD 边框 + rev `--Help--` 标题 +
+/// gutter 缩进 + 超屏滚动。
+pub fn help_page(
+    f: &mut ratatui::Frame,
+    lines: Vec<Line<'static>>,
+    th: &ThemeColors,
+    gutter: u16,
+    scroll: u16,
+) {
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_style(util::fg_t(th.border).add_modifier(Modifier::BOLD))
+        .title(Span::styled(" --Help-- ", util::rev(th.title)));
+    let inner = block.inner(f.area());
+    let body = Rect {
+        x: inner.x.saturating_add(gutter),
+        y: inner.y.saturating_add(1),
+        width: inner.width.saturating_sub(gutter * 2),
+        height: inner.height.saturating_sub(2).max(1),
+    };
+    let max = lines.len().saturating_sub(body.height as usize) as u16;
+    let off = scroll.min(max);
+    f.render_widget(
+        ratatui::widgets::Paragraph::new(lines).scroll((off, 0)),
+        body,
+    );
+    f.render_widget(block, f.area());
+}
+
+/// 帮助页正文行（content 色）。
+pub fn help_text(s: &str, th: &ThemeColors) -> Line<'static> {
+    Line::from(Span::styled(s.to_string(), util::fg_t(th.content)))
+}
+
+/// 帮助页段头行（title 色）。
+pub fn help_head(s: &str, th: &ThemeColors) -> Line<'static> {
+    Line::from(Span::styled(s.to_string(), util::fg_t(th.title)))
+}
+
 pub fn spans_with_sgr(text: &str, base: Style) -> Vec<Span<'static>> {
     let mut out: Vec<Span> = Vec::new();
     let mut style = base;

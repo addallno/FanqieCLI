@@ -724,48 +724,48 @@ fn draw<S: NavSource>(
     // TODO91 拍板（m0130）+165 回滚纠正（m1514）：? = **全屏 zen 风格 help site**
     // （大框整屏、分部分叙述），非底部一行小字。
     if show_help {
+        // m1514：渲染骨架复用 panel::help_page（与 read 同款，不重复实现）
+        let t = |s: &str| crate::workflow::panel::help_text(s, th);
+        let head = |s: &str| crate::workflow::panel::help_head(s, th);
         let help: Vec<Line> = match nv {
             NavView::List => vec![
-                Line::from("导航"),
-                Line::from("  jk / ↑ ↓        移动光标"),
-                Line::from("  g G              首行 / 末行"),
-                Line::from("  滚轮 / 滑动      滚动列表"),
-                Line::from(""),
-                Line::from("打开"),
-                Line::from("  Enter / l / →    打开选中（书→阅读，组→进入）"),
-                Line::from("  双击             同 Enter"),
-                Line::from(""),
-                Line::from("返回"),
-                Line::from("  h / ←            上级目录"),
-                Line::from("  q / Esc          退出"),
-                Line::from(""),
-                Line::from("帮助"),
-                Line::from("  ?                开关本页"),
+                head("导航"),
+                t("  jk / ↑ ↓        移动光标"),
+                t("  g G              首行 / 末行"),
+                t("  滚轮 / 滑动      滚动列表"),
+                Line::default(),
+                head("打开"),
+                t("  Enter / l / →    打开选中（书→阅读，组→进入）"),
+                t("  双击             同 Enter"),
+                Line::default(),
+                head("返回"),
+                t("  h / ←            上级目录"),
+                t("  q / Esc          退出"),
+                Line::default(),
+                head("帮助"),
+                t("  ?                开关本页"),
             ],
             NavView::Detail { .. } => vec![
-                Line::from("分节详情"),
-                Line::from("  jk / ↑ ↓        移动分节光标"),
-                Line::from("  Enter            展开板块 / 开始阅读"),
-                Line::from("  g G              首节 / 末节"),
-                Line::from(""),
-                Line::from("返回"),
-                Line::from("  h / q / Esc      返回列表"),
-                Line::from("  ?                开关本页"),
+                head("分节详情"),
+                t("  jk / ↑ ↓        移动分节光标"),
+                t("  Enter            展开板块 / 开始阅读"),
+                t("  g G              首节 / 末节"),
+                Line::default(),
+                head("返回"),
+                t("  h / q / Esc      返回列表"),
+                t("  ?                开关本页"),
             ],
             NavView::Zen { .. } => vec![
-                Line::from("节阅读"),
-                Line::from("  jk / ↑ ↓ · 滚轮  行滚动"),
-                Line::from("  g G              节首 / 节尾"),
-                Line::from(""),
-                Line::from("返回"),
-                Line::from("  h / q / Esc      返回详情"),
-                Line::from("  ?                开关本页"),
+                head("节阅读"),
+                t("  jk / ↑ ↓ · 滚轮  行滚动"),
+                t("  g G              节首 / 节尾"),
+                Line::default(),
+                head("返回"),
+                t("  h / q / Esc      返回详情"),
+                t("  ?                开关本页"),
             ],
         };
-        f.render_widget(
-            Paragraph::new(help).block(crate::workflow::panel::panel_block("--Help--", true, th)),
-            area,
-        );
+        crate::workflow::panel::help_page(f, help, th, 1, 0);
         return;
     }
     let rows = Layout::default()

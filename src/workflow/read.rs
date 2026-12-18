@@ -3503,59 +3503,33 @@ fn draw_content(f: &mut Frame, rd: &Reader, area: Rect) {
 /// README/help.txt，此处不列 ?/h 键位（Esc 返回提示保留）。
 fn draw_help_box(f: &mut Frame, rd: &Reader) {
     let theme = &rd.theme;
-    let block = Block::default()
-        .borders(Borders::ALL)
-        .border_style(util::fg_t(theme.border).add_modifier(ratatui::style::Modifier::BOLD))
-        .title(Span::styled(" --Help-- ", util::rev(theme.title)));
-    let inner = block.inner(f.area());
-    let body = Rect {
-        x: inner.x.saturating_add(rd.gutter),
-        y: inner.y.saturating_add(1),
-        width: inner.width.saturating_sub(rd.gutter * 2),
-        height: inner.height.saturating_sub(2).max(1),
-    };
-    let t = |s: &str| Span::styled(s.to_string(), util::fg_t(theme.content));
-    let head = |s: &str| Span::styled(s.to_string(), util::fg_t(theme.title));
+    // m1514：渲染骨架复用 panel::help_page（与 navui 同款，不重复实现）
+    let t = |s: &str| crate::workflow::panel::help_text(s, theme);
+    let head = |s: &str| crate::workflow::panel::help_head(s, theme);
     let lines = vec![
-        Line::from(vec![t("阅读视图 · view")]),
-        Line::from(vec![t("  连贯阅读一章内容：左侧目录面板，右侧正文面板。")]),
-        Line::from(vec![t(
-            "  正文按段落排布——段首缩进两格，段与段之间恰好空一行。",
-        )]),
-        Line::from(vec![t(
-            "  上下移动会选中一个段落并整段高亮；图片段不高亮。",
-        )]),
+        t("阅读视图 · view"),
+        t("  连贯阅读一章内容：左侧目录面板，右侧正文面板。"),
+        t("  正文按段落排布——段首缩进两格，段与段之间恰好空一行。"),
+        t("  上下移动会选中一个段落并整段高亮；图片段不高亮。"),
         Line::default(),
-        Line::from(vec![head("翻页")]),
-        Line::from(vec![t(
-            "  ←→ 平行翻页（光标落同相对段）；, . 半页滚动；滚到屏底自动翻页。",
-        )]),
+        head("翻页"),
+        t("  ←→ 平行翻页（光标落同相对段）；, . 半页滚动；滚到屏底自动翻页。"),
         Line::default(),
-        Line::from(vec![head("zen 模式")]),
-        Line::from(vec![t(
-            "  z 切换全屏四边框：标题为章节名，底框显示章节与段进度，",
-        )]),
-        Line::from(vec![t("  正文与四边框保持一行/一格距离。")]),
+        head("zen 模式"),
+        t("  z 切换全屏四边框：标题为章节名，底框显示章节与段进度，"),
+        t("  正文与四边框保持一行/一格距离。"),
         Line::default(),
-        Line::from(vec![head("进度与图片")]),
-        Line::from(vec![t("  退出时自动记忆阅读位置，下次进入回到原处。")]),
-        Line::from(vec![t("  光标停在图片段时可放大查看。")]),
-        Line::from(vec![t("TTS 听书")]),
-        Line::from(vec![t(
-            "  按 t 预取并播放当前章语音；播放中 space 暂停、t 停止。",
-        )]),
-        Line::from(vec![t(
-            "  ( ) 跳段、[ ] 调速、9 0 调音量；预取未就绪时自动起播。",
-        )]),
+        head("进度与图片"),
+        t("  退出时自动记忆阅读位置，下次进入回到原处。"),
+        t("  光标停在图片段时可放大查看。"),
+        head("TTS 听书"),
+        t("  按 t 预取并播放当前章语音；播放中 space 暂停、t 停止。"),
+        t("  ( ) 跳段、[ ] 调速、9 0 调音量；预取未就绪时自动起播。"),
         Line::default(),
-        Line::from(vec![t("完整快捷键见 ~/.config/fq/help.txt")]),
-        Line::from(vec![t("<Esc>/? 关闭返回；k/j/↑↓ 翻动")]),
+        t("完整快捷键见 ~/.config/fq/help.txt"),
+        t("<Esc>/? 关闭返回；k/j/↑↓ 翻动"),
     ];
-    // 103F：超一屏可滚动，偏移钳在总行数-屏高内
-    let max = lines.len().saturating_sub(body.height as usize) as u16;
-    let off = rd.help_scroll.min(max);
-    f.render_widget(Paragraph::new(lines).scroll((off, 0)), body);
-    f.render_widget(block, f.area());
+    crate::workflow::panel::help_page(f, lines, theme, rd.gutter, rd.help_scroll);
 }
 
 /// 段落光标高亮（91）：文本段整段换背景色（不同色）；图片段不高亮。
