@@ -721,29 +721,57 @@ fn draw<S: NavSource>(
     nv: &NavView<'_>,
 ) {
     let area = f.area();
-    let rows = Layout::default()
-        .direction(Direction::Vertical)
-        .constraints([
-            Constraint::Min(3),
-            Constraint::Length(if show_help { 1 } else { 0 }),
-        ])
-        .split(area);
+    // TODO91 拍板（m0130）+165 回滚纠正（m1514）：? = **全屏 zen 风格 help site**
+    // （大框整屏、分部分叙述），非底部一行小字。
     if show_help {
-        let help = match nv {
-            // m1413：Enter=直接打开（书→阅读器），l/→=深入（组/详情分节）
-            NavView::List => {
-                " jk/↑↓ 移动  Enter 打开  l/→ 详情·进入  h/← 上级  g/G 首尾  ? 关闭  q 取消"
-            }
-            NavView::Detail { .. } => {
-                " 分节: jk/↑↓ 移动  Enter 开始阅读·展开板块  h/q/Esc 返回列表  g/G 首尾  ? 关闭"
-            }
-            NavView::Zen { .. } => " 节阅读: jk/↑↓·滚轮 行滚  g/G 首尾  h/q/Esc 返回详情  ? 关闭",
+        let help: Vec<Line> = match nv {
+            NavView::List => vec![
+                Line::from("导航"),
+                Line::from("  jk / ↑ ↓        移动光标"),
+                Line::from("  g G              首行 / 末行"),
+                Line::from("  滚轮 / 滑动      滚动列表"),
+                Line::from(""),
+                Line::from("打开"),
+                Line::from("  Enter / l / →    打开选中（书→阅读，组→进入）"),
+                Line::from("  双击             同 Enter"),
+                Line::from(""),
+                Line::from("返回"),
+                Line::from("  h / ←            上级目录"),
+                Line::from("  q / Esc          退出"),
+                Line::from(""),
+                Line::from("帮助"),
+                Line::from("  ?                开关本页"),
+            ],
+            NavView::Detail { .. } => vec![
+                Line::from("分节详情"),
+                Line::from("  jk / ↑ ↓        移动分节光标"),
+                Line::from("  Enter            展开板块 / 开始阅读"),
+                Line::from("  g G              首节 / 末节"),
+                Line::from(""),
+                Line::from("返回"),
+                Line::from("  h / q / Esc      返回列表"),
+                Line::from("  ?                开关本页"),
+            ],
+            NavView::Zen { .. } => vec![
+                Line::from("节阅读"),
+                Line::from("  jk / ↑ ↓ · 滚轮  行滚动"),
+                Line::from("  g G              节首 / 节尾"),
+                Line::from(""),
+                Line::from("返回"),
+                Line::from("  h / q / Esc      返回详情"),
+                Line::from("  ?                开关本页"),
+            ],
         };
         f.render_widget(
-            Paragraph::new(help).style(Style::default().fg(th.status)),
-            rows[1],
+            Paragraph::new(help).block(crate::workflow::panel::panel_block("--Help--", true, th)),
+            area,
         );
+        return;
     }
+    let rows = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([Constraint::Min(3), Constraint::Length(0)])
+        .split(area);
     let mid = rows[0];
     // 32③：Zen——整屏节正文（wrap 美化排版，m0958②）
     if let NavView::Zen { title, body, off } = nv {
