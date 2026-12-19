@@ -6,3 +6,11 @@
 .cache/
 fq-aarch64-linux-musl
 fq-*
+
+# 内部工作文档（m1517 不入库，仅本地）
+AGENTS.md
+AGENTS.md.bak
+PLAN.md
+PLAN-103.md
+STATUS.md
+TODO.md
