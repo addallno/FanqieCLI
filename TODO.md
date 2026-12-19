@@ -406,6 +406,8 @@
 - ①@history 三连**真机 .46 复验 ✓**：左栏全书名零 id、crumb=@history、右栏无 `· ·` 残留、overview 详情齐；左栏行首混入 warn 文本=②同根因（.47 消）
 - ③配色已执行（m1510 授权自决）：简介 DarkGray→默认色、Enter/加载行→244 灰——进 v0.48.47（2c449f1）。
 
+**166① 数据层阻塞（m1515 实锤）**：代码层书评共享已通（detail_sections+cmt touch/get 结构在 shelf/search/filetree/Candidates 四源），但上游 `POST /api/v1/books/{id}/reviews` 返回 `{"Code":110001,"Message":"未知异常"}`（fq api 直发实测两本书同错、HTTP 200 业务失败；detail 接口对照正常 code:0）→ comments_full 解析空 → 书评节不出。**待办：上游 reviews 逆向**（book_review_body 构造/签名/风控比对官方客户端），独立任务不阻塞其他。`[ ]`
+
 **m1514 复用原则追加（用户批评「why you cannot reuse the function we have done, or even just as an example, instead of rerealizing it?」）**：新 UI 实现前先查已有同类（read `draw_help_box` 全屏帮助早已存在）——抽公共组件复用（`panel::help_page/help_text/help_head`），不重复实现。已修：navui ? 全屏帮助改走公共骨架（BOLD 边+rev 标题+gutter+滚动统一，v0.48.51）。
 
 **完结（m1513）**：163 文案批A+B 全20条完成（`9e4a5ed`+批B，v0.48.48 `c385b94`）；166 四连全部验证（书评节/键错误新文案/评分红/常驻帮助行）——**平板 .48 部署实测 ✓**（15089304/05ae74fb）；最差设备兼容（80×24/16色/兆芯/47.95 Termux）✓；UI 设计汇总 8 节已交用户（m1513 大消息）。`[x]`
