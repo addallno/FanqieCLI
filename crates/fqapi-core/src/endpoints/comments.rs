@@ -78,60 +78,25 @@ fn split_csv(value: &str) -> Vec<String> {
         .collect()
 }
 
-/// The upstream-facing parameter set for a comment list.
-struct BookReviewParams {
-    book_id: String,
-    group_id: String,
-    group_type: i64,
-    comment_source: i64,
-    comment_type: i64,
-    server_channel: i64,
-    para_index: i64,
-    item_version: String,
-    insert_ids: Vec<String>,
-    item_count: i64,
-    count: i64,
-    sort: i64,
-    fold_type: i64,
-    cursor: String,
-}
-
-/// bookReviewBody: builds the upstream request body.
-fn book_review_body(p: &BookReviewParams) -> ApiResult<Vec<u8>> {
-    let mut business = json!({
-        "book_id": p.book_id,
-        "comment_sort_debug": false,
-        "end_offset_time": 0,
-        "fold_type": p.fold_type,
-        "item_count": p.item_count,
-        "item_version": p.item_version,
-        "max_item_count": 0,
-        "need_danmaku_occlusion_face_data": false,
-        "para_index": p.para_index,
-        "playlet_item_duration": 0,
-        "read_item_count": 0,
-        "req_type": 0,
-        "start_offset_time": 0,
-    });
-    if !p.insert_ids.is_empty() {
-        business["insert_comment_ids"] = json!(p.insert_ids);
-    }
-    business["need_count"] = json!(p.cursor.is_empty());
-
-    let mut body = json!({
-        "business_param": business,
-        "comment_source": p.comment_source,
-        "comment_type": p.comment_type,
-        "count": p.count,
-        "group_id": p.group_id,
-        "group_type": p.group_type,
-        "server_channel": p.server_channel,
-        "sort": p.sort,
-    });
-    if !p.cursor.is_empty() {
-        body["cursor"] = json!(p.cursor);
-    }
-    serde_json::to_vec(&body).map_err(|e| ApiError::Internal(e.to_string()))
+/// `novel_comment/book` 端点的官方查询参数集（legacy 与 reviews 共用）。
+///
+/// 参数名来自官方客户端 GET 序列化（APK `GetCommentByBookIdRequest`）与
+/// fq 既有 `book_comments_legacy` 实测可通的组合。
+fn book_comment_query(book_id: String, count: String, offset: String) -> Vec<(String, String)> {
+    vec![
+        ("app_name".to_string(), "novelapp".to_string()),
+        ("channel".to_string(), "0".to_string()),
+        ("book_id".to_string(), book_id),
+        ("device_type".to_string(), "Honor10".to_string()),
+        ("aid".to_string(), "1967".to_string()),
+        ("version_name".to_string(), "5.1.5.32".to_string()),
+        ("count".to_string(), count),
+        ("os_version".to_string(), "9.3.5".to_string()),
+        ("device_platform".to_string(), "android".to_string()),
+        ("version_code".to_string(), "515".to_string()),
+        ("device_id".to_string(), "{device_id}".to_string()),
+        ("offset".to_string(), offset),
+    ]
 }
 
 /// The official playlet (short-drama) comment parameter set.
@@ -231,47 +196,92 @@ fn idea_list_body(item_id: &str, item_version: &str, comment_source: i64) -> Api
     serde_json::to_vec(&body).map_err(|e| ApiError::Internal(e.to_string()))
 }
 
+/// `GET /api/v1/books/:book_id/reviews` -> 官方书评列表。
+///
+/// 上游已迁移（166①，2026-12 APK 逆向定位）：旧
+/// `POST /novel/commentapi/comment/list/` 已全量返回 110001，官方客户端改走
+/// `GET /reading/ugc/novel_comment/book/v/`（APK `UgcApiService.
+/// getCommentByBookIdRxJava`：`@RpcOperation("$GET /reading/ugc/novel_comment/book/v:version/")`，
+/// Request=book_id/count/offset/sort/source_type…，Response=`data.comment[]`）。
+/// 请求与 `book_comments_legacy` 同源（api3-normal + DeviceSigned），
+/// 响应用 `map_book_reviews` 映射回旧 `data.data_list[]` 形状，消费方零改动。
 fn handle_book_reviews<'a>(ctx: &'a Ctx, params: &'a Params) -> BoxFuture<'a, ApiResult<Value>> {
     Box::pin(async move {
         let book_id = params.get_str("book_id");
-        // A book review is a comment on the book itself, so the container
-        // defaults to the book id.
-        let group_id = default_val(&params.get_str("group_id"), &book_id);
-        if group_id.is_empty() {
-            return Err(ApiError::BadRequest(
-                "缺少参数: book_id 或 group_id 至少需要一个".to_string(),
-            ));
+        if book_id.is_empty() {
+            return Err(ApiError::BadRequest("缺少book_id参数".to_string()));
         }
+        let count = default_val(&params.get_str("count"), "20");
+        let offset = default_val(&params.get_str("offset"), "0");
 
-        let body = book_review_body(&BookReviewParams {
-            book_id,
-            group_id: group_id.clone(),
-            group_type: int_default(&params.get_str("group_type"), 1),
-            comment_source: int_default(&params.get_str("comment_source"), 1),
-            comment_type: int_default(&params.get_str("comment_type"), 2),
-            server_channel: int_default(&params.get_str("server_channel"), 7),
-            para_index: int_default(&params.get_str("para_index"), 0),
-            item_version: params.get_str("item_version"),
-            insert_ids: split_csv(&params.get_str("insert_comment_ids")),
-            item_count: int_default(&params.get_str("item_count"), 0),
-            count: int_default(&params.get_str("count"), 20),
-            sort: int_default(&params.get_str("sort"), 1),
-            fold_type: int_default(&params.get_str("fold_type"), 1),
-            cursor: params.get_str("cursor"),
-        })?;
-
-        Upstream::new(ctx.up.clone())
+        let resp = Upstream::new(ctx.up.clone())
             .json(&UpstreamRequestSpec {
                 mode: UpstreamMode::DeviceSigned,
-                method: Some("POST".to_string()),
-                host: HOST_FQNOVEL.to_string(),
-                path: format!("{BOOK_REVIEWS_PATH}{}/v1", go_path_escape(&group_id)),
-                params: reading724_params(),
-                body: Some(body),
-                headers: dragon_read_json_headers(),
+                host: BOOK_COMMENTS_LEGACY_HOST.to_string(),
+                path: BOOK_COMMENTS_LEGACY_PATH.to_string(),
+                params: book_comment_query(book_id, count, offset),
+                headers: dragon_read_headers(),
                 ..Default::default()
             })
-            .await
+            .await?;
+        Ok(map_book_reviews(&resp))
+    })
+}
+
+/// 新 `novel_comment/book` 响应 → 旧 `data.data_list[]` 形状（166① 修复）。
+///
+/// 字段对应（APK `GetCommentByBookIdResponse`/`BookComment`/`NovelComment`
+/// → 旧 `commentapi` `data_list[].comment`）：
+/// - `data.comment[].user_info.user_name` → `comment.common.user_info.base_info.user_name`
+/// - `data.comment[].text` → `comment.common.content.text`
+/// - `digg_count`/`reply_count` → `comment.stat.*`
+///
+/// 上游失败（无 `data.comment`，如 110001/网络错）原样透传——消费方读不到
+/// `data_list` 按「暂无书评」处理。`extra.book_info` 供 discover 书名行（有则透传）。
+fn map_book_reviews(v: &Value) -> Value {
+    let Some(items) = v.pointer("/data/comment").and_then(|x| x.as_array()) else {
+        return v.clone();
+    };
+    let data_list: Vec<Value> = items
+        .iter()
+        .map(|c| {
+            let user_name = c
+                .pointer("/user_info/user_name")
+                .and_then(|x| x.as_str())
+                .filter(|s| !s.is_empty())
+                .unwrap_or("匿名");
+            let text = c.get("text").and_then(|x| x.as_str()).unwrap_or("");
+            json!({
+                "comment": {
+                    "common": {
+                        "user_info": { "base_info": { "user_name": user_name } },
+                        "content": { "text": text },
+                    },
+                    "stat": {
+                        "digg_count": c.get("digg_count").cloned().unwrap_or(json!(0)),
+                        "reply_count": c.get("reply_count").cloned().unwrap_or(json!(0)),
+                    },
+                    "comment_id": c.get("comment_id").cloned().unwrap_or(Value::Null),
+                    "create_timestamp": c.get("create_timestamp").cloned().unwrap_or(Value::Null),
+                    "score": c.get("score").cloned().unwrap_or(Value::Null),
+                }
+            })
+        })
+        .collect();
+
+    let mut data = json!({
+        "data_list": data_list,
+        "comment_cnt": v.pointer("/data/comment_cnt").cloned().unwrap_or(Value::Null),
+        "has_more": v.pointer("/data/has_more").cloned().unwrap_or(Value::Null),
+        "next_offset": v.pointer("/data/next_offset").cloned().unwrap_or(Value::Null),
+    });
+    if let Some(book_info) = v.pointer("/data/book_info") {
+        data["extra"] = json!({ "book_info": book_info });
+    }
+    json!({
+        "code": v.get("code").cloned().unwrap_or(json!(0)),
+        "message": v.get("message").cloned().unwrap_or(Value::Null),
+        "data": data,
     })
 }
 
@@ -741,27 +751,12 @@ fn handle_book_comments_legacy<'a>(
         let count = default_val(&params.get_str("count"), "10");
         let offset = default_val(&params.get_str("offset"), "0");
 
-        let query: Vec<(String, String)> = vec![
-            ("app_name".to_string(), "novelapp".to_string()),
-            ("channel".to_string(), "0".to_string()),
-            ("book_id".to_string(), book_id),
-            ("device_type".to_string(), "Honor10".to_string()),
-            ("aid".to_string(), "1967".to_string()),
-            ("version_name".to_string(), "5.1.5.32".to_string()),
-            ("count".to_string(), count),
-            ("os_version".to_string(), "9.3.5".to_string()),
-            ("device_platform".to_string(), "android".to_string()),
-            ("version_code".to_string(), "515".to_string()),
-            ("device_id".to_string(), "{device_id}".to_string()),
-            ("offset".to_string(), offset),
-        ];
-
         Upstream::new(ctx.up.clone())
             .json(&UpstreamRequestSpec {
                 mode: UpstreamMode::DeviceSigned,
                 host: BOOK_COMMENTS_LEGACY_HOST.to_string(),
                 path: BOOK_COMMENTS_LEGACY_PATH.to_string(),
-                params: query,
+                params: book_comment_query(book_id, count, offset),
                 headers: dragon_read_headers(),
                 ..Default::default()
             })
@@ -917,4 +912,73 @@ pub fn register(s: &mut Server) {
     s.add_route("book_comments_legacy", handle_book_comments_legacy);
     s.add_route("comment_replies", handle_comment_replies);
     s.add_route("chapter_summary", handle_chapter_summary);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 166①：新 novel_comment/book 响应 → 旧 data_list 形状（user_name/text/digg 全映射）。
+    #[test]
+    fn map_book_reviews_maps_new_shape() {
+        let v = json!({
+            "code": 0,
+            "message": "SUCCESS",
+            "data": {
+                "comment": [{
+                    "text": "好看",
+                    "digg_count": 42,
+                    "reply_count": 7,
+                    "comment_id": "c1",
+                    "create_timestamp": 1784786839,
+                    "score": 10,
+                    "user_info": { "user_name": "黑夜听风" }
+                }],
+                "comment_cnt": 100,
+                "has_more": true,
+                "next_offset": 20,
+                "book_info": null
+            }
+        });
+        let out = map_book_reviews(&v);
+        let item = &out["data"]["data_list"][0];
+        assert_eq!(
+            item["comment"]["common"]["user_info"]["base_info"]["user_name"],
+            "黑夜听风"
+        );
+        assert_eq!(item["comment"]["common"]["content"]["text"], "好看");
+        assert_eq!(item["comment"]["stat"]["digg_count"], 42);
+        assert_eq!(item["comment"]["stat"]["reply_count"], 7);
+        assert_eq!(out["data"]["comment_cnt"], 100);
+        assert_eq!(out["data"]["has_more"], true);
+        assert_eq!(out["data"]["next_offset"], 20);
+    }
+
+    /// 上游失败（110001 形状）原样透传 → 消费方读不到 data_list 按「暂无书评」。
+    #[test]
+    fn map_book_reviews_passes_upstream_error() {
+        let v = json!({"Code": 110001, "Message": "unknown error"});
+        let out = map_book_reviews(&v);
+        assert_eq!(out, v);
+        assert!(out.pointer("/data/data_list").is_none());
+    }
+
+    /// 空评论列表 → data_list=[]（《不足50人点评》类书不出错、只显示空）。
+    #[test]
+    fn map_book_reviews_empty_list() {
+        let v = json!({"code": 0, "message": "SUCCESS", "data": {"comment": []}});
+        let out = map_book_reviews(&v);
+        assert_eq!(out["data"]["data_list"], json!([]));
+    }
+
+    /// user_info 缺失/空名 → 「匿名」兜底（与 comments_full 口径一致）。
+    #[test]
+    fn map_book_reviews_anonymous_fallback() {
+        let v = json!({"code": 0, "data": {"comment": [{"text": "x", "user_info": null}]}});
+        let out = map_book_reviews(&v);
+        assert_eq!(
+            out["data"]["data_list"][0]["comment"]["common"]["user_info"]["base_info"]["user_name"],
+            "匿名"
+        );
+    }
 }
