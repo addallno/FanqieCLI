@@ -13,7 +13,7 @@ use crate::endpoints::{Ctx, Params, Server};
 use crate::error::{ApiError, ApiResult};
 
 const BOOK_REVIEWS_PATH: &str = "/novel/commentapi/comment/list/";
-const IDEA_LIST_PATH: &str = "/novel/commentapi/idea/list/";
+const IDEA_COMMENT_LIST_PATH: &str = "/reading/ugc/idea/comment_list/v";
 const COMMENT_REPLIES_PATH: &str = "/novel/commentapi/reply/list/";
 const CHAPTER_SUMMARY_PATH: &str = "/reading/reader/item_summary/mget/v";
 const COMMENT_ADD_PATH: &str = "/novel/commentapi/comment/add/v1/";
@@ -181,18 +181,6 @@ fn playlet_danmaku_body(p: &PlayletDanmakuBody) -> ApiResult<Vec<u8>> {
     if !p.cursor.is_empty() {
         body["cursor"] = json!(p.cursor);
     }
-    serde_json::to_vec(&body).map_err(|e| ApiError::Internal(e.to_string()))
-}
-
-/// ideaListBody: builds the upstream request body.
-fn idea_list_body(item_id: &str, item_version: &str, comment_source: i64) -> ApiResult<Vec<u8>> {
-    let body = json!({
-        "comment_source": comment_source,
-        "compliance_status": 0,
-        "item_id": item_id,
-        "item_version": item_version,
-        "server_channel": 7,
-    });
     serde_json::to_vec(&body).map_err(|e| ApiError::Internal(e.to_string()))
 }
 
@@ -711,28 +699,56 @@ fn handle_playlet_danmaku<'a>(ctx: &'a Ctx, params: &'a Params) -> BoxFuture<'a,
     })
 }
 
+/// `GET /api/v1/chapters/:item_id/reviews` 与 `/paragraphs/:n/reviews` ->
+/// 官方段评/章评列表（idea 体系）。
+///
+/// 上游已迁移（167，2026-12-20 APK 逆向定位）：旧
+/// `POST /novel/commentapi/idea/list/` 只回计数 map（infos 全空=内容降级），
+/// 官方改走 `GET /reading/ugc/idea/comment_list/v:version/`
+/// （APK `UgcApiService.getIdeaCommentListRxJava`，`GetIdeaCommentListRequest`
+/// 11 字段含 para_index/count/offset/item_version；响应
+/// `data.comments: List<NovelComment>` + `para_src_content` 段落原文）。
+///
+/// 参数：`item_id`/`para_index`（章评无=0）来自路由；`book_id`、
+/// `item_version`（directory 的 version 字段）、`count`/`offset` 由调用方
+/// query 透传。响应原样透传（NovelComment 与书评同构）。
 fn handle_idea_list<'a>(ctx: &'a Ctx, params: &'a Params) -> BoxFuture<'a, ApiResult<Value>> {
     Box::pin(async move {
         let item_id = params.get_str("item_id");
         if item_id.is_empty() {
             return Err(ApiError::BadRequest("缺少item_id参数".to_string()));
         }
+        let count = default_val(&params.get_str("count"), "10");
+        let offset = default_val(&params.get_str("offset"), "0");
+        let para_index = default_val(&params.get_str("para_index"), "0");
 
-        let body = idea_list_body(
-            &item_id,
-            &params.get_str("item_version"),
-            int_default(&params.get_str("comment_source"), 3),
-        )?;
+        let mut query = reading724_params();
+        query.push(("item_id".to_string(), item_id));
+        query.push(("para_index".to_string(), para_index));
+        query.push(("count".to_string(), count));
+        query.push(("offset".to_string(), offset));
+        if !params.get_str("book_id").is_empty() {
+            query.push(("book_id".to_string(), params.get_str("book_id")));
+        }
+        if !params.get_str("item_version").is_empty() {
+            query.push(("item_version".to_string(), params.get_str("item_version")));
+        }
+        // sort=CommentSortType（Hot1/TimeAsc2/TimeDesc3/ReplyTimeDesc4）；
+        // query_type=CommentQueryType（Normal0/Unfold1/Fold2）。缺省不传=服务端默认。
+        if !params.get_str("sort").is_empty() {
+            query.push(("sort".to_string(), params.get_str("sort")));
+        }
+        if !params.get_str("query_type").is_empty() {
+            query.push(("query_type".to_string(), params.get_str("query_type")));
+        }
 
         Upstream::new(ctx.up.clone())
             .json(&UpstreamRequestSpec {
                 mode: UpstreamMode::DeviceSigned,
-                method: Some("POST".to_string()),
-                host: HOST_FQNOVEL.to_string(),
-                path: format!("{IDEA_LIST_PATH}{}/v1/", go_path_escape(&item_id)),
-                params: reading724_params(),
-                body: Some(body),
-                headers: dragon_read_json_headers(),
+                host: BOOK_COMMENTS_LEGACY_HOST.to_string(),
+                path: IDEA_COMMENT_LIST_PATH.to_string(),
+                params: query,
+                headers: dragon_read_headers(),
                 ..Default::default()
             })
             .await
