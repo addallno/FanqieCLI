@@ -22,7 +22,7 @@ chmod +x ~/fq
 ~/fq --version
 ```
 
-首次运行自动生成 `~/.config/fq/config.ini`（分节、每键带中文注释）。配置说明见 [CONFIG-INI.md](CONFIG-INI.md)，完整命令参考见运行时生成的 `~/.config/fq/help.txt`。
+首次运行自动生成 `~/.config/fq/config.ini`（分节、每键带中文注释）。配置说明见 [CONFIG-INI.md](CONFIG-INI.md)，完整命令参考见运行时生成的 `~/.config/fq/help.txt`；评论/UGC 上游 API 逆向笔记见 [API.md](API.md)。
 
 ## 快速上手
 
