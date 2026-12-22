@@ -24,6 +24,7 @@ pub mod search;
 pub mod session;
 pub mod shuqi;
 pub mod toutiao;
+pub mod ugc;
 pub mod util;
 pub mod video;
 pub mod wkcontent;
@@ -184,6 +185,7 @@ pub mod server {
         toutiao::register(s);
         wkcontent::register(s);
         comments::register(s);
+        ugc::register(s);
         author::register(s);
         audio::register(s);
         video::register(s);

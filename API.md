@@ -23,14 +23,14 @@
 - Response：`{code, message, data: BookComment}`；`BookComment` = `comment: List<NovelComment>` + `comment_cnt` `has_more` `next_offset` `book_info` `score_cnt` `session_id` `scroll_bar` …
 - 实测：《神通者》comment_cnt=65467；fq 经 `map_book_reviews` 映射回旧 `data.data_list[]` 形状。
 
-### 1.2 `GET /reading/ugc/novel_comment/book_detail/v/` — 单条评论详情 **[APK]**
+### 1.2 `GET /reading/ugc/novel_comment/book_detail/v/` — 单条评论详情 **[fq实测]**
 
-- `getCommentByCommentIdRxJava`；Request：`book_id` `comment_id` `count` `offset` `mark_id` `reply_id` `service_id` `source` `source_type`（按 comment_id 定点取评论+回复）。
+- `getCommentByCommentIdRxJava`；Request：`book_id` `comment_id` `count` `offset` `mark_id` `reply_id` `service_id` `source` `source_type`（按 comment_id 定点取评论+回复）。**`service_id` 必填**（101003 实测），fq 缺省注入 2=Book。fq：`GET /api/v1/comments/{id}/detail`（169 实测）。
 
-### 1.3 `GET /reading/ugc/novel_comment/item/v/` — 章（item）评论 **[APK]**
+### 1.3 `GET /reading/ugc/novel_comment/item/v/` — 章（item）评论 **[fq实测]**
 
 - `getCommentByItemIdRxJava`；Request（10 字段）：`book_id` `item_id` `count` `offset` `need_reply` `sort`(String) `query_type` `query_col` `source` `ab_params`；Response `data: ItemComment`。
-- 与 §2.1 idea/comment_list 的章评（para_index=0）功能重叠，未逐一对照。
+- 与 §2.1 idea/comment_list 的章评（para_index=0）功能重叠，未逐一对照。fq：`GET /api/v1/books/{id}/item-comments?item_id=`（169 实测）。
 
 ### 1.4 其他书评周边 **[APK]**
 
@@ -56,14 +56,14 @@
 - Response：`{code, message, data}`，`data` = `comments: List<NovelComment>` + `count`（本段总数）+ `has_more` `next_offset` `next_page_type` + **`para_src_content`（该段原文）** + `scroll_bar` `top_card` `author_info` `filter_count`。
 - 实测（para_index=3）：count=1553、`comment_pos{start_para_index:3,start_word_pos:0,end_word_pos:55}`、sort=3 时间倒序生效。
 
-### 2.2 `GET /reading/ugc/idea/list/v/` — 段评统计概览 **[APK]**
+### 2.2 `GET /reading/ugc/idea/list/v/` — 段评统计概览 **[fq实测]**
 
 - `getParagraphIdeaListRxJava`；Request 仅 3 字段：`book_id` `item_id` `item_version`。
-- 返回全章各段计数（对应旧 idea/list 的 bubble/count 形态）。fq 未接（旧端点即此功能的降级版）。
+- 返回全章各段计数 `idea_data{para_index:{comment_type_count,idea_count,…}}`。fq：`GET /api/v1/chapters/{id}/idea-stats?book_id=&item_version=`（169 实测：comment_type_count 含 -513/-514/-515/-516/-90/20/21/31）。
 
-### 2.3 `GET /reading/ugc/item/bullet/comment/v/` — 气泡段评（阅读页浮动）**[APK]**
+### 2.3 `GET /reading/ugc/item/bullet/comment/v/` — 气泡段评（阅读页浮动）**[fq实测]**
 
-- `getBulletCommentRxJava`；Request：`count` `item_id` `offset`；Response `data: BulletCommentList` = `comments: List<BulletComment>` + `count` `has_more` `next_offset`。
+- `getBulletCommentRxJava`；Request：`count` `item_id` `offset`；Response `data: BulletCommentList` = `comments: List<BulletComment>` + `count` `has_more` `next_offset`。fq：`GET /api/v1/chapters/{id}/bullets`（169 实测）。
 
 ### 2.4 同族其他内容形态 **[APK]**
 
@@ -80,14 +80,14 @@
 
 - `getBookReplyRxJava`；Request：`book_id` `group_id` `reply_id` `target_reply_id` `count` `offset` `service_id`(UgcCommentGroupType) `source_page` `source_type` `forum_book_id`。
 
-### 3.3 `GET /reading/ugc/reply/item_detail/v/` — 段评回复（新）**[APK]**
+### 3.3 `GET /reading/ugc/reply/item_detail/v/` — 段评回复（新）**[fq实测]**
 
 - `getItemReplyRxJava`；Request：`book_id` `comment_id` `group_id` `reply_id` `count` `offset` `service_id` `source_page` `source_type`。
-- 注：段评列表响应内嵌 `detail_reply_list`（实测 6 条回复直接可读），多数场景无需单独拉。
+- 注：段评列表响应内嵌 `detail_reply_list`（实测 6 条回复直接可读），多数场景无需单独拉。fq：`GET /api/v1/comments/{id}/item-replies?book_id=`（169 实测）。
 
 ### 3.4 `GET /reading/ugc/reply/topic/v/` — 话题回复 **[APK]**（`getCommentReplyRxJava`）
 
-## 4. 写操作（均 [APK]，fq 未接书评侧；短剧侧已有 playlet 系）
+## 4. 写操作（169 已接 fq `ugc.rs`，**未实测**——副作用自担；短剧侧已有 playlet 系）
 
 | 端点 | 方法 | Request 要点 |
 |---|---|---|
@@ -98,11 +98,12 @@
 | `POST /reading/ugc/reply/del/v/` | 删回复 | |
 
 - 旧写端点 fq 已接（短剧复用）：`POST /novel/commentapi/comment/add/v1/`、`/reply/add/v1/`（fq `comment_add`/`comment_reply_add`）。
+- 新写端点 fq 路由（169）：`POST /api/v1/comments/{id}/create|like|edit|remove|report|reply-create|reply-remove` → 参数校验 + 数字感知 body（单测覆盖）。
 
 ## 5. 点赞状态与消息
 
-- `GET /reading/ugc/praise/list/v/`（书的赞列表）、`GET /reading/ugc/praise/status/v/`（赞状态）、`GET /reading/ugc/praise/user/record/v/`（我的点赞记录）**[APK]**
-- 消息通知 **[APK]**：`GET /reading/ugc/message/book_comment_reply|book_reply_reply|item_reply|topic_reply|topic_detail|post_comment_reply/v/`（谁回复了我）
+- `GET /reading/ugc/praise/list/v/`（书的赞列表）**[fq实测]** `books/{id}/praise`、`GET /reading/ugc/praise/status/v/`（赞状态）**[fq实测]** `comments/{id}/praise`、`GET /reading/ugc/praise/user/record/v/`（我的点赞记录）**[APK]**
+- 消息通知 **[fq已接·⚠️待查]**：`GET /reading/ugc/message/book_comment_reply|book_reply_reply|item_reply|topic_reply|topic_detail|post_comment_reply/v/`（谁回复了我）——fq `GET /api/v1/messages/{kind}`，实测 101003 两次（疑需登录态）
 - 作者管理 **[APK]**：`GET /reading/ugc/manager_comment/get_comments|unread|unread_count/v/`
 
 ## 6. 枚举速查（APK 反编译）
@@ -115,7 +116,7 @@
 | `DiggActionType` | Digg=1, UnDigg=3 |
 | `DiggTargetType` | Comment=1, Reply=2, Topic=3, Video=4, PlayletComment=5 |
 | `SourcePageType`（节选） | Detail=2, BookEnd=8, DetailBookCommentList=23, BookEndBookCommentList=24, BookEndForumPage=71, VideoDetail=91 |
-| `comment_type`（实测） | **-513=章评, -514=段评**（NovelComment 内；0=普通评论/回复） |
+| `comment_type`（实测） | **-513=章评, -514=段评**（NovelComment 内；0=普通评论/回复）。idea-stats `comment_type_count` 另见 **-515, -516, -90, 20, 21, 31**（未逐一确认语义） |
 
 ## 7. NovelComment 通用条目结构（书评/段评共用，实测）
 
@@ -137,7 +138,19 @@ dislike_reason_list, status, service_id, group_id, mark_id, level, …
 | `GET /api/v1/chapters/{id}/paragraphs/{n}/reviews` | 同上（para_index=n） | ✅ v0.48.53 实测 |
 | `GET /api/v1/comments/{id}/replies` | `POST /novel/commentapi/reply/list/{id}/v1/` | ✅ 实测（旧·活） |
 | `GET /api/v1/series/{id}/comments` + `comments/add` `digg` `replies`… | 短剧 playlet 系（commentapi + ugc digg） | ✅ 已有 |
-| —（未接） | `ugc/novel_comment/item/`、`reply/book_detail|item_detail/`、`item/bullet/comment/`、`novel_comment/add|del|update|report/`、`praise/*`、`message/*`、`person_comment/*` | 📋 待接 |
+| `GET /api/v1/comments/{id}/detail` | `GET ugc/novel_comment/book_detail/v/`（**service_id 必填，缺省注入 2=Book**） | ✅ 实测 |
+| `GET /api/v1/comments/{id}/item-replies` | `GET ugc/reply/item_detail/v/` | ✅ 实测 |
+| `GET /api/v1/comments/{id}/praise` | `GET ugc/praise/status/v/` | ✅ 实测 |
+| `GET /api/v1/books/{id}/item-comments` | `GET ugc/novel_comment/item/v/` | ✅ 实测 |
+| `GET /api/v1/books/{id}/person-comments` | `GET ugc/person_comment/list/v/`（user_id 必填） | 📋 未实测（参数简单，端点已接） |
+| `GET /api/v1/books/{id}/praise` | `GET ugc/praise/list/v/` | ✅ 实测 |
+| `GET /api/v1/chapters/{id}/bullets` | `GET ugc/item/bullet/comment/v/` | ✅ 实测（该章 0 条，空态正常） |
+| `GET /api/v1/chapters/{id}/idea-stats` | `GET ugc/idea/list/v/`（全章段评统计 `comment_type_count`） | ✅ 实测 |
+| `GET /api/v1/messages/{kind}` | `GET ugc/message/book_comment_reply\|book_reply_reply\|item_reply\|topic_reply\|topic_detail\|post_comment_reply/v/` | ⚠️ 101003 两次，疑需登录态，待查 |
+| `POST comments/{id}/create`·`like`·`edit`·`remove`·`report`·`reply-create`·`reply-remove` | `ugc/novel_comment/add\|digg\|update\|del\|report` + `ugc/reply/add\|del/v/` | ⚙️ 已接·**未实测**（写操作副作用自担） |
+
+> 旧「未接」清单（168）已全部落地为 `crates/fqapi-core/src/endpoints/ugc.rs`（169）。
+> 写端点参数经结构化校验 + 数字感知 body 构造（单测覆盖），实测前请先在小号/低风险评论上验证。
 
 ## 9. 旧 commentapi 家族状态（2026-12 实测）
 

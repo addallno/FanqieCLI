@@ -48,6 +48,7 @@ pub fn match_rest_path(path: &str, query: &Params) -> Option<RouteMatch> {
         "articles" => match_articles(tail, query),
         "items" => match_items(tail, query),
         "comments" => match_comments(tail, query),
+        "messages" => match_messages(tail, query),
         "forum-id" => Some(RouteMatch {
             api: "forum_id",
             params: query.clone(),
@@ -126,6 +127,21 @@ fn match_chapters(parts: &[&str], q: &Params) -> Option<RouteMatch> {
             p.set("item_id", id);
             Some(RouteMatch {
                 api: "idea_list",
+                params: p,
+            })
+        }
+        // 阅读页浮动气泡段评（API.md §2.3）与全章段评统计（§2.2）。
+        "bullets" => {
+            p.set("item_id", id);
+            Some(RouteMatch {
+                api: "ugc_bullets",
+                params: p,
+            })
+        }
+        "idea-stats" => {
+            p.set("item_id", id);
+            Some(RouteMatch {
+                api: "ugc_idea_stats",
                 params: p,
             })
         }
@@ -221,6 +237,19 @@ fn match_books(parts: &[&str], q: &Params) -> Option<RouteMatch> {
         }
         "related" => Some(RouteMatch {
             api: "related",
+            params: p,
+        }),
+        // API.md §1.3/§1.4/§5：章评论、用户评论、点赞列表。
+        "item-comments" => Some(RouteMatch {
+            api: "ugc_item_comments",
+            params: p,
+        }),
+        "person-comments" => Some(RouteMatch {
+            api: "ugc_person_comments",
+            params: p,
+        }),
+        "praise" => Some(RouteMatch {
+            api: "ugc_book_praise",
             params: p,
         }),
         _ => None,
@@ -572,6 +601,66 @@ fn match_comments(parts: &[&str], q: &Params) -> Option<RouteMatch> {
             api: "playlet_comment_reply",
             params: p,
         }),
+        // API.md §1.2/§3.3/§4/§5：评论域读写（ugc.rs，写操作副作用自担）。
+        "detail" => Some(RouteMatch {
+            api: "ugc_comment_detail",
+            params: p,
+        }),
+        "item-replies" => Some(RouteMatch {
+            api: "ugc_item_replies",
+            params: p,
+        }),
+        "praise" => Some(RouteMatch {
+            api: "ugc_comment_praise",
+            params: p,
+        }),
+        "create" => Some(RouteMatch {
+            api: "ugc_comment_add",
+            params: p,
+        }),
+        "like" => Some(RouteMatch {
+            api: "ugc_comment_digg",
+            params: p,
+        }),
+        "edit" => Some(RouteMatch {
+            api: "ugc_comment_update",
+            params: p,
+        }),
+        "remove" => Some(RouteMatch {
+            api: "ugc_comment_delete",
+            params: p,
+        }),
+        "report" => Some(RouteMatch {
+            api: "ugc_comment_report",
+            params: p,
+        }),
+        "reply-create" => Some(RouteMatch {
+            api: "ugc_reply_add",
+            params: p,
+        }),
+        "reply-remove" => Some(RouteMatch {
+            api: "ugc_reply_delete",
+            params: p,
+        }),
+        _ => None,
+    }
+}
+
+/// 消息中心（API.md §5）：`/api/v1/messages/{kind}` —
+/// 谁回复了我的书评/评论等。kind 注入 `msg_kind` 由 handler 选端点。
+fn match_messages(parts: &[&str], q: &Params) -> Option<RouteMatch> {
+    if parts.is_empty() {
+        return None;
+    }
+    let mut p = q.clone();
+    match parts[0] {
+        "comments" | "replies" | "item-replies" | "topic-replies" | "topics" | "posts" => {
+            p.set("msg_kind", parts[0]);
+            Some(RouteMatch {
+                api: "ugc_messages",
+                params: p,
+            })
+        }
         _ => None,
     }
 }
