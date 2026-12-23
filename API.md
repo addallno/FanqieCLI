@@ -103,7 +103,7 @@
 ## 5. 点赞状态与消息
 
 - `GET /reading/ugc/praise/list/v/`（书的赞列表）**[fq实测]** `books/{id}/praise`、`GET /reading/ugc/praise/status/v/`（赞状态）**[fq实测]** `comments/{id}/praise`、`GET /reading/ugc/praise/user/record/v/`（我的点赞记录）**[APK]**
-- 消息通知 **[fq实测·匿名可用]**：`GET /reading/ugc/message/book_comment_reply|book_reply_reply|item_reply|topic_reply|topic_detail|post_comment_reply/v/`——fq `GET /api/v1/messages/{kind}`。**定点查询非消息列表**（169 遗留排查结论，2026-12-23）：Request 须带具体 id（`GetMessageBookCommentReplyRequest`={book_id,comment_id,reply_id,service_id}，`GetMessageReplyRequest` 另有 group_id/source_type），缺 `reply_id` 即 101003「操作失败」（实测缺参 101003、带全参 `book_id+comment_id+reply_id+service_id+group_id` → **code:0** 返回 `IsReplyExist/comment`）——此前「疑需登录态」为误判
+- 消息通知 **[fq实测·匿名可用]**：`GET /reading/ugc/message/book_comment_reply|book_reply_reply|item_reply|topic_reply|topic_detail|post_comment_reply/v/`——fq `GET /api/v1/messages/{kind}`。**定点查询非消息列表**（169 遗留排查结论，2026-12-23）：Request 须带具体 id（`GetMessageBookCommentReplyRequest`={book_id,comment_id,reply_id,service_id}，`GetMessageReplyRequest` 另有 group_id/source_type），缺 `reply_id` 即 101003「操作失败」（实测缺参 101003、带全参 `book_id+comment_id+reply_id+service_id+group_id` → **code:0** 返回 `IsReplyExist/comment`；**隔离 HOME 无 cookie 复测同样 code:0 = 匿名可用**，此前「疑需登录态」为误判）
 - 作者管理 **[APK]**：`GET /reading/ugc/manager_comment/get_comments|unread|unread_count/v/`
 
 ## 6. 枚举速查（APK 反编译）
